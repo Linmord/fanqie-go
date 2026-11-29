@@ -193,30 +193,52 @@ cd ../fanqie-desktop && npm install --include=dev && ./node_modules/.bin/vite bu
 
 ## 阅读历史的数据源
 
-番茄 App 里「历史」看的不是书架，是一条独立的接口：
+番茄 App 里「历史」看的不是书架，是独立接口。历史数据分三部分，网关把它们合并成
+`history()`（形状与 `getCloudShelf()` 一致，前端直接复用书架卡片，按阅读时间倒序）。
 
-- `GET https://fanqienovel.com/api/reader/book/progress` —— 只认 Cookie，返回
-  `{book_id, index, item_id, read_progress, read_timestamp}`，**服务端固定 200 条**，
-  `limit/offset/page/cursor` 等参数全部无效（试过十几种写法，都返回 200 条）。
-  实测 200 条里有 169 本不在书架里——这就是「App 有历史、云书架没有」的原因。
-- `POST /api/bookshelf/multidetail` —— 前面那条只给 id 和章节，书名/封面/简介/连载状态
-  要靠它补；**对不在书架的书同样有效**，一次最多 50 本。
-- 云书架接口 `/reading/bookapi/bookshelf/info` 只包含加入书架的书，用来给历史补漏
-  （更早读过、已经滑出 200 条窗口的书）。
+### 主数据源：`/reading/bookapi/read_history/list`
 
-所以 `history()` 的返回是「progress ∪ 云书架」按 `updatedAt` 倒序，形状与 `getCloudShelf()`
-一致，前端可以直接复用书架卡片。作者字段这两个接口都不给，网关按需再查一次详情。
+```
+GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=1967&iid=0&version_code=57700&update_version_code=57700[&offset=N]
+```
 
-### 「书封页」那些书
+这才是 App「历史」页真正调用的接口，只认 Cookie，不需要签名。
 
-番茄 App 的历史页里，只点开过封面、还没进正文的书，章节行显示的是「书封页」而不是章名。
-这类记录**只存在于云书架**（有 `book_type=0` 的条目、`last_operate_time == add_shelf_time`），
-`/api/reader/book/progress` 里没有它们；我们另外穷举了 webapi 与 App 域上四十多条
-`history / recent / click / visit / browse_history` 一类路径，全部 404，没有别的口子。
+- 一页 **500 条**，响应里 `data.has_more` / `data.next_offset` 是**真实有效**的翻页游标
+  （早期误以为所有历史接口都不支持翻页，是因为只试了下面那个 `progress`）。
+- **包含只点开过封面、没读正文的书**——这就是 App 里章节行显示「书封页」的那批。
+- 条目字段：`book_id`（数值，18 位有精度风险）、**`book_id_str`（精确字符串，取这个）**、
+  `read_timestamp_ms`、`read_source`（排行榜 / 猜你喜欢 / push / 话题榜…）、
+  `distribution_source`、`current_play_position`（听书断点）、`listen_book_id`、
+  `book_type`、`is_delete`、`genre_type`、`color_dominate`。
+- 不含书名封面章节，要拿 `book_id` 再走 `multidetail` 补。
 
-因此 `history()` 的云书架补漏**不再要求 `lastReadChapterId` 非空**：没读过正文的书也会返回，
-`lastReadChapterId` 为空字符串，前端按「书封页」渲染并让点击落到书籍详情页。代价是
-这类条目拿不到阅读时间，`updatedAt` 只能退回加入书架时间。
+### 辅助：`GET /api/reader/book/progress`
+
+只认 Cookie，返回 `{book_id, index, item_id, read_progress, read_timestamp}`。
+**服务端硬上限 200 条**，`limit/offset/page/cursor/start_timestamp/...` 等二十多种参数
+全部无效（响应逐字节相同），只覆盖最近十来天，而且**不含书封页记录**。
+
+所以它现在的角色只有一个：给 `read_history` 里的书补「读到第几章 + 进度百分比」。
+书目本身不再依赖它。
+
+### 补漏：云书架 `/reading/bookapi/bookshelf/info`
+
+加到书架、但从没打开过的书，`read_history` 里不会有记录，用书架补上。
+这类条目 `lastReadChapterId` 为空，前端渲染成「书封页」占位，点击落到书籍详情页。
+
+### 详情：`POST /api/bookshelf/multidetail`
+
+前两条只给 id 和章节，书名/封面/简介/连载状态靠它补；**对不在书架的书同样有效**，
+一次最多 50 本，`item_id` 传 `"0"` 也能返回完整书目（书封页书就是这种情况）。
+**不返回作者**——作者只能靠 `webapi` 查详情页，因此网关只回填最前面若干本
+（`historyBackfillLimit`）。
+
+### 合并结果
+
+`history()` = `read_history`（全量，含书封页）∪ 云书架（没打开过的）∪ progress（只补章节）。
+条目额外带 `readAt`（最近阅读时间）与 `readSource`（从哪儿点进去的）。
+实测一个 500+ 本的账号：507 本历史、其中 325 本只有「书封页」。
 
 ## 已知限制
 

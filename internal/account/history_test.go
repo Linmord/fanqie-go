@@ -3,6 +3,8 @@ package account
 import (
 	"encoding/json"
 	"testing"
+
+	"fanqie-go/internal/fcutil"
 )
 
 // progress 里 read_timestamp 是秒级字符串，read_progress 是万分比；
@@ -69,5 +71,44 @@ func TestBuildShelfItemFinished(t *testing.T) {
 	book, _ := got["book"].(map[string]any)
 	if book["status"] != "已完结" {
 		t.Fatalf("status = %v", book["status"])
+	}
+}
+
+// read_history 的条目里 book_id 会以 float64 出现（数值型 JSON），
+// book_id_str 才是精确字符串——18 位数字用 float64 会丢精度，必须优先取它。
+func TestReadHistoryBookIDPrecision(t *testing.T) {
+	raw := `{"book_id":7703126103430270000,"book_id_str":"7703126103430269976","read_timestamp_ms":1795984026580,"is_delete":false}`
+	v, err := decodeStrict([]byte(raw))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	id := fcutil.StrOf(at(v, "book_id_str"))
+	if id != "7703126103430269976" {
+		t.Fatalf("book_id_str = %s", id)
+	}
+	// 反过来：直接取 book_id 会失真，这条断言是提醒别退回去用它
+	if fcutil.StrOf(at(v, "book_id")) == id {
+		t.Fatalf("book_id 精度已经够用？那 book_id_str 的存在意义需要重新确认")
+	}
+}
+
+// 书封页书没有 progress 记录，buildShelfItem 算出的 updatedAt 是 1970；
+// GetReadHistory 必须用 read_history 的 read_timestamp_ms 覆盖它。
+func TestBuildShelfItemCoverOnlyBook(t *testing.T) {
+	item := map[string]any{
+		"book_name":       "名义：同伟他死了！你选的嘛瑞金",
+		"creation_status": "1",
+		"abstract":        "穿越成高育良",
+	}
+	got := buildShelfItem("7654510742967684120", item, nil, 0)
+	if got["lastReadChapterId"] != "" {
+		t.Fatalf("书封页书不该有章节: %v", got["lastReadChapterId"])
+	}
+	book, _ := got["book"].(map[string]any)
+	if book["title"] != "名义：同伟他死了！你选的嘛瑞金" {
+		t.Fatalf("title = %v", book["title"])
+	}
+	if got["updatedAt"] != "1970-01-01T00:00:00.000Z" {
+		t.Fatalf("无 progress 时应为 1970（由上层用 read_history 时间覆盖），实际 %v", got["updatedAt"])
 	}
 }

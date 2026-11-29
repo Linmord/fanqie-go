@@ -503,7 +503,7 @@ func GetCloudShelf() (any, error) {
 		return []any{}, nil
 	}
 
-	progressMap, _ := readProgressMap()
+	progressMap, _ := readProgressArr()
 
 	ids := make([]string, 0, len(shelf))
 	for _, s := range shelf {
@@ -527,68 +527,121 @@ func GetCloudShelf() (any, error) {
 	return out, nil
 }
 
-// GetReadHistory 拉取阅读历史：GET /api/reader/book/progress 是番茄云端真正独立的
-// 「最近阅读」列表（App 里历史书架的来源），与服务端固定上限 200 条一致；
-// 它只带 book_id / 章节 / 进度 / 阅读时间，书名封面要用 multidetail 补。
-// 实测这与云书架是两回事——200 条里绝大多数书并不在书架里。
-// 返回形状与 GetCloudShelf 相同，前端可直接复用书架卡片渲染。
+// GetReadHistory 拉取阅读历史。
+//
+// 数据源是 /reading/bookapi/read_history/list：番茄 App「历史」页用的就是这个接口。
+// 一次 500 条，带 next_offset / has_more 可以真翻页，而且**收录只点开过书封、
+// 没读正文的书**（App 里这类条目的章节行显示「书封页」）。
+//
+// /api/reader/book/progress 只覆盖最近十来天、硬上限 200 条、翻页参数全是假的，
+// 也不含书封页记录，因此它在这里仅用于补「读到第几章」，不再当书目来源。
 func GetReadHistory() (any, error) {
 	if err := ensureLogin(); err != nil {
 		return nil, err
 	}
-	js, err := requestJSON(base+"/api/reader/book/progress", defaultOpts())
-	if err != nil {
-		return nil, err
-	}
-	if err := checkCode(js, "获取阅读历史"); err != nil {
-		return nil, err
-	}
-	arr, _ := at(js, "data").([]any)
 
-	// 同一本书每换一章就有一条记录：按 book_id 去重，保留 read_timestamp 最新的一条。
-	latest := map[string]any{}
-	ids := make([]string, 0, len(arr))
-	for _, p := range arr {
-		id := fcutil.StrOf(at(p, "book_id"))
-		if id == "" || id == "0" {
-			continue
+	type histEntry struct {
+		id       string
+		readMs   float64
+		progress any
+		lastRead any
+	}
+
+	// 1) read_history/list 翻页拉全量书目（按 book_id 去重，保留最近一次的阅读时间）
+	latest := map[string]*histEntry{}
+	order := make([]string, 0, 512)
+	offset := 0
+	for page := 0; page < readHistoryMaxPages; page++ {
+		u := base + "/reading/bookapi/read_history/list/v:version/?" + shelfParams
+		if offset > 0 {
+			u += "&offset=" + strconv.Itoa(offset)
 		}
-		old, ok := latest[id]
-		if !ok {
-			ids = append(ids, id)
-			latest[id] = p
-			continue
+		js, err := requestJSON(u, defaultOpts())
+		if err != nil {
+			if page == 0 {
+				return nil, err
+			}
+			break
 		}
-		if fcutil.Num(at(p, "read_timestamp")) > fcutil.Num(at(old, "read_timestamp")) {
-			latest[id] = p
+		data := at(js, "data")
+		arr, _ := at(data, "data_list").([]any)
+		for _, it := range arr {
+			if fcutil.Truthy(at(it, "is_delete")) {
+				continue
+			}
+			id := fcutil.StrOf(at(it, "book_id_str"))
+			if id == "" || id == "0" {
+				id = fcutil.StrOf(at(it, "book_id"))
+			}
+			if id == "" || id == "0" {
+				continue
+			}
+			ms := fcutil.Num(at(it, "read_timestamp_ms"))
+			e, ok := latest[id]
+			if !ok {
+				e = &histEntry{id: id, readMs: ms, lastRead: it}
+				latest[id] = e
+				order = append(order, id)
+				continue
+			}
+			if ms > e.readMs {
+				e.readMs = ms
+				e.lastRead = it
+			}
+		}
+		next := fcutil.Num(at(data, "next_offset"))
+		if !fcutil.Truthy(at(data, "has_more")) || len(arr) == 0 || next <= float64(offset) {
+			break
+		}
+		offset = int(next)
+	}
+
+	// 2) progress 只用来补「读到第几章」；拉不到不影响书目
+	progMap, _ := readProgressArr()
+	for id, e := range latest {
+		if p, ok := progMap[id]; ok {
+			e.progress = p
 		}
 	}
-	if len(ids) == 0 {
+
+	if len(order) == 0 {
 		return []any{}, nil
 	}
 
-	details, err := fetchMultiDetail(ids, latest)
+	// 3) 批量补详情
+	details, err := fetchMultiDetail(order, progMap)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]any, 0, len(ids))
-	for _, id := range ids {
-		var progress any
-		if v, ok := latest[id]; ok {
-			progress = v
+
+	out := make([]any, 0, len(order))
+	for _, id := range order {
+		item := buildShelfItem(id, details[id], latest[id].progress, 0)
+		// 阅读时间以 read_history 为准：书封页书压根没有 progress 记录，
+		// buildShelfItem 算出来的 updatedAt 会是 1970，必须用这里的时间覆盖。
+		if latest[id].readMs > 0 {
+			item["updatedAt"] = iso(latest[id].readMs)
+			item["readAt"] = iso(latest[id].readMs)
+			item["addedAt"] = iso(latest[id].readMs)
 		}
-		out = append(out, buildShelfItem(id, details[id], progress, 0))
+		if s := fcutil.StrOf(at(latest[id].lastRead, "read_source")); s != "" {
+			item["readSource"] = s
+		}
+		out = append(out, item)
 	}
 	// 最近读的排最前
-	sort.SliceStable(out, func(i, j int) bool {
-		return fcutil.StrOf(at(out[i], "updatedAt")) > fcutil.StrOf(at(out[j], "updatedAt"))
+	sort.SliceStable(out, func(a, b int) bool {
+		return fcutil.StrOf(at(out[a], "readAt")) > fcutil.StrOf(at(out[b], "readAt"))
 	})
 	return out, nil
 }
 
-// readProgressMap 取「每本书最近读的一章」，key 为 book_id。失败时返回空表：
-// 调用方只是拿不到阅读时间与进度，书本身照样能显示。
-func readProgressMap() (map[string]any, error) {
+// readHistoryMaxPages 是 read_history/list 翻页的保险上限（每页 500 条，20 页 = 1 万本）
+const readHistoryMaxPages = 20
+
+// readProgressArr 取 /api/reader/book/progress 的原始数组并转成 map，key 为 book_id。
+// 该接口硬上限 200 条、翻页参数无效，只能当「最近读过正文」的增量信息用。
+func readProgressArr() (map[string]any, error) {
 	out := map[string]any{}
 	js, err := requestJSON(base+"/api/reader/book/progress", defaultOpts())
 	if err != nil {
@@ -596,7 +649,11 @@ func readProgressMap() (map[string]any, error) {
 	}
 	arr, _ := at(js, "data").([]any)
 	for _, p := range arr {
-		out[fcutil.StrOf(at(p, "book_id"))] = p
+		id := fcutil.StrOf(at(p, "book_id"))
+		if id == "" || id == "0" {
+			continue
+		}
+		out[id] = p
 	}
 	return out, nil
 }

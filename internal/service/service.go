@@ -179,9 +179,9 @@ func (s *Service) CloudShelf() (any, error) {
 	}, nil
 }
 
-// History 返回阅读历史：以番茄云端「最近阅读」（/api/reader/book/progress，服务端固定
-// 上限 200 条）为主干，再并上云书架里读过但没进过 progress 的书。APP 的历史书架就是
-// 这份数据——多数历史书并不在书架里，所以只读云书架会漏掉大半。
+// History 返回阅读历史：以 /reading/bookapi/read_history/list 为主干（番茄 App「历史」
+// 页用的就是这个，500 条一页可真翻页，且包含只点开过书封页、没读正文的书），
+// 再并上云书架里从没打开过的书。多数历史书并不在书架里，只读云书架会漏掉大半。
 func (s *Service) History() (any, error) {
 	hist, err := account.GetReadHistory()
 	if err != nil {
@@ -195,7 +195,7 @@ func (s *Service) History() (any, error) {
 		}
 	}
 
-	// 云书架补漏：history 接口只保留最近 200 条，更早读过的书还躺在书架里。
+	// 云书架补漏：加到书架但从没打开过的书，read_history 里不会有记录。
 	if shelf, serr := account.GetCloudShelf(); serr == nil {
 		if arr, ok := shelf.([]any); ok {
 			for _, it := range arr {
@@ -203,9 +203,8 @@ func (s *Service) History() (any, error) {
 				if !ok || !fcutil.Truthy(b["id"]) || seen[fcutil.StrOf(b["id"])] {
 					continue
 				}
-				// 没有 lastReadChapterId 的书也要带上：番茄 APP 的历史页把「只点开过
-				// 书封页、没读正文」的书显示为「书封页」，这类记录只存在于云书架里，
-				// 服务端没有别的接口能拉到（history/progress 类端点已穷举，全 404）。
+				// 没有 lastReadChapterId 的书也带上：前端会把这类条目的章节行渲染成
+				// 「书封页」占位，与番茄 App 的历史页保持一致。
 				seen[fcutil.StrOf(b["id"])] = true
 				items = append(items, it)
 			}
@@ -248,7 +247,10 @@ func cloudUpdatedAt(item any) string {
 	if !ok {
 		return ""
 	}
-	if v, ok := m["updatedAt"].(string); ok {
+	if v, ok := m["updatedAt"].(string); ok && v != "" {
+		return v
+	}
+	if v, ok := m["readAt"].(string); ok {
 		return v
 	}
 	return ""

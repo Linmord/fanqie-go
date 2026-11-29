@@ -281,8 +281,8 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		})
 		return items, nil
 	}
-	// history() → BookshelfItem[]：数据源是云端「最近阅读」历史（上限 200 条）并上云书架补漏，
-	// 形状与 getCloudShelf 相同，前端照书架卡片渲染即可。
+	// history() → BookshelfItem[]：数据源是 read_history/list（含只点开过书封页的书）
+	// 并上云书架里从没打开过的书，形状与 getCloudShelf 相同，前端照书架卡片渲染。
 	m["history"] = func(map[string]any) (any, error) {
 		v, err := svc.History()
 		if err != nil {
