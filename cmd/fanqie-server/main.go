@@ -79,6 +79,46 @@ func newGateway() *gateway {
 			"audioTones": func(p map[string]any) (any, error) {
 				return svc.AudioTones(str(p, "book_id"))
 			},
+			"audioPlay": func(p map[string]any) (any, error) {
+				return svc.AudioPlay(str(p, "item_id"), str(p, "tone_id"))
+			},
+			"audioTimeline": func(p map[string]any) (any, error) {
+				return svc.AudioTimeline(str(p, "book_id"), str(p, "item_id"), str(p, "tone_id"))
+			},
+			"audioNarration": func(p map[string]any) (any, error) {
+				return svc.AudioNarration(str(p, "book_id"), str(p, "item_id"), str(p, "abook_id"))
+			},
+			"commentStats": func(p map[string]any) (any, error) {
+				return svc.CommentStats(str(p, "item_id"))
+			},
+			"commentList": func(p map[string]any) (any, error) {
+				return svc.CommentList(str(p, "item_id"), str(p, "book_id"), int64(num(p, "para_index")), str(p, "cursor"), int64(num(p, "sort")))
+			},
+			"commentReplies": func(p map[string]any) (any, error) {
+				return svc.CommentReplies(str(p, "comment_id"), str(p, "cursor"))
+			},
+			"commentAdd": func(p map[string]any) (any, error) {
+				return svc.CommentAdd(str(p, "item_id"), str(p, "book_id"), int64(num(p, "para_index")), str(p, "para_text"), str(p, "text"))
+			},
+			"commentReply": func(p map[string]any) (any, error) {
+				return svc.ReplyAdd(str(p, "item_id"), str(p, "book_id"), int64(num(p, "para_index")),
+					str(p, "para_text"), str(p, "root_id"), str(p, "to_user_id"), str(p, "text"), str(p, "to_reply_id"))
+			},
+			"commentDigg": func(p map[string]any) (any, error) {
+				return svc.CommentDigg(str(p, "book_id"), str(p, "id"), truthy(p, "like"), truthy(p, "is_reply"), int64(num(p, "service_id")))
+			},
+			"emojis": func(map[string]any) (any, error) {
+				return svc.Emojis()
+			},
+			"categories": func(map[string]any) (any, error) {
+				return svc.Categories()
+			},
+			"ranking": func(p map[string]any) (any, error) {
+				return svc.Ranking(str(p, "rank_id"), int64(num(p, "page")))
+			},
+			"recommend": func(map[string]any) (any, error) {
+				return svc.Recommend()
+			},
 		},
 	}
 }
@@ -317,6 +357,23 @@ func num(p map[string]any, k string) int {
 		}
 	}
 	return 0
+}
+
+// truthy 取布尔参数，兼容 true / 1 / "1" / "true" 几种前端写法。
+func truthy(p map[string]any, k string) bool {
+	switch v := p[k].(type) {
+	case bool:
+		return v
+	case json.Number:
+		n, _ := v.Int64()
+		return n != 0
+	case float64:
+		return v != 0
+	case string:
+		s := strings.ToLower(strings.TrimSpace(v))
+		return s == "1" || s == "true" || s == "yes"
+	}
+	return false
 }
 
 // spaHandler 托管静态文件，找不到实体文件时回落到 index.html（前端路由用）。

@@ -146,7 +146,18 @@ FANQIE_LIVE=1 go test ./cmd/fanqie-server/ -run TestLiveSearch -v   # 真网络�
 {"event":"hello","data":{"version":"0.1.0","methods":["ping","search",...]}}
 ```
 
-方法：`ping` / `search` / `bookDetail` / `chapters` / `chapterContent` / `bookshelf` / `audioTones`。
+方法共 21 个，覆盖原 Rust 前端的全部能力：
+
+| 组 | 方法 |
+|---|---|
+| 基础 | `ping` `search` `bookDetail` `chapters` `chapterContent` |
+| 书架与历史 | `bookshelf`（本地） `history`（云端阅读历史，按最近阅读倒序） |
+| 听书 | `audioTones` `audioPlay` `audioTimeline` `audioNarration` |
+| 段评 | `commentStats` `commentList` `commentReplies` `commentAdd` `commentReply` `commentDigg` `emojis` |
+| 书城 | `categories` `ranking` `recommend` |
+
+写操作（`commentAdd` / `commentReply` / `commentDigg`）没有登录态会直接返回「请先登录番茄账号」，不会静默失败。
+`TestMethodRegistryCoverage` 守住这个清单：少一个方法测试就红，新增方法时同步更新它。
 请求在同一连接上并发处理，响应按 `id` 对应，不保证顺序。
 
 书籍对象在 App 与网页两条路径上键名一致：

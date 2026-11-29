@@ -214,6 +214,144 @@ func cloudUpdatedAt(item any) string {
 	return ""
 }
 
+// ---- 段评 / 章评（Rust 版 comment_* 那组命令的对应实现）----
+
+// CommentStats 段落评论数：{段落 idx: 数量}，只返回有评论的段。
+func (s *Service) CommentStats(itemID string) (any, error) {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return nil, errors.New("item_id 不能为空")
+	}
+	v, err := s.api.CommentStats(id, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取段评数量失败: %w", err)
+	}
+	return v, nil
+}
+
+// CommentList 取某段的评论列表；sort 1 热门、3 最新，cursor 传空表示第一页。
+func (s *Service) CommentList(itemID, bookID string, paraIndex int64, cursor string, sort int64) (any, error) {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return nil, errors.New("item_id 不能为空")
+	}
+	if sort != 3 {
+		sort = 1
+	}
+	v, err := s.api.CommentList(id, strings.TrimSpace(bookID), paraIndex, cursor, sort, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取评论失败: %w", err)
+	}
+	return v, nil
+}
+
+// CommentReplies 楼中楼回复；cursor 传空表示第一页。
+func (s *Service) CommentReplies(commentID, cursor string) (any, error) {
+	cid := strings.TrimSpace(commentID)
+	if cid == "" {
+		return nil, errors.New("comment_id 不能为空")
+	}
+	v, err := s.api.CommentReplies(cid, cursor, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取回复失败: %w", err)
+	}
+	return v, nil
+}
+
+// CommentAdd 发段评；para_text 是这一段原文，服务端用来定位。
+func (s *Service) CommentAdd(itemID, bookID string, paraIndex int64, paraText, text string) (any, error) {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return nil, errors.New("item_id 不能为空")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("评论内容不能为空")
+	}
+	v, err := s.api.CommentAdd(id, strings.TrimSpace(bookID), paraIndex, paraText, text, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("发评论失败: %w", err)
+	}
+	return v, nil
+}
+
+// ReplyAdd 回复某条评论；toReplyID 只在回复楼中楼时给。
+func (s *Service) ReplyAdd(itemID, bookID string, paraIndex int64, paraText, rootID, toUserID, text, toReplyID string) (any, error) {
+	id := strings.TrimSpace(itemID)
+	if id == "" {
+		return nil, errors.New("item_id 不能为空")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("回复内容不能为空")
+	}
+	if strings.TrimSpace(rootID) == "" || strings.TrimSpace(toUserID) == "" {
+		return nil, errors.New("root_id 与 to_user_id 都不能为空")
+	}
+	v, err := s.api.ReplyAdd(id, strings.TrimSpace(bookID), paraIndex, paraText, rootID, toUserID, text, toReplyID, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("回复失败: %w", err)
+	}
+	return v, nil
+}
+
+// CommentDigg 点赞 / 取消点赞；isReply 表示目标是回复而不是主评论。
+func (s *Service) CommentDigg(bookID, id string, like, isReply bool, serviceID int64) (any, error) {
+	if strings.TrimSpace(bookID) == "" || strings.TrimSpace(id) == "" {
+		return nil, errors.New("book_id 与 id 都不能为空")
+	}
+	if err := s.api.CommentDigg(strings.TrimSpace(bookID), strings.TrimSpace(id), like, isReply, serviceID, account.GetCookieHeader()); err != nil {
+		return nil, fmt.Errorf("点赞失败: %w", err)
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+// Emojis 评论可用表情。
+func (s *Service) Emojis() (any, error) {
+	v, err := webapi.GetEmojis()
+	if err != nil {
+		return nil, fmt.Errorf("取表情失败: %w", err)
+	}
+	return v, nil
+}
+
+// ---- 分类 / 排行 / 推荐（首页与书城用）----
+
+// Categories 全部分类。
+func (s *Service) Categories() (any, error) {
+	v, err := webapi.GetCategories()
+	if err != nil {
+		return nil, fmt.Errorf("取分类失败: %w", err)
+	}
+	return v, nil
+}
+
+// DefaultRankID 排行榜默认分类（与 Rust 版 api_ranking 的缺省值一致）。
+const DefaultRankID = "1_2_1141"
+
+// Ranking 榜单；rankID 传空用默认榜单。
+func (s *Service) Ranking(rankID string, page int64) (any, error) {
+	id := strings.TrimSpace(rankID)
+	if id == "" {
+		id = DefaultRankID
+	}
+	if page < 0 {
+		page = 0
+	}
+	v, err := webapi.GetRanking(id, page)
+	if err != nil {
+		return nil, fmt.Errorf("取榜单失败: %w", err)
+	}
+	return v, nil
+}
+
+// Recommend 首页推荐。
+func (s *Service) Recommend() (any, error) {
+	v, err := webapi.GetRecommend()
+	if err != nil {
+		return nil, fmt.Errorf("取推荐失败: %w", err)
+	}
+	return v, nil
+}
+
 // AudioPlay 取某章某音色的音频地址（普通 HTTP 音频流，无需解密）。
 func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	if strings.TrimSpace(itemID) == "" || strings.TrimSpace(toneID) == "" {
@@ -247,6 +385,18 @@ func (s *Service) AudioTones(bookID string) (any, error) {
 	v, err := s.api.AudioTones(id)
 	if err != nil {
 		return nil, fmt.Errorf("取音色失败: %w", err)
+	}
+	return v, nil
+}
+
+// AudioNarration 取整章朗读的合成音轨信息（abook_id 来自 AudioTones）。
+func (s *Service) AudioNarration(bookID, itemID, abookID string) (any, error) {
+	if strings.TrimSpace(itemID) == "" || strings.TrimSpace(abookID) == "" {
+		return nil, errors.New("item_id 与 abook_id 都不能为空")
+	}
+	v, err := s.api.AudioNarration(strings.TrimSpace(bookID), strings.TrimSpace(itemID), strings.TrimSpace(abookID))
+	if err != nil {
+		return nil, fmt.Errorf("取朗读音轨失败: %w", err)
 	}
 	return v, nil
 }

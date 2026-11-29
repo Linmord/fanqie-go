@@ -167,3 +167,59 @@ func TestLiveSearch(t *testing.T) {
 	}
 	t.Logf("首条结果: %v / book_id=%v", first["title"], first["id"])
 }
+
+// TestMethodRegistryCoverage 守住网关的方法面：Rust 版前端用到的每一类命令，
+// 这里都必须有对应方法，缺一个就意味着前端迁过来会少一块功能。
+func TestMethodRegistryCoverage(t *testing.T) {
+	g := newGateway()
+	want := []string{
+		// 基本
+		"ping", "search", "bookDetail", "chapters", "chapterContent", "bookshelf", "history",
+		// 听书（Rust 版 audio_* 四条）
+		"audioTones", "audioPlay", "audioTimeline", "audioNarration",
+		// 段评（Rust 版 comment_* 七条）
+		"commentStats", "commentList", "commentReplies", "commentAdd", "commentReply", "commentDigg", "emojis",
+		// 书城（Rust 版 categories / ranking / recommend）
+		"categories", "ranking", "recommend",
+	}
+	for _, name := range want {
+		if _, ok := g.methods[name]; !ok {
+			t.Errorf("网关缺少方法 %q", name)
+		}
+	}
+	if len(g.methods) != len(want) {
+		t.Errorf("方法总数 %d，期望 %d（新增方法时同步更新本测试）", len(g.methods), len(want))
+	}
+}
+
+// TestParamGuards 验证新方法的必填入参缺失时返回结构化错误而不是 panic。
+func TestParamGuards(t *testing.T) {
+	srv := newTestServer(t, "tk")
+	c := dial(t, wsURL(srv, "tk"))
+	readMsg(t, c) // hello
+
+	cases := []struct {
+		id     string
+		method string
+		params map[string]any
+	}{
+		{"g1", "commentStats", map[string]any{}},
+		{"g2", "commentList", map[string]any{}},
+		{"g3", "commentReplies", map[string]any{}},
+		{"g4", "commentAdd", map[string]any{}},
+		{"g5", "commentReply", map[string]any{}},
+		{"g6", "commentDigg", map[string]any{}},
+		{"g7", "audioPlay", map[string]any{}},
+		{"g8", "audioNarration", map[string]any{}},
+	}
+	for _, tc := range cases {
+		send(t, c, map[string]any{"id": tc.id, "method": tc.method, "params": tc.params})
+		resp := readMsg(t, c)
+		if resp["id"] != tc.id {
+			t.Fatalf("%s: 响应 id 不匹配: %v", tc.method, resp)
+		}
+		if resp["ok"] != false {
+			t.Errorf("%s 缺参数应失败，得到 %v", tc.method, resp)
+		}
+	}
+}
