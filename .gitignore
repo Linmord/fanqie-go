@@ -1,0 +1,25 @@
+# 构建产物
+bin/
+*.exe
+
+# 本会话为绕开模块缓存 ACL 问题而用的本地 GOPATH/缓存，不应入库
+.gopath/
+.gomodcache/
+
+# 冒烟与协议测试的临时输出
+*.out
+*.err
+out-as.json
+.testdata/
+# 构建产物与临时目录
+.gopath/
+.gotemp/
+.gotmp/
+bin/
+testdata/
+*.exe
+rd.err
+rd.out
+rd2.png
+rd3.png
+bisect.png
