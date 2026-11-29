@@ -207,6 +207,17 @@ cd ../fanqie-desktop && npm install --include=dev && ./node_modules/.bin/vite bu
 所以 `history()` 的返回是「progress ∪ 云书架」按 `updatedAt` 倒序，形状与 `getCloudShelf()`
 一致，前端可以直接复用书架卡片。作者字段这两个接口都不给，网关按需再查一次详情。
 
+### 「书封页」那些书
+
+番茄 App 的历史页里，只点开过封面、还没进正文的书，章节行显示的是「书封页」而不是章名。
+这类记录**只存在于云书架**（有 `book_type=0` 的条目、`last_operate_time == add_shelf_time`），
+`/api/reader/book/progress` 里没有它们；我们另外穷举了 webapi 与 App 域上四十多条
+`history / recent / click / visit / browse_history` 一类路径，全部 404，没有别的口子。
+
+因此 `history()` 的云书架补漏**不再要求 `lastReadChapterId` 非空**：没读过正文的书也会返回，
+`lastReadChapterId` 为空字符串，前端按「书封页」渲染并让点击落到书籍详情页。代价是
+这类条目拿不到阅读时间，`updatedAt` 只能退回加入书架时间。
+
 ## 已知限制
 
 - **网页端搜索已失效**：fanqienovel.com 的 `searchBookList` 现在返回 null（不再服务端渲染），原 Rust 实现同样搜不到。因此搜索优先走 App 接口，网页端仅作兜底。

@@ -203,9 +203,9 @@ func (s *Service) History() (any, error) {
 				if !ok || !fcutil.Truthy(b["id"]) || seen[fcutil.StrOf(b["id"])] {
 					continue
 				}
-				if !fcutil.Truthy(mgetStr(it, "lastReadChapterId")) {
-					continue
-				}
+				// 没有 lastReadChapterId 的书也要带上：番茄 APP 的历史页把「只点开过
+				// 书封页、没读正文」的书显示为「书封页」，这类记录只存在于云书架里，
+				// 服务端没有别的接口能拉到（history/progress 类端点已穷举，全 404）。
 				seen[fcutil.StrOf(b["id"])] = true
 				items = append(items, it)
 			}
