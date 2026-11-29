@@ -20,6 +20,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -48,23 +49,23 @@ type gateway struct {
 
 func newGateway() *gateway {
 	svc := service.New()
-	return &gateway{
+	g := &gateway{
 		svc: svc,
 		methods: map[string]methodFunc{
 			"ping": func(map[string]any) (any, error) {
 				return map[string]any{"pong": true, "time": time.Now().UTC().Format(time.RFC3339)}, nil
 			},
 			"search": func(p map[string]any) (any, error) {
-				return svc.Search(str(p, "query"))
+				return svc.Search(pickS(p, "query"))
 			},
 			"bookDetail": func(p map[string]any) (any, error) {
-				return svc.BookDetail(str(p, "book_id"))
+				return svc.BookDetail(pickS(p, "book_id", "bookId"))
 			},
 			"chapters": func(p map[string]any) (any, error) {
-				return svc.Chapters(str(p, "book_id"), num(p, "offset"), num(p, "limit"))
+				return svc.Chapters(pickS(p, "book_id", "bookId"), pickN(p, "offset"), pickN(p, "limit"))
 			},
 			"chapterContent": func(p map[string]any) (any, error) {
-				return svc.ChapterContent(str(p, "item_id"), str(p, "book_id"))
+				return svc.ChapterContent(pickS(p, "item_id", "itemId"), pickS(p, "book_id", "bookId"))
 			},
 			"bookshelf": func(map[string]any) (any, error) {
 				return svc.Bookshelf(), nil
@@ -77,35 +78,35 @@ func newGateway() *gateway {
 				return v, nil
 			},
 			"audioTones": func(p map[string]any) (any, error) {
-				return svc.AudioTones(str(p, "book_id"))
+				return svc.AudioTones(pickS(p, "book_id", "bookId"))
 			},
 			"audioPlay": func(p map[string]any) (any, error) {
-				return svc.AudioPlay(str(p, "item_id"), str(p, "tone_id"))
+				return svc.AudioPlay(pickS(p, "item_id", "itemId"), pickS(p, "tone_id", "toneId"))
 			},
 			"audioTimeline": func(p map[string]any) (any, error) {
-				return svc.AudioTimeline(str(p, "book_id"), str(p, "item_id"), str(p, "tone_id"))
+				return svc.AudioTimeline(pickS(p, "book_id", "bookId"), pickS(p, "item_id", "itemId"), pickS(p, "tone_id", "toneId"))
 			},
 			"audioNarration": func(p map[string]any) (any, error) {
-				return svc.AudioNarration(str(p, "book_id"), str(p, "item_id"), str(p, "abook_id"))
+				return svc.AudioNarration(pickS(p, "book_id", "bookId"), pickS(p, "item_id", "itemId"), pickS(p, "abook_id", "abookId"))
 			},
 			"commentStats": func(p map[string]any) (any, error) {
-				return svc.CommentStats(str(p, "item_id"))
+				return svc.CommentStats(pickS(p, "item_id", "itemId"))
 			},
 			"commentList": func(p map[string]any) (any, error) {
-				return svc.CommentList(str(p, "item_id"), str(p, "book_id"), int64(num(p, "para_index")), str(p, "cursor"), int64(num(p, "sort")))
+				return svc.CommentList(pickS(p, "item_id", "itemId"), pickS(p, "book_id", "bookId"), int64(pickN(p, "para_index", "paraIndex")), pickS(p, "cursor"), int64(pickN(p, "sort")))
 			},
 			"commentReplies": func(p map[string]any) (any, error) {
-				return svc.CommentReplies(str(p, "comment_id"), str(p, "cursor"))
+				return svc.CommentReplies(pickS(p, "comment_id", "commentId"), pickS(p, "cursor"))
 			},
 			"commentAdd": func(p map[string]any) (any, error) {
-				return svc.CommentAdd(str(p, "item_id"), str(p, "book_id"), int64(num(p, "para_index")), str(p, "para_text"), str(p, "text"))
+				return svc.CommentAdd(pickS(p, "item_id", "itemId"), pickS(p, "book_id", "bookId"), int64(pickN(p, "para_index", "paraIndex")), pickS(p, "para_text", "paraText"), pickS(p, "text"))
 			},
 			"commentReply": func(p map[string]any) (any, error) {
-				return svc.ReplyAdd(str(p, "item_id"), str(p, "book_id"), int64(num(p, "para_index")),
-					str(p, "para_text"), str(p, "root_id"), str(p, "to_user_id"), str(p, "text"), str(p, "to_reply_id"))
+				return svc.ReplyAdd(pickS(p, "item_id", "itemId"), pickS(p, "book_id", "bookId"), int64(pickN(p, "para_index", "paraIndex")),
+					pickS(p, "para_text", "paraText"), pickS(p, "root_id", "rootId"), pickS(p, "to_user_id", "toUserId"), pickS(p, "text"), pickS(p, "to_reply_id", "toReplyId"))
 			},
 			"commentDigg": func(p map[string]any) (any, error) {
-				return svc.CommentDigg(str(p, "book_id"), str(p, "id"), truthy(p, "like"), truthy(p, "is_reply"), int64(num(p, "service_id")))
+				return svc.CommentDigg(pickS(p, "book_id", "bookId"), pickS(p, "id"), pickB(p, "like"), pickB(p, "is_reply", "isReply"), int64(pickN(p, "service_id", "serviceId")))
 			},
 			"emojis": func(map[string]any) (any, error) {
 				return svc.Emojis()
@@ -114,13 +115,17 @@ func newGateway() *gateway {
 				return svc.Categories()
 			},
 			"ranking": func(p map[string]any) (any, error) {
-				return svc.Ranking(str(p, "rank_id"), int64(num(p, "page")))
+				return svc.Ranking(pickS(p, "rank_id", "rankId"), int64(pickN(p, "page")))
 			},
 			"recommend": func(map[string]any) (any, error) {
 				return svc.Recommend()
 			},
 		},
 	}
+	for name, fn := range nativeMethods(svc) {
+		g.methods[name] = fn
+	}
+	return g
 }
 
 func (g *gateway) methodNames() []string {
@@ -199,7 +204,9 @@ func main() {
 	})
 	mux.HandleFunc("/ws", g.handleWS(tk))
 	if *staticDir != "" {
-		mux.Handle("/", spaHandler(*staticDir))
+		// 前端是单页应用，运行时才知道令牌；页面里注入一段 boot 脚本，
+		// 浏览器打开就不用再手工拼 ?token=。
+		mux.Handle("/", spaHandler(*staticDir, tk))
 	} else {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "未托管前端；用 -static <目录> 指定，或只连接 /ws", http.StatusNotFound)
@@ -377,7 +384,8 @@ func truthy(p map[string]any, k string) bool {
 }
 
 // spaHandler 托管静态文件，找不到实体文件时回落到 index.html（前端路由用）。
-func spaHandler(dir string) http.Handler {
+// 返回首页时把网关地址与令牌注入 boot 脚本，前端据此直接连 WS。
+func spaHandler(dir, token string) http.Handler {
 	fs := http.FileServer(http.Dir(dir))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := filepath.Clean("/" + r.URL.Path)
@@ -386,6 +394,33 @@ func spaHandler(dir string) http.Handler {
 			fs.ServeHTTP(w, r)
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+		serveIndex(w, r, filepath.Join(dir, "index.html"), token)
 	})
+}
+
+// serveIndex 读取 index.html，在 </head> 前插一段 window.__FANQIE_WS__，
+// 让前端知道令牌；注入失败就退回原样发送，保证页面一定能打开。
+func serveIndex(w http.ResponseWriter, r *http.Request, path, token string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		http.Error(w, "找不到前端页面；确认 -static 指向 vite build 出来的 dist", http.StatusNotFound)
+		return
+	}
+	boot, err := json.Marshal(map[string]string{"token": token, "path": "/ws"})
+	if err != nil {
+		boot = []byte("{}")
+	}
+	script := "<script>window.__FANQIE_WS__=" + string(boot) + ";</script>"
+	page := string(raw)
+	if i := strings.Index(page, "</head>"); i >= 0 {
+		page = page[:i] + script + page[i:]
+	} else {
+		page = script + page
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.WriteString(w, page)
 }

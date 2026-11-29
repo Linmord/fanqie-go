@@ -187,8 +187,28 @@ func TestMethodRegistryCoverage(t *testing.T) {
 			t.Errorf("网关缺少方法 %q", name)
 		}
 	}
-	if len(g.methods) != len(want) {
-		t.Errorf("方法总数 %d，期望 %d（新增方法时同步更新本测试）", len(g.methods), len(want))
+
+	// 平替 Tauri 前端用的 camelCase 方法（native.go），参数名与前端一一对应。
+	nativeWant := []string{
+		"getBookshelf", "addToBookshelf", "removeFromBookshelf", "updateBookshelfItem", "replaceBookshelf",
+		"getBookmarks", "saveBookmarks", "getSettings", "saveSettings", "getAppearance", "setAppearance",
+		"bossKeyRegistered", "getMoyuPrefs", "saveMoyuPrefs",
+		"getQrcode", "checkQrcode", "getUser", "logout",
+		"getCloudShelf", "addToCloudShelf", "removeFromCloudShelf", "updateCloudProgress",
+		"commentEmojis", "audioPlayInfo", "audioTimepoints", "bookDetail",
+	}
+	for _, name := range nativeWant {
+		if _, ok := g.methods[name]; !ok {
+			t.Errorf("网关缺少前端方法 %q", name)
+		}
+	}
+
+	// snake_case 与 camelCase 两套名字要能同时存在，数量只增不减。
+	if len(g.methods) < len(want) {
+		t.Errorf("方法总数 %d，少于 snake_case 的 %d 条", len(g.methods), len(want))
+	}
+	if dup := len(want) + len(nativeWant) - len(g.methods); dup > 0 {
+		t.Logf("camelCase 方法有 %d 条与 snake_case 同名，已覆盖", dup)
 	}
 }
 

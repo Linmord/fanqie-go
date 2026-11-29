@@ -22,6 +22,10 @@ type Service struct {
 // New 创建业务门面。
 func New() *Service { return &Service{api: appapi.New()} }
 
+// API 暴露底层 App 客户端：正文缓存（chapters）要与网关共用同一个实例，
+// 否则会重复注册设备、各走一套节流。
+func (s *Service) API() *appapi.AppApi { return s.api }
+
 // BookList 兼容两种形状：裸数组，以及 {books:[...]} 包装。
 func BookList(v any) []any {
 	switch t := v.(type) {
