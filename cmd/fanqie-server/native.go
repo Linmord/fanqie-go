@@ -119,11 +119,12 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if bookID == "" {
 			return nil, errBookID
 		}
-		v, err := webapi.GetChapters(bookID)
+		// 目录走 App 通道（网页详情页已失效），一次全量返回
+		v, err := svc.Chapters(bookID, 0, service.MaxChapterLimit)
 		if err != nil {
 			return nil, err
 		}
-		arr := service.BookList(v)
+		arr := service.BookList(mget(v, "chapters"))
 		if len(arr) == 0 {
 			return []any{}, nil
 		}
@@ -285,7 +286,7 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if items == nil {
 			items = []any{}
 		}
-		backfillBooks(items, 0)
+		backfillBooks(items, 0, svc.BookDetail)
 		// 与 Rust 版一致：最近读过的排在最前
 		sort.SliceStable(items, func(i, j int) bool {
 			return fcutil.StrOf(mget(items[i], "updatedAt")) > fcutil.StrOf(mget(items[j], "updatedAt"))
@@ -305,7 +306,7 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		}
 		// 历史条目和书架条目一样缺作者：详情接口只给书名封面简介。
 		// 历史动辄上百本，全查一遍太久，只补最前面这些（页面上先看到的）。
-		backfillBooks(items, historyBackfillLimit)
+		backfillBooks(items, historyBackfillLimit, svc.BookDetail)
 		sort.SliceStable(items, func(i, j int) bool {
 			return fcutil.StrOf(mget(items[i], "updatedAt")) > fcutil.StrOf(mget(items[j], "updatedAt"))
 		})
@@ -340,7 +341,7 @@ const historyBackfillLimit = 40
 // backfillBooks 云书架只带 id 与标题，作者/分类要补：先用本地书架缓存，
 // 仍缺作者的书再并发查详情（对应 Rust 版 account_get_cloud_shelf）。
 // limit <= 0 表示不设上限。
-func backfillBooks(items []any, limit int) {
+func backfillBooks(items []any, limit int, detail func(string) (any, error)) {
 	cached := map[string]any{}
 	for _, it := range service.BookList(store.GetBookshelf()) {
 		if book, ok := mget(it, "book").(map[string]any); ok {
@@ -383,7 +384,10 @@ func backfillBooks(items []any, limit int) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			v, err := webapi.GetBookDetail(fcutil.StrOf(b["id"]))
+			if detail == nil {
+				return
+			}
+			v, err := detail(fcutil.StrOf(b["id"]))
 			if err != nil {
 				return
 			}

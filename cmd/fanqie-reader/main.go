@@ -702,6 +702,10 @@ func (a *reader) openDetail(bookID string) {
 	if strings.TrimSpace(bookID) == "" {
 		return
 	}
+	// 界面测试里没有装配 Service，直接返回，免得空指针崩在 goroutine 里
+	if a.svc == nil {
+		return
+	}
 	a.busy = true
 	a.backMode = a.mode
 	a.status = "加载详情…"

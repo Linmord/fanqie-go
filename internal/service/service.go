@@ -66,14 +66,15 @@ func (s *Service) BookDetail(bookID string) (any, error) {
 	if id == "" {
 		return nil, errors.New("book_id 不能为空")
 	}
-	v, err := webapi.GetBookDetail(id)
+	// 网页详情页 2026-11-30 起整站返回空响应，改走 App 签名通道。
+	info, err := s.api.BookInfo(id)
 	if err != nil {
 		return nil, fmt.Errorf("取详情失败: %w", err)
 	}
-	if v == nil {
-		return nil, errors.New("未取到该书详情，请确认 book_id")
+	if book := appapi.NormalizeBook(info); book != nil {
+		return book, nil
 	}
-	return v, nil
+	return nil, errors.New("未取到该书详情，请确认 book_id")
 }
 
 // 目录分页默认值与上限。
@@ -88,11 +89,12 @@ func (s *Service) Chapters(bookID string, offset, limit int) (any, error) {
 	if id == "" {
 		return nil, errors.New("book_id 不能为空")
 	}
-	v, err := webapi.GetChapters(id)
+	// 同理：目录也走 App 通道，一次拿全量章节。
+	raw, err := s.api.Catalog(id)
 	if err != nil {
 		return nil, fmt.Errorf("取目录失败: %w", err)
 	}
-	all := BookList(v)
+	all := appapi.NormalizeCatalog(id, raw)
 	if len(all) == 0 {
 		return nil, errors.New("目录为空，请确认 book_id")
 	}
