@@ -1,0 +1,334 @@
+// fanqie-server 面向界面的本地服务：WebSocket 承载业务调用，可选托管前端静态文件。
+//
+// 协议（新行分隔不适用，走 WS 帧）：
+//
+//	请求  {"id":"1","method":"search","params":{"query":"剑来"}}
+//	成功  {"id":"1","ok":true,"result":{...}}
+//	失败  {"id":"1","ok":false,"error":{"message":"..."}}
+//	推送  {"event":"hello","data":{...}}
+//
+// 安全：只绑回环地址；连接必须带 ?token=（启动时随机生成），
+// 以免浏览器里任意网页 drive-by 调用本机服务。
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/service"
+)
+
+const serverVersion = "0.1.0"
+
+// methodFunc 是一个 WS 方法：入参为解好的 params，返回可直接 JSON 化的结果。
+type methodFunc func(map[string]any) (any, error)
+
+type gateway struct {
+	svc     *service.Service
+	methods map[string]methodFunc
+}
+
+func newGateway() *gateway {
+	svc := service.New()
+	return &gateway{
+		svc: svc,
+		methods: map[string]methodFunc{
+			"ping": func(map[string]any) (any, error) {
+				return map[string]any{"pong": true, "time": time.Now().UTC().Format(time.RFC3339)}, nil
+			},
+			"search": func(p map[string]any) (any, error) {
+				return svc.Search(str(p, "query"))
+			},
+			"bookDetail": func(p map[string]any) (any, error) {
+				return svc.BookDetail(str(p, "book_id"))
+			},
+			"chapters": func(p map[string]any) (any, error) {
+				return svc.Chapters(str(p, "book_id"), num(p, "offset"), num(p, "limit"))
+			},
+			"chapterContent": func(p map[string]any) (any, error) {
+				return svc.ChapterContent(str(p, "item_id"), str(p, "book_id"))
+			},
+			"bookshelf": func(map[string]any) (any, error) {
+				return svc.Bookshelf(), nil
+			},
+			"history": func(p map[string]any) (any, error) {
+				v, err := svc.History()
+				if err != nil {
+					return nil, err
+				}
+				return v, nil
+			},
+			"audioTones": func(p map[string]any) (any, error) {
+				return svc.AudioTones(str(p, "book_id"))
+			},
+		},
+	}
+}
+
+func (g *gateway) methodNames() []string {
+	names := make([]string, 0, len(g.methods))
+	for k := range g.methods {
+		names = append(names, k)
+	}
+	return names
+}
+
+// ---- 报文 ----
+
+type request struct {
+	ID     string         `json:"id"`
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+type response struct {
+	ID     string   `json:"id"`
+	OK     bool     `json:"ok"`
+	Result any      `json:"result,omitempty"`
+	Error  *errInfo `json:"error,omitempty"`
+}
+
+type errInfo struct {
+	Message string `json:"message"`
+}
+
+type event struct {
+	Event string `json:"event"`
+	Data  any    `json:"data"`
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:8787", "监听地址，建议只绑回环")
+	staticDir := flag.String("static", "", "前端静态目录；非空则一并托管（SPA 回落 index.html）")
+	dataDir := flag.String("data-dir", "", "数据目录；缺省取 FANQIE_DATA_DIR，再次取系统配置目录下的 fanqie-go")
+	token := flag.String("token", "", "连接令牌；缺省随机生成")
+	flag.Parse()
+
+	root := *dataDir
+	if root == "" {
+		root = os.Getenv("FANQIE_DATA_DIR")
+	}
+	if root == "" {
+		cfg, err := os.UserConfigDir()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "无法确定数据目录: %v\n", err)
+			os.Exit(1)
+		}
+		root = filepath.Join(cfg, "fanqie-go")
+	}
+	fcutil.InitRoot(root)
+
+	tk := strings.TrimSpace(*token)
+	if tk == "" {
+		var err error
+		if tk, err = randomToken(); err != nil {
+			fmt.Fprintf(os.Stderr, "生成令牌失败: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	tokenPath := filepath.Join(root, "ws-token.txt")
+	if err := os.MkdirAll(root, 0o700); err == nil {
+		if err := os.WriteFile(tokenPath, []byte(tk), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "写入 ws-token.txt 失败: %v\n", err)
+		}
+	}
+
+	g := newGateway()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, "{\"ok\":true,\"version\":%q,\"methods\":%d}\n", serverVersion, len(g.methods))
+	})
+	mux.HandleFunc("/ws", g.handleWS(tk))
+	if *staticDir != "" {
+		mux.Handle("/", spaHandler(*staticDir))
+	} else {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "未托管前端；用 -static <目录> 指定，或只连接 /ws", http.StatusNotFound)
+		})
+	}
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	fmt.Fprintf(os.Stderr, "fanqie-server %s\n  WS:  ws://%s/ws?token=%s\n  数据: %s\n  令牌文件: %s\n",
+		serverVersion, *addr, tk, root, tokenPath)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "服务异常退出: %v\n", err)
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		fmt.Fprintln(os.Stderr, "收到退出信号，正在关闭…")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}
+}
+
+// handleWS 接受连接并在单条连接上并发处理请求。
+func (g *gateway) handleWS(token string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("token") != token {
+			http.Error(w, "token 无效", http.StatusUnauthorized)
+			return
+		}
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			// 令牌已挡住未授权方；此处放开 Origin 以兼容 tauri:// 等非 http 来源
+			InsecureSkipVerify: true,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "WS 握手失败: %v\n", err)
+			return
+		}
+		defer c.CloseNow()
+		c.SetReadLimit(1 << 20)
+
+		// 不用 r.Context()：连接被接管后该 ctx 可能被取消
+		ctx := context.Background()
+		var writeMu sync.Mutex
+		send := func(v any) error {
+			b, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			return c.Write(ctx, websocket.MessageText, b)
+		}
+
+		if err := send(event{Event: "hello", Data: map[string]any{
+			"version": serverVersion,
+			"methods": g.methodNames(),
+		}}); err != nil {
+			fmt.Fprintf(os.Stderr, "发送 hello 事件失败: %v\n", err)
+		}
+
+		for {
+			typ, data, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			go g.dispatch(ctx, data, send)
+		}
+	}
+}
+
+func (g *gateway) dispatch(ctx context.Context, raw []byte, send func(any) error) {
+	req, err := decodeRequest(raw)
+	if err != nil {
+		if err := send(response{OK: false, Error: &errInfo{Message: "报文解析失败: " + err.Error()}}); err != nil {
+			fmt.Fprintf(os.Stderr, "发送解析失败响应失败: %v\n", err)
+		}
+		return
+	}
+	fn, ok := g.methods[req.Method]
+	if !ok {
+		if err := send(response{ID: req.ID, OK: false, Error: &errInfo{Message: "未知方法: " + req.Method}}); err != nil {
+			fmt.Fprintf(os.Stderr, "发送未知方法响应失败: %v\n", err)
+		}
+		return
+	}
+	res, err := fn(req.Params)
+	if err != nil {
+		if err := send(response{ID: req.ID, OK: false, Error: &errInfo{Message: err.Error()}}); err != nil {
+			fmt.Fprintf(os.Stderr, "发送执行出错响应失败: %v\n", err)
+		}
+		return
+	}
+	if err := send(response{ID: req.ID, OK: true, Result: res}); err != nil {
+		fmt.Fprintf(os.Stderr, "发送执行成功响应失败: %v\n", err)
+	}
+}
+
+func decodeRequest(raw []byte) (request, error) {
+	var req request
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil {
+		return req, err
+	}
+	if strings.TrimSpace(req.Method) == "" {
+		return req, errors.New("method 不能为空")
+	}
+	return req, nil
+}
+
+// ---- 辅助 ----
+
+func randomToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func str(p map[string]any, k string) string {
+	if s, ok := p[k].(string); ok {
+		return s
+	}
+	return ""
+}
+
+func num(p map[string]any, k string) int {
+	switch v := p[k].(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+	case float64:
+		return int(v)
+	case string:
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+// spaHandler 托管静态文件，找不到实体文件时回落到 index.html（前端路由用）。
+func spaHandler(dir string) http.Handler {
+	fs := http.FileServer(http.Dir(dir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := filepath.Clean("/" + r.URL.Path)
+		target := filepath.Join(dir, clean)
+		if st, err := os.Stat(target); err == nil && !st.IsDir() {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+	})
+}
