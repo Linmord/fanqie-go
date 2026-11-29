@@ -158,6 +158,25 @@ FANQIE_LIVE=1 go test ./cmd/fanqie-server/ -run TestLiveSearch -v   # 真网络�
 
 写操作（`commentAdd` / `commentReply` / `commentDigg`）没有登录态会直接返回「请先登录番茄账号」，不会静默失败。
 `TestMethodRegistryCoverage` 守住这个清单：少一个方法测试就红，新增方法时同步更新它。
+
+### 平替 fanqie-desktop 前端
+
+除了上面这套 snake_case 方法，网关还额外注册了 40 个 camelCase 方法（`cmd/fanqie-server/native.go`），
+名字和参数与 `fanqie-desktop/src/services/native.ts` 的 Tauri 命令一一对应，
+返回形状也按前端需要的整形（`chapters` 回裸数组、`chapterContent` 回 `{content,fontCss,paraIdx}`、
+`search` 回 `{books,total,hasMore}`、`getCloudShelf` 回按最近阅读倒序的 `BookshelfItem[]` 并补全作者）。
+
+因此可以不装 Tauri 直接用浏览器跑桌面版界面：
+
+```bash
+cd ../fanqie-desktop && npm install --include=dev && ./node_modules/.bin/vite build
+./bin/fanqie-server.exe -static ../fanqie-desktop/dist -data-dir ./runtime
+# 打开终端打印的 http://127.0.0.1:8787/
+```
+
+托管时 `serveIndex` 会把 `window.__FANQIE_WS__ = {token, path}` 注入 `index.html`，
+前端 `src/services/ws.ts` 拿到就直接连本机网关，不用手动填令牌。
+纯桌面能力（摸鱼小窗拖拽、老板键、窗口全屏）在网页里由浏览器 API 兜底，行为一致但不依赖 Tauri。
 请求在同一连接上并发处理，响应按 `id` 对应，不保证顺序。
 
 书籍对象在 App 与网页两条路径上键名一致：
