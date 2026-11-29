@@ -2,35 +2,34 @@
 bin/
 *.exe
 
-# 本会话为绕开模块缓存 ACL 问题而用的本地 GOPATH/缓存，不应入库
+# 本会话为绕开模块缓存 ACL 问题而用的本地 GOPATH / 缓存，不入库
 .gopath/
 .gomodcache/
-
-# 冒烟与协议测试的临时输出
-*.out
-*.err
-out-as.json
-.testdata/
-# 构建产物与临时目录
-.gopath/
 .gotemp/
 .gotmp/
-bin/
+
+# 运行期数据（登录态、书架缓存、WS 令牌）
+.runtime/
 testdata/
-*.exe
+
+# 测试与冒烟脚本的临时输出
+*.out
+*.err
+.testdata/
+out-as.json
 rd.err
 rd.out
 rd2.png
 rd3.png
 bisect.png
 
-# 误提交的临时草稿与截图
-glass.md
-glass*.png
-
-# 走查脚本与临时浏览器 profile
+# 走查脚本、临时浏览器 profile 与截图
 walk.cjs
+*.cjs
 .edgeprobe/
 .edgewalk/
 .shots/
-.runtime/
+
+# 误提交过的临时草稿
+glass.md
+glass*.png

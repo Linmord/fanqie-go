@@ -195,7 +195,10 @@ App 的「排行榜」是一个 `show_type=117` 的 cell，一个 cell 按 `cell
 | `recommend` `finish` `tomato` `dark_horse` `hot_search` | 推荐榜 / 完本榜 / 番茄榜 / 黑马榜 / 热搜榜 | **APP 签名通道** + 排行榜 cell `6800923207869136909` 的 sub 0–4 |
 | `audio_hot` | 听书榜 | **APP 签名通道** + 听书榜 cell `6812858334333370375` sub 0 |
 | `top` | 巅峰榜 | 网页通道 `/api/author/misc/top_book_list/v1/` |
-| `random` | 换一批 | 网页通道 `/reading/bookapi/ranklist/random`，每次不同，可用 limit 多拉几轮去重 |
+| `random` | 换一批 | **APP 签名通道** `/bookapi/ranklist/random`，一次 15 本，按 limit 多拉几轮去重 |
+
+前端「换一批」并不需要调用 `random`：**同一个 cell 榜每重新请求一次就换一批新书**（实测连拉 4 次
+推荐榜，30 本全不一样），所以按钮做的事就是把当前榜重拉一遍，tab 停在原地。`random` 留着当兜底。
 
 ### 为什么 cell 榜必须走 APP 签名通道
 
@@ -215,16 +218,17 @@ App 的「排行榜」是一个 `show_type=117` 的 cell，一个 cell 按 `cell
 
 - `cell_id` 必须是 19 位全值。JSON 当数字解析会丢精度，全都按字符串拼。
 - `offset` / `limit` / `cell_gender` 对 `cell/change` 完全无效（换个值返回同一批 JSON），
-  所以 cell 榜不翻页，`hasMore` 恒 `false`；「换一批」只能走 `ranklist/random`。
+  所以 cell 榜不翻页，`hasMore` 恒 `false`。
+- 但**重复请求同一个 cell 会得到新的一批书**（服务端按请求重算），这才是「换一批」的实现方式；
+  早先误以为榜单是固定 30 本、只能靠 `ranklist/random` 换，那是错的。
 - 不带 `change_type=1` 时 `book_data` 是空的——这是最容易踩的一脚。
 - 男频/女频的高分、新上 cell（`6862907148259557384` 等）在**两条通道上都已下线**（返回无 cell），
   故不再收录，保持 `rankBoards` 只列真正有数据的榜。
-- 「新书榜 / 书友榜 / 追更榜」在 APK dex 的全部字符串表里都搜不到路径，
-  站点 `activity_api/get_multi_rank_list` 那一套在 fanqienovel.com 上 404，暂时接不了。
 - 老的 `/api/rank/category/list`（分类榜）线上恒返回空，别再往那条路上接。
-- App 里确认存在的榜只有上面这些；「新书榜 / 书友榜 / 追更榜」在 dex 全字符串表里查不到，
-  属于别的产品线或者旧版本，不要再去猜 `rank_name`（已爆破约 250 个，只有
-  `popular` / `hot_search` / `finish` 三个有效，各 15 本）。
+- 「新书榜 / 书友榜 / 追更榜」接不了：这三个名字在 APK dex 的全部字符串表里查不到路径，
+  站点 `activity_api/get_multi_rank_list` 那一套在 fanqienovel.com 上 404；
+  `rank_name` 参数已爆破约 250 个，只有 `popular` / `hot_search` / `finish` 三个有效，各 15 本。
+- App 的榜单页本来是 WebView（`rank.html`），该页服务端已 404，别指望从页面 JS 里找参数。
 
 ## 冒烟验证
 
