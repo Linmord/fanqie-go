@@ -9,7 +9,7 @@
 internal/fcrypto    签名与加密（SM3 / Simon-4-72 / SPECK-64 / AES-CBC / TTEncrypt）
 internal/fcutil     HTTP 链式请求、JS 松散 JSON 语义、路径管理
 internal/appapi     App 接口：设备注册 → 密钥交换 → 签名请求 → 正文解密
-internal/webapi     网页端接口：详情、目录、分类、排行、字体混淆解码
+internal/webapi     网页端接口：分类、排行、字体混淆解码（详情与目录已移到 appapi）
 internal/chapters   章节内存 + 磁盘缓存与预取
 internal/account    扫码登录、云端书架
 internal/store      书架 / 设置 / 书签的本地 JSON 存储
@@ -287,6 +287,25 @@ GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=196
 `history()` = `read_history`（全量，含书封页）∪ 云书架（没打开过的）∪ progress（只补章节）。
 条目额外带 `readAt`（最近阅读时间）与 `readSource`（从哪儿点进去的）。
 实测一个 500+ 本的账号：507 本历史、其中 325 本只有「书封页」。
+
+## 详情与目录：走 App 签名通道
+
+2026-11-30 起 `https://fanqienovel.com/page/<book_id>` 整站失效——HTTP 200 但
+`Content-Length: 0`，页面里既没有 `__INITIAL_STATE__` 也没有章节列表。原先详情与目录
+全靠解析这一页，结果目录恒为空、阅读页卡在加载画面。首页 / 搜索页 / 正文页
+`/reader/<item_id>` 都还正常，只有详情页挂了。
+
+现在两者都走 App 接口（GET + 签名，不需要 Cookie）：
+
+| 用途 | 接口 | 关键字段 |
+|---|---|---|
+| 书目详情 | `/reading/bookapi/multi-detail/v1/?book_id=<id>` | `data[0]` 是 197 个字段：book_name / author / abstract / thumb_url / category / word_number / creation_status / last_chapter_title / read_count / content_chapter_number |
+| 全量目录 | `/reading/bookapi/directory/all_items/v1/?book_id=<id>` | `data.item_data_list`，582 章一次返回，每项含 item_id / title / volume_name / chapter_word_number |
+
+`book_id` 只能给一个：重复同名参数服务端只认最后一个，逗号分隔或 JSON 数组都报
+`100103 book_id无效`，所以不做批量合并。
+
+`webapi.GetBookDetail` / `webapi.GetChapters` 保留但已标 `Deprecated`，站点若恢复还能用。
 
 ## 已知限制
 

@@ -44,9 +44,12 @@ func main() {
 			fmt.Println("需要 book_id")
 			os.Exit(2)
 		}
-		res, err := webapi.GetBookDetail(id)
+		api := appapi.New()
+		api.Warm()
+		raw, err := api.BookInfo(id)
 		must(err)
-		fmt.Println("== webapi.GetBookDetail:", id, "==")
+		res := appapi.NormalizeBook(raw)
+		fmt.Println("== appapi.BookInfo:", id, "==")
 		printBookDetail(res)
 	case "flow":
 		q := argOr(os.Args, 2, "剑来")
@@ -61,14 +64,15 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("      book_id =", bookID)
-		ch, err := webapi.GetChapters(bookID)
+		raw, err := api.Catalog(bookID)
 		must(err)
+		ch := appapi.NormalizeCatalog(bookID, raw)
 		itemID := firstItemID(ch)
 		if itemID == "" {
 			fmt.Println("  未能从 GetChapters 取到 item_id")
 			os.Exit(1)
 		}
-		fmt.Println("[2/4] webapi.GetChapters OK, item_id =", itemID)
+		fmt.Printf("[2/4] appapi.Catalog OK，%d 章，首章 item_id = %s\n", len(ch), itemID)
 		m, err := api.FetchChapters([]string{itemID}, bookID, 1)
 		must(err)
 		txt, ok := m[itemID]
@@ -228,8 +232,19 @@ func printBookDetail(res any) {
 		fmt.Println("(结果无法解析)")
 		return
 	}
-	fmt.Println("书名:", fcutil.StrOf(m["book_name"]), "/ 作者:", fcutil.StrOf(m["author"]))
-	fmt.Println("简介:", trunc(fcutil.StrOf(m["abstract"]), 80))
+	fmt.Println("书名:", firstStr(m, "title", "book_name"), "/ 作者:", fcutil.StrOf(m["author"]))
+	fmt.Println("状态:", fcutil.StrOf(m["status"]), "/ 字数:", fcutil.StrOf(m["wordCount"]), "/ 分类:", fcutil.StrOf(m["category"]))
+	fmt.Println("简介:", trunc(firstStr(m, "description", "abstract"), 80))
+}
+
+// firstStr 按顺序取第一个非空字符串字段，兼容整形前后的字段名。
+func firstStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s := fcutil.StrOf(m[k]); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func firstBookID(res any) string {

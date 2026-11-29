@@ -311,6 +311,11 @@ func getPageState(bookID string) (any, error) {
 	return e.state, nil
 }
 
+// GetBookDetail 从网页详情页解析书目。
+//
+// Deprecated: 2026-11-30 起 fanqienovel.com/page/<id> 返回 200 但正文 0 字节，
+// 这个函数恒返回 (nil, nil)。详情与目录已改走 internal/appapi（BookInfo / Catalog）。
+// 保留是因为站点若恢复还要用，切勿再在业务层调用。
 func GetBookDetail(bookID string) (any, error) {
 	state, err := getPageState(bookID)
 	if err != nil {
@@ -323,6 +328,9 @@ func GetBookDetail(bookID string) (any, error) {
 	return nil, nil
 }
 
+// GetChapters 从网页详情页解析目录。
+//
+// Deprecated: 同 GetBookDetail，依赖的 /page/<id> 已失效，恒返回空数组。
 func GetChapters(bookID string) (any, error) {
 	state, err := getPageState(bookID)
 	if err != nil {
