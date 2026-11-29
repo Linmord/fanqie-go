@@ -1,0 +1,786 @@
+// Package appapi 番茄 APP 接口（reading.snssdk.com）客户端：设备注册 → 密钥交换 → 签名请求 → 解密正文，
+// 以及段评、搜索、听书。逐函数移植自 fanqie-desktop 的 appapi.rs（Rust），默认值/控制流/重试语义保持一致。
+package appapi
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"fanqie-go/internal/fcrypto"
+	"fanqie-go/internal/fcutil"
+)
+
+const (
+	AID      = "1967"
+	APP_BASE = "https://reading.snssdk.com/reading"
+	// 段评接口在这个域名上明显更快（约 0.5s，reading.snssdk.com 要 3s+）
+	COMMENT_HOST = "https://api5-normal-sinfonlinec.fqnovel.com"
+	COMMENT_BASE = COMMENT_HOST + "/novel/commentapi"
+	APP_UA       = "com.dragon.read"
+	REGISTER_URL = "https://i.snssdk.com/service/2/device_register/?tt_data=a"
+
+	TIMEOUT     = 30 // 秒
+	INTERVAL    = 6 * time.Second
+	BATCH_SIZE  = 30
+	MAX_DEVICES = 3
+)
+
+// sharedKey 正文密钥交换用的共享密钥（与 Rust crypto::SHARED_KEY 同值；
+// fcrypto 里的同名变量未导出且边界禁止改动 fcrypto，故按原值在此复刻）
+var sharedKey = [16]byte{172, 37, 198, 125, 221, 143, 56, 193, 179, 122, 35, 72, 130, 142, 34, 46}
+
+// Device 匿名设备（字段名与 Rust serde 一致，device.json 持久化）
+type Device struct {
+	DeviceID    string `json:"device_id"`
+	InstallID   string `json:"install_id"`
+	DeviceType  string `json:"device_type"`
+	DeviceBrand string `json:"device_brand"`
+}
+
+// Ready 就绪后的设备与正文密钥快照
+type Ready struct {
+	Device Device
+	Key    []byte
+}
+
+type appState struct {
+	device      *Device
+	key         []byte
+	keyVersion  any
+	devicesMade int
+}
+
+// AppApi 番茄 APP 接口客户端（并发安全）
+type AppApi struct {
+	mu          sync.Mutex
+	st          appState
+	lastMu      sync.Mutex
+	lastRequest time.Time
+}
+
+// New 构造客户端
+func New() *AppApi { return &AppApi{} }
+
+// reBig 听书接口响应里超过 2^53 的裸数字先转成字符串再解析，免得前端丢精度；
+// 只认未转义的 "key": 形式，嵌在字符串里的 JSON（\"key\":）不动
+var reBig = regexp.MustCompile(`"(\w+)":(\d{16,})([,}\]])`)
+
+func maxDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// signHeaders 对请求签名并把 []fcrypto.Header 转成 fcutil.Headers 的形态；body 为 nil 表示不参与 X-SS-STUB
+func signHeaders(rawURL string, body []byte) [][2]string {
+	hs, err := fcrypto.SignRequest(rawURL, body)
+	if err != nil {
+		// 签名失败不应 panic 进程；返回空表让请求自然失败
+		return nil
+	}
+	out := make([][2]string, 0, len(hs))
+	for _, h := range hs {
+		out = append(out, [2]string{h.Name, h.Value})
+	}
+	return out
+}
+
+// ready 确保设备与正文密钥可用（对应 appapi.rs ready）
+func (a *AppApi) ready() (Ready, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.st.device == nil || a.st.key == nil {
+		if a.st.device == nil && !loadCache(&a.st) {
+			d, err := registerDevice(&a.st)
+			if err != nil {
+				return Ready{}, err
+			}
+			a.st.device = &d
+		}
+		if a.st.key == nil {
+			if err := registerKey(&a.st); err != nil {
+				return Ready{}, err
+			}
+		}
+		saveCache(&a.st)
+	}
+	key := append([]byte(nil), a.st.key...)
+	return Ready{Device: *a.st.device, Key: key}, nil
+}
+
+// Warm 启动时预热：提前注册设备和正文密钥，避免用户第一次读书时才等这两次请求
+func (a *AppApi) Warm() {
+	if _, err := a.ready(); err != nil {
+		fmt.Fprintf(os.Stderr, "预热设备注册失败，留待首次使用时重试: %v\n", err)
+	}
+}
+
+// recoverDevice 空响应后的设备重生（对应 appapi.rs recover_device）
+func (a *AppApi) recoverDevice() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.st.devicesMade >= MAX_DEVICES {
+		return errors.New("APP 接口持续返回空响应，设备注册次数已达上限")
+	}
+	d, err := registerDevice(&a.st)
+	if err != nil {
+		return err
+	}
+	a.st.device = &d
+	a.st.key = nil
+	if err := registerKey(&a.st); err != nil {
+		return err
+	}
+	saveCache(&a.st)
+	return nil
+}
+
+// resetKey 密钥失效后重新注册密钥（对应 appapi.rs reset_key）
+func (a *AppApi) resetKey() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.st.key = nil
+	if err := registerKey(&a.st); err != nil {
+		return err
+	}
+	saveCache(&a.st)
+	return nil
+}
+
+// throttle 两次请求之间至少隔 INTERVAL（对应 appapi.rs throttle）
+func (a *AppApi) throttle() {
+	a.lastMu.Lock()
+	var wait time.Duration
+	if !a.lastRequest.IsZero() {
+		if d := INTERVAL - time.Since(a.lastRequest); d > 0 {
+			wait = d
+		}
+	}
+	a.lastMu.Unlock()
+	if wait > 0 {
+		time.Sleep(wait)
+	}
+}
+
+// signedGet 带签名的 GET（对应 appapi.rs signed_get）
+// signedGet 签名 GET。注意：这里**不能**附带 Cookie——实测带上登录态会让正文
+// 返回按账号密钥加密的内容，解密失败报「正文密钥失效」。原 Rust 实现同样只在
+// 评论接口显式传 Cookie，其余路径一律不带。
+func (a *AppApi) signedGet(rawURL string, timeout uint64) (*fcutil.Resp, error) {
+	return fcutil.Get(rawURL).
+		Headers(signHeaders(rawURL, nil)).
+		Header("User-Agent", APP_UA).
+		Header("Accept", "*/*").
+		Timeout(timeout).
+		Send()
+}
+
+// fetchBatch 单批取章并解密（对应 appapi.rs fetch_batch）
+func (a *AppApi) fetchBatch(itemIDs []string, bookID string) (map[string]string, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return nil, err
+	}
+	a.throttle()
+	if bookID == "" {
+		bookID = "0"
+	}
+	u := fmt.Sprintf("%s/reader/batch_full/v?%s", APP_BASE, buildQuery(rd.Device, [][2]string{
+		{"item_ids", strings.Join(itemIDs, ",")},
+		{"book_id", bookID},
+		{"novel_text_type", "1"},
+		{"req_type", "1"},
+	}))
+	res, err := a.signedGet(u, TIMEOUT)
+	if err != nil {
+		return nil, err
+	}
+	a.lastMu.Lock()
+	a.lastRequest = time.Now()
+	a.lastMu.Unlock()
+	if res.Status != 200 {
+		return nil, fmt.Errorf("章节接口返回 HTTP %d", res.Status)
+	}
+	if len(res.Body) == 0 {
+		return nil, errors.New("章节接口返回空响应（设备可能被作废）")
+	}
+	payload, err := parseJSON(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	data, _ := at(payload, "data").(map[string]any)
+	if len(data) == 0 {
+		return nil, errors.New("章节接口返回空响应（设备可能被作废）")
+	}
+
+	result := map[string]string{}
+	invalid := 0
+	for itemID, item := range data {
+		content := fcutil.StrOf(at(item, "content"))
+		if content == "" || content == "Invalid" {
+			if content == "Invalid" {
+				invalid++
+			}
+			continue
+		}
+		raw, err := fcrypto.Base64Decode(content)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) < 16 {
+			continue
+		}
+		plain, err := fcrypto.AESCBCDecrypt(rd.Key, raw[:16], raw[16:])
+		if err != nil {
+			return nil, err
+		}
+		// 密钥过期时服务端照常返回，只是 AES 解出来是乱码：按密钥失效处理，让上层重新注册
+		if v, ok := asI64(at(item, "compress_status")); ok && v == 1 {
+			gz, gzErr := gzip.NewReader(bytes.NewReader(plain))
+			if gzErr != nil {
+				invalid++
+				continue
+			}
+			out, err := io.ReadAll(gz)
+			if err != nil {
+				invalid++
+				continue
+			}
+			plain = out
+		}
+		if !utf8.Valid(plain) {
+			invalid++
+			continue
+		}
+		result[itemID] = string(plain)
+	}
+	if len(result) == 0 && invalid > 0 {
+		return nil, errors.New("正文密钥失效，需要重新注册")
+	}
+	return result, nil
+}
+
+// FetchChapters 批量取章节正文 xhtml：{ 章节 id → xhtml }，拿不到的章节不在结果里。
+// 空响应重试前先换设备，密钥失效重试前先重注册密钥（对应 appapi.rs fetch_chapters）
+func (a *AppApi) FetchChapters(itemIDs []string, bookID string, maxRounds int) (map[string]string, error) {
+	pending := make([]string, 0, len(itemIDs))
+	for _, s := range itemIDs {
+		if s != "" {
+			pending = append(pending, s)
+		}
+	}
+	result := map[string]string{}
+	if len(pending) == 0 {
+		return result, nil
+	}
+	rounds := maxRounds
+	if rounds < 1 {
+		rounds = 1
+	}
+	for rnd := 0; rnd < rounds; rnd++ {
+		if len(pending) == 0 {
+			break
+		}
+		if rnd > 0 {
+			time.Sleep(maxDuration(INTERVAL, 8*time.Second))
+		}
+		var stillMissing []string
+		for n := 0; n*BATCH_SIZE < len(pending); n++ {
+			batch := pending[n*BATCH_SIZE : min((n+1)*BATCH_SIZE, len(pending))]
+			if n > 0 {
+				a.throttle()
+			}
+			got, err := a.fetchBatch(batch, bookID)
+			if err != nil {
+				if strings.Contains(err.Error(), "空响应") {
+					time.Sleep(15 * time.Second)
+					if err2 := a.recoverDevice(); err2 != nil {
+						return nil, err2
+					}
+					got, err = a.fetchBatch(batch, bookID)
+				} else if strings.Contains(err.Error(), "密钥失效") {
+					if err2 := a.resetKey(); err2 != nil {
+						return nil, err2
+					}
+					got, err = a.fetchBatch(batch, bookID)
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
+			for _, id := range batch {
+				if _, ok := got[id]; !ok {
+					stillMissing = append(stillMissing, id)
+				}
+			}
+			for k, v := range got {
+				result[k] = v
+			}
+		}
+		pending = stillMissing
+	}
+	return result, nil
+}
+
+// marshalBody 序列化请求体（值均为 JSON 安全类型，不会失败）
+func marshalBody(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+// SearchBooks 搜索书（只取第一页）（对应 appapi.rs search_books）
+func (a *AppApi) SearchBooks(query string) (any, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return nil, err
+	}
+	u := fmt.Sprintf("%s/bookapi/search/page/v/?%s", APP_BASE, buildQuery(rd.Device, [][2]string{
+		{"query", query},
+		{"offset", "0"},
+		{"count", "10"},
+	}))
+	res, err := a.signedGet(u, TIMEOUT)
+	if err != nil {
+		return nil, err
+	}
+	if res.Status != 200 || len(res.Body) == 0 {
+		return nil, fmt.Errorf("搜索接口返回 HTTP %d", res.Status)
+	}
+	payload, err := parseJSON(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	if fcutil.Num(at(payload, "code")) != 0 {
+		return nil, fmt.Errorf("搜索接口错误：%s", fcutil.StrOf(at(payload, "message")))
+	}
+	books := []any{}
+	for _, cell := range arrAt(payload, "data") {
+		bd := arrAt(cell, "book_data")
+		if len(bd) == 0 {
+			continue
+		}
+		b := bd[0]
+		// book_type 为 1 的是有声书，没有文字正文
+		if !fcutil.Truthy(at(b, "book_id")) || fcutil.StrOf(at(b, "book_type")) == "1" {
+			continue
+		}
+		status := "连载中"
+		if fcutil.StrOf(at(b, "creation_status")) == "0" {
+			status = "已完结"
+		}
+		books = append(books, map[string]any{
+			"id":            fcutil.StrOf(at(b, "book_id")),
+			"title":         fcutil.StrOf(at(b, "book_name")),
+			"author":        fcutil.StrOf(at(b, "author")),
+			"cover":         fcutil.StrOf(at(b, "thumb_url")),
+			"description":   fcutil.StrOf(at(b, "abstract")),
+			"category":      fcutil.StrOf(at(b, "category")),
+			"wordCount":     fcutil.NumJSON(fcutil.Num(at(b, "word_number"))),
+			"status":        status,
+			"latestChapter": fcutil.StrOf(at(b, "last_chapter_title")),
+		})
+	}
+	return map[string]any{
+		"books":   books,
+		"total":   len(books),
+		"hasMore": fcutil.Truthy(at(payload, "has_more")),
+	}, nil
+}
+
+// commentCall 段评统一请求（对应 appapi.rs comment_call）：
+// 读接口签名只覆盖 URL；写接口把 body 一起签且必须带 Cookie
+func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie string) (any, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return nil, err
+	}
+	if write && cookie == "" {
+		return nil, errors.New("请先登录番茄账号")
+	}
+	u := fmt.Sprintf("%s%s?%s", host, path, buildQuery(rd.Device, [][2]string{{"compliance_status", "0"}}))
+	signBody := body
+	if !write {
+		signBody = nil
+	}
+	req := fcutil.Get(u).
+		Headers(signHeaders(u, signBody)).
+		Header("User-Agent", APP_UA).
+		Header("Accept", "*/*").
+		Timeout(15)
+	if cookie != "" {
+		req = req.Header("Cookie", cookie)
+	}
+	if body != nil {
+		req = req.Header("Content-Type", "application/json; charset=utf-8").Post(body)
+	}
+	res, err := req.Send()
+	if err != nil {
+		return nil, err
+	}
+	if len(res.Body) == 0 {
+		return nil, errors.New("评论接口返回空响应")
+	}
+	payload, err := parseJSON(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	code := fcutil.Num(at(payload, "code"))
+	if code == 103006 {
+		return nil, errors.New("番茄登录已失效，请重新登录")
+	}
+	if code != 0 {
+		if fcutil.Truthy(at(payload, "message")) {
+			return nil, errors.New(fcutil.StrOf(at(payload, "message")))
+		}
+		return nil, fmt.Errorf("评论接口错误 %s", fcutil.StrOf(at(payload, "code")))
+	}
+	data := at(payload, "data")
+	if !fcutil.Truthy(data) {
+		data = map[string]any{}
+	}
+	return data, nil
+}
+
+// CommentStats { 段落idx: 评论数 }（对应 appapi.rs comment_stats）
+func (a *AppApi) CommentStats(itemID, cookie string) (any, error) {
+	data, err := a.commentCall(fmt.Sprintf("/idea/list/%s/v1/", itemID), nil, false, COMMENT_BASE, cookie)
+	if err != nil {
+		return nil, err
+	}
+	stats := map[string]any{}
+	if m, ok := at(data, "data").(map[string]any); ok {
+		for idx, v := range m {
+			if n := fcutil.Num(at(v, "count")); n > 0 {
+				stats[idx] = fcutil.NumJSON(n)
+			}
+		}
+	}
+	return stats, nil
+}
+
+// CommentList 段评列表，sort：1 热门，3 最新（对应 appapi.rs comment_list）
+func (a *AppApi) CommentList(itemID, bookID string, paraIndex int64, cursor string, sort int64, cookie string) (any, error) {
+	body := marshalBody(map[string]any{
+		"chapter_id": itemID, "comment_source": 2, "comment_type": 1, "group_type": 15,
+		"count": 20, "sort": sort, "cursor": cursor,
+		"business_param": map[string]any{"book_id": bookID, "item_version": "0", "para_index": paraIndex},
+	})
+	data, err := a.commentCall(fmt.Sprintf("/comment/list/%s/v1/", itemID), body, false, COMMENT_BASE, cookie)
+	if err != nil {
+		return nil, err
+	}
+	info := at(data, "common_list_info")
+	comments := []any{}
+	for _, x := range arrAt(data, "data_list") {
+		if c := at(x, "comment"); fcutil.Truthy(c) {
+			comments = append(comments, flattenComment(c, false))
+		}
+	}
+	return map[string]any{
+		"comments": comments,
+		"cursor":   fcutil.StrOf(at(info, "cursor")),
+		"hasMore":  fcutil.Truthy(at(info, "has_more")),
+		"total":    fcutil.NumJSON(fcutil.Num(at(info, "total"))),
+	}, nil
+}
+
+// CommentReplies 楼中楼回复列表（对应 appapi.rs comment_replies）
+func (a *AppApi) CommentReplies(commentID, cursor, cookie string) (any, error) {
+	body := marshalBody(map[string]any{
+		"comment_id": commentID, "comment_source": 5, "comment_type": 1, "group_type": 15,
+		"count": 20, "cursor": cursor,
+	})
+	data, err := a.commentCall(fmt.Sprintf("/reply/list/%s/v1/", commentID), body, false, COMMENT_BASE, cookie)
+	if err != nil {
+		return nil, err
+	}
+	info := at(data, "common_list_info")
+	replies := []any{}
+	for _, r := range arrAt(data, "reply_list") {
+		replies = append(replies, flattenComment(r, true))
+	}
+	cursorOut := fcutil.StrOf(at(data, "cursor"))
+	if fcutil.Truthy(at(info, "cursor")) {
+		cursorOut = fcutil.StrOf(at(info, "cursor"))
+	}
+	hasMore := at(info, "has_more")
+	if hasMore == nil {
+		hasMore = at(data, "has_more")
+	}
+	return map[string]any{
+		"replies": replies,
+		"cursor":  cursorOut,
+		"hasMore": fcutil.Truthy(hasMore),
+	}, nil
+}
+
+// CommentAdd 发段评（对应 appapi.rs comment_add）
+func (a *AppApi) CommentAdd(itemID, bookID string, paraIndex int64, paraText, text, cookie string) (any, error) {
+	body := marshalBody(map[string]any{
+		"text": text, "group_id": itemID, "group_type": 15, "data_type": 1, "comment_type": 0, "commit_source": 2,
+		"business_param": paraBusiness(bookID, paraIndex, paraText),
+	})
+	data, err := a.commentCall("/comment/add/v1/", body, true, COMMENT_BASE, cookie)
+	if err != nil {
+		return nil, err
+	}
+	c := at(data, "comment_info")
+	if !fcutil.Truthy(c) {
+		c = at(data, "comment")
+	}
+	if !fcutil.Truthy(c) {
+		return nil, errors.New("番茄没有确认段评发送结果，请稍后刷新查看")
+	}
+	return flattenComment(c, false), nil
+}
+
+// ReplyAdd 回复评论；toReplyID 是被回复的那条回复（回复楼中楼时才有）（对应 appapi.rs reply_add）
+func (a *AppApi) ReplyAdd(itemID, bookID string, paraIndex int64, paraText, rootID, toUserID, text, toReplyID, cookie string) (any, error) {
+	m := map[string]any{
+		"text": text, "group_id": itemID, "group_type": 15, "data_type": 1, "commit_source": 8,
+		"reply_to_comment_id": rootID,
+		"reply_to_userid":     toUserID,
+		"business_param":      paraBusiness(bookID, paraIndex, paraText),
+	}
+	if toReplyID != "" {
+		m["reply_to_replyid"] = toReplyID
+	}
+	data, err := a.commentCall("/reply/add/v1/", marshalBody(m), true, COMMENT_BASE, cookie)
+	if err != nil {
+		return nil, err
+	}
+	r := at(data, "reply")
+	if !fcutil.Truthy(r) {
+		r = at(data, "reply_info")
+	}
+	if !fcutil.Truthy(r) {
+		return nil, errors.New("番茄没有确认回复发送结果，请稍后刷新查看")
+	}
+	return flattenComment(r, true), nil
+}
+
+// CommentDigg 点赞/取消；like：true 点赞 / false 取消；isReply：目标是不是回复（对应 appapi.rs comment_digg）
+func (a *AppApi) CommentDigg(bookID, id string, like, isReply bool, serviceID int64, cookie string) error {
+	diggType := int64(3)
+	if like {
+		diggType = 1
+	}
+	targetType := int64(1)
+	if isReply {
+		targetType = 2
+	}
+	if serviceID == 0 {
+		serviceID = 1
+	}
+	body := marshalBody(map[string]any{
+		"book_id": bookID, "comment_id": id,
+		"digg_type": diggType, "target_type": targetType, "service_id": serviceID,
+	})
+	_, err := a.commentCall("/reading/ugc/novel_comment/digg/v", body, true, COMMENT_HOST, cookie)
+	return err
+}
+
+// audioCall 听书统一请求：番茄服务端合成的 AI 朗读，只需匿名设备签名（对应 appapi.rs audio_call）
+func (a *AppApi) audioCall(path string, extra [][2]string) (any, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return nil, err
+	}
+	u := fmt.Sprintf("%s%s?%s", APP_BASE, path, buildQuery(rd.Device, extra))
+	res, err := a.signedGet(u, 15)
+	if err != nil {
+		return nil, err
+	}
+	text := reBig.ReplaceAllString(string(res.Body), `"$1":"$2"$3`)
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("听书接口返回空响应")
+	}
+	payload, err := fcutil.DecodeJSON([]byte(text))
+	if err != nil {
+		return nil, fmt.Errorf("听书接口响应无效：%v", err)
+	}
+	code := fcutil.Num(at(payload, "code"))
+	if code == 101019 {
+		return nil, errors.New("这个音色暂不支持本章，换一个试试")
+	}
+	if code != 0 {
+		if fcutil.Truthy(at(payload, "message")) {
+			return nil, errors.New(fcutil.StrOf(at(payload, "message")))
+		}
+		return nil, fmt.Errorf("听书接口错误 %s", fcutil.StrOf(at(payload, "code")))
+	}
+	return payload, nil
+}
+
+// AudioTones 本书可用的音色：真人主播在前，AI 朗读按官方推荐顺序；
+// key 里带上类型，播放时据此走不同接口（对应 appapi.rs audio_tones）
+func (a *AppApi) AudioTones(bookID string) (any, error) {
+	payload, err := a.audioCall("/bookapi/audio/toneinfo/", [][2]string{{"book_id", bookID}})
+	if err != nil {
+		return nil, err
+	}
+	data := at(payload, "data")
+	out := []any{}
+	for _, t := range arrAt(data, "audio_tones") {
+		if !fcutil.Truthy(at(t, "abook_id")) {
+			continue
+		}
+		title := "真人主播"
+		if fcutil.Truthy(at(t, "title")) {
+			title = fcutil.StrOf(at(t, "title"))
+		}
+		if rest, ok := strings.CutPrefix(title, "主播："); ok {
+			title = rest
+		} else if rest, ok := strings.CutPrefix(title, "主播:"); ok {
+			title = rest
+		}
+		out = append(out, map[string]any{
+			"key":  "abook:" + fcutil.StrOf(at(t, "abook_id")),
+			"kind": "narrator", "title": title, "description": "",
+		})
+	}
+	for _, t := range arrAt(data, "tts_tones") {
+		if !fcutil.Truthy(at(t, "id")) {
+			continue
+		}
+		// 多角色音色官方只叫"升级版"之类，单独看不出是什么，补上说明
+		var title string
+		if fcutil.Truthy(at(t, "is_multi_tone")) {
+			title = fcutil.StrOf(at(t, "title")) + "（多角色）"
+		} else if fcutil.Truthy(at(t, "title")) {
+			title = fcutil.StrOf(at(t, "title"))
+		} else {
+			title = fmt.Sprintf("音色 %s", fcutil.StrOf(at(t, "id")))
+		}
+		out = append(out, map[string]any{
+			"key": fcutil.StrOf(at(t, "id")), "kind": "tts", "title": title,
+			"description": fcutil.StrOf(at(t, "description")),
+		})
+	}
+	return out, nil
+}
+
+// AudioPlayInfo 一章的音频地址（mp3，24 小时有效）（对应 appapi.rs audio_play_info）
+func (a *AppApi) AudioPlayInfo(itemID, toneID string) (any, error) {
+	payload, err := a.audioCall("/reader/audio/playinfo/", [][2]string{
+		{"item_ids", itemID}, {"tone_id", toneID}, {"pv_player", "-1"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	info := atIdx(at(payload, "data"), 0)
+	if !fcutil.Truthy(at(info, "main_url")) {
+		return nil, errors.New("这一章暂时没有音频")
+	}
+	if fcutil.Truthy(at(info, "is_encrypt")) {
+		return nil, errors.New("这一章的音频已加密，暂不支持")
+	}
+	return map[string]any{
+		"url":       fcutil.StrOf(at(info, "main_url")),
+		"backupUrl": fcutil.StrOf(at(info, "backup_url")),
+	}, nil
+}
+
+// AudioTimepoints 音频时间轴：每句对应的段落（段评同款 idx，10000 是标题）和起止毫秒
+// （对应 appapi.rs audio_timepoints）
+func (a *AppApi) AudioTimepoints(bookID, itemID, toneID string) (any, error) {
+	payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
+		{"book_id", bookID}, {"item_id", itemID}, {"tone_id", toneID}, {"req_type", "1"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	points := []any{}
+	for _, t := range arrAt(at(payload, "data"), "time_points") {
+		points = append(points, map[string]any{
+			"start": fcutil.NumJSON(fcutil.Num(at(t, "start_time"))),
+			"end":   fcutil.NumJSON(fcutil.Num(at(t, "end_time"))),
+			"para":  fcutil.NumJSON(fcutil.Num(at(t, "start_para"))),
+		})
+	}
+	return points, nil
+}
+
+// AudioNarration 真人主播：小说章节对应到有声书里的哪一章，以及每段从第几毫秒开始。
+// 章节交界处偶尔有一段算到相邻音频里，取占多数的那个音频（对应 appapi.rs audio_narration）
+func (a *AppApi) AudioNarration(bookID, itemID, abookID string) (any, error) {
+	payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
+		{"book_id", bookID}, {"item_id", itemID}, {"tone_id", "0"}, {"req_type", "3"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows, _ := at(at(at(payload, "para_match_data"), "text_para_match_data"), abookID).([]any)
+	type countEntry struct {
+		id string
+		n  int
+	}
+	count := []countEntry{}
+	for _, r := range rows {
+		k := fcutil.StrOf(at(r, "item_id"))
+		found := false
+		for i := range count {
+			if count[i].id == k {
+				count[i].n++
+				found = true
+				break
+			}
+		}
+		if !found {
+			count = append(count, countEntry{id: k, n: 1})
+		}
+	}
+	best := -1
+	for i := range count {
+		if best < 0 || count[i].n > count[best].n {
+			best = i
+		}
+	}
+	if best < 0 {
+		return nil, errors.New("主播还没录到这一章，可以换 AI 音色")
+	}
+	audioID := count[best].id
+	type paraStart struct {
+		para  float64
+		start float64
+	}
+	starts := []paraStart{}
+	for _, r := range rows {
+		if fcutil.StrOf(at(r, "item_id")) == audioID {
+			starts = append(starts, paraStart{fcutil.Num(at(r, "para")), fcutil.Num(at(r, "start_time"))})
+		}
+	}
+	sort.SliceStable(starts, func(i, j int) bool { return starts[i].start < starts[j].start })
+	points := make([]any, 0, len(starts))
+	for i, s := range starts {
+		var end any = int64(9007199254740991)
+		if i+1 < len(starts) {
+			end = fcutil.NumJSON(starts[i+1].start)
+		}
+		points = append(points, map[string]any{
+			"para": fcutil.NumJSON(s.para), "start": fcutil.NumJSON(s.start), "end": end,
+		})
+	}
+	infoAny, err := a.AudioPlayInfo(audioID, "0")
+	if err != nil {
+		return nil, err
+	}
+	info, _ := infoAny.(map[string]any)
+	if info == nil {
+		return nil, errors.New("主播还没录到这一章，可以换 AI 音色")
+	}
+	info["points"] = points
+	return info, nil
+}
