@@ -196,6 +196,7 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"getQrcode", "checkQrcode", "getUser", "logout",
 		"getCloudShelf", "addToCloudShelf", "removeFromCloudShelf", "updateCloudProgress",
 		"commentEmojis", "audioPlayInfo", "audioTimepoints", "bookDetail",
+		"history",
 	}
 	for _, name := range nativeWant {
 		if _, ok := g.methods[name]; !ok {

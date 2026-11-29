@@ -27,3 +27,10 @@ bisect.png
 # 误提交的临时草稿与截图
 glass.md
 glass*.png
+
+# 走查脚本与临时浏览器 profile
+walk.cjs
+.edgeprobe/
+.edgewalk/
+.shots/
+.runtime/

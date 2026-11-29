@@ -281,6 +281,20 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		})
 		return items, nil
 	}
+	// history() → BookshelfItem[]：APP 的「历史书架」没有独立接口，就是云书架按最近阅读排序，
+	// 与 service.History 同源；这里直接给前端一个裸数组，页面照书架卡片渲染即可。
+	m["history"] = func(map[string]any) (any, error) {
+		v, err := svc.History()
+		if err != nil {
+			return nil, err
+		}
+		if m, ok := v.(map[string]any); ok {
+			if items, ok := m["items"].([]any); ok {
+				return items, nil
+			}
+		}
+		return []any{}, nil
+	}
 	m["addToCloudShelf"] = func(p map[string]any) (any, error) {
 		return nil, account.AddToCloudShelf(pickS(p, "bookId", "book_id"))
 	}

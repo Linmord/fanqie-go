@@ -78,7 +78,7 @@ func TestNormalizeWebBook(t *testing.T) {
 	m := book.(map[string]any)
 	want := map[string]string{
 		"id": "700", "title": "名", "author": "作", "cover": "u", "description": "简",
-		"category": "玄幻", "status": "连载中", "latestChapter": "尾",
+		"category": "玄幻", "status": "已完结", "latestChapter": "尾",
 	}
 	for k, v := range want {
 		if got := fcutil.StrOf(m[k]); got != v {
@@ -89,14 +89,25 @@ func TestNormalizeWebBook(t *testing.T) {
 		t.Errorf("wordCount = %v, want 123456", m["wordCount"])
 	}
 
-	if b, _ := normalizeWebBook(mustParse(t, "{\"creation_status\":\"0\"}")); fcutil.StrOf(b.(map[string]any)["status"]) != "连载中" {
-		t.Error("creation_status 字符串 \"0\" 应为连载中")
+	// 语义以 fanqienovel.com 书页实测为准：0 = 已完结，1 = 连载中
+	if b, _ := normalizeWebBook(mustParse(t, "{\"creation_status\":\"0\"}")); fcutil.StrOf(b.(map[string]any)["status"]) != "已完结" {
+		t.Error("creation_status 字符串 \"0\" 应为已完结")
+	}
+	if b, _ := normalizeWebBook(mustParse(t, "{\"creation_status\":\"1\"}")); fcutil.StrOf(b.(map[string]any)["status"]) != "连载中" {
+		t.Error("creation_status 字符串 \"1\" 应为连载中")
+	}
+	if b, _ := normalizeWebBook(mustParse(t, "{\"creationStatus\":0}")); fcutil.StrOf(b.(map[string]any)["status"]) != "已完结" {
+		t.Error("creationStatus 0 应为已完结")
+	}
+	if b, _ := normalizeWebBook(mustParse(t, "{\"creationStatus\":1}")); fcutil.StrOf(b.(map[string]any)["status"]) != "连载中" {
+		t.Error("creationStatus 1 应为连载中")
 	}
 	if b, _ := normalizeWebBook(mustParse(t, "{\"creationStatus\":0.0}")); fcutil.StrOf(b.(map[string]any)["status"]) != "已完结" {
-		t.Error("creationStatus 浮点 0.0 应为已完结（对应 as_i64 为 None）")
+		t.Error("creationStatus 浮点 0.0 应为已完结")
 	}
-	if b, _ := normalizeWebBook(mustParse(t, "{\"creationStatus\":1}")); fcutil.StrOf(b.(map[string]any)["status"]) != "已完结" {
-		t.Error("creationStatus 1 应为已完结")
+	// 字段缺失时按连载中兜底，免得未开更的新书一进来就写「已完结」
+	if b, _ := normalizeWebBook(mustParse(t, "{\"bookId\":\"1\"}")); fcutil.StrOf(b.(map[string]any)["status"]) != "连载中" {
+		t.Error("缺 creationStatus 时应兜底为连载中")
 	}
 	if _, ok := normalizeWebBook(nil); ok {
 		t.Error("null 输入应返回 None")

@@ -128,18 +128,13 @@ func normalizeWebBook(raw any) (any, bool) {
 	if !fcutil.Truthy(raw) {
 		return nil, false
 	}
-	statusOngoing := false
-	if n, ok := at(raw, "creationStatus").(json.Number); ok {
-		if i, err := n.Int64(); err == nil && i == 0 {
-			statusOngoing = true
-		}
-	}
-	if s, ok := at(raw, "creation_status").(string); ok && s == "0" {
-		statusOngoing = true
-	}
-	status := "已完结"
-	if statusOngoing {
-		status = "连载中"
+	// 实测（fanqienovel.com/page/<id> 的 __INITIAL_STATE__.page）：creationStatus == 0
+	// 表示已完结，页面正文里渲染的标签也是「已完结」；1 才是连载中。与 App 接口
+	// creation_status 的语义一致，也跟 Rust 原版判断方向相反——原版把 0 当成连载中，
+	// 于是所有书详情页都显示「已完结」。
+	status := "连载中"
+	if isFinishedStatus(at(raw, "creationStatus")) || isFinishedStatus(at(raw, "creation_status")) {
+		status = "已完结"
 	}
 	return map[string]any{
 		"id":            fcutil.StrOf(fcutil.Or(at(raw, "bookId"), at(raw, "book_id"), nil)),
@@ -152,6 +147,28 @@ func normalizeWebBook(raw any) (any, bool) {
 		"status":        status,
 		"latestChapter": fcutil.StrOf(fcutil.Or(at(raw, "lastChapterTitle"), at(raw, "last_chapter_title"), nil)),
 	}, true
+}
+
+// isFinishedStatus 判断创建状态字段是否表示「已完结」：接口里既可能是 number，
+// 也可能是字符串（"0" / "1"），两者都当 0 = 已完结处理。
+func isFinishedStatus(v any) bool {
+	switch t := v.(type) {
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return i == 0
+		}
+		if f, err := t.Float64(); err == nil {
+			return f == 0
+		}
+	case string:
+		return strings.TrimSpace(t) == "0"
+	case float64:
+		return t == 0
+	case bool:
+		// 布尔字段出现时说明是别的含义，不参与判定
+		return false
+	}
+	return false
 }
 
 func emptyResult() any {
