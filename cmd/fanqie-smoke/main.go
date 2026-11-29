@@ -1,0 +1,321 @@
+// fanqie-smoke 冒烟验证：对番茄真实接口打请求，验证 Go 移植层在真网络下的行为。
+// 用法: fanqie-smoke <websearch|appsearch|detail|content> [参数]
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"fanqie-go/internal/appapi"
+	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/webapi"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Println("用法: fanqie-smoke <websearch|appsearch|detail|content> [参数]")
+		os.Exit(2)
+	}
+	root, err := os.UserConfigDir()
+	must(err)
+	fcutil.InitRoot(filepath.Join(root, "fanqie-go-smoke"))
+
+	cmd := os.Args[1]
+	switch cmd {
+	case "websearch":
+		q := argOr(os.Args, 2, "剑来")
+		res, err := webapi.Search(q, 0)
+		must(err)
+		fmt.Println("== webapi.Search:", q, "==")
+		printBooks(res)
+	case "appsearch":
+		q := argOr(os.Args, 2, "剑来")
+		api := appapi.New()
+		api.Warm()
+		res, err := api.SearchBooks(q)
+		must(err)
+		fmt.Println("== appapi.SearchBooks:", q, "==")
+		printBooks(res)
+	case "detail":
+		id := argOr(os.Args, 2, "")
+		if id == "" {
+			fmt.Println("需要 book_id")
+			os.Exit(2)
+		}
+		res, err := webapi.GetBookDetail(id)
+		must(err)
+		fmt.Println("== webapi.GetBookDetail:", id, "==")
+		printBookDetail(res)
+	case "flow":
+		q := argOr(os.Args, 2, "剑来")
+		api := appapi.New()
+		api.Warm()
+		res, err := api.SearchBooks(q)
+		must(err)
+		fmt.Println("[1/4] appapi.SearchBooks OK")
+		bookID := firstBookID(res)
+		if bookID == "" {
+			fmt.Println("  未能从搜索结果取到 book_id")
+			os.Exit(1)
+		}
+		fmt.Println("      book_id =", bookID)
+		ch, err := webapi.GetChapters(bookID)
+		must(err)
+		itemID := firstItemID(ch)
+		if itemID == "" {
+			fmt.Println("  未能从 GetChapters 取到 item_id")
+			os.Exit(1)
+		}
+		fmt.Println("[2/4] webapi.GetChapters OK, item_id =", itemID)
+		m, err := api.FetchChapters([]string{itemID}, bookID, 1)
+		must(err)
+		txt, ok := m[itemID]
+		if !ok {
+			fmt.Println("  返回中无该章节")
+			os.Exit(1)
+		}
+		fmt.Println("[3/4] appapi.FetchChapters OK")
+		runes := []rune(txt)
+		n := 100
+		if len(runes) < n {
+			n = len(runes)
+		}
+		fmt.Printf("[4/4] 解密正文 %d 字(XHTML)\n", len(runes))
+		ch2 := appapi.ParseChapterXhtml(txt)
+		fmt.Printf("[5/5] XHTML 解析出 %d 段，前两段:\n", len(ch2.Paragraphs))
+		for i, p := range ch2.Paragraphs {
+			if i >= 2 {
+				break
+			}
+			pr := []rune(p)
+			if len(pr) > 60 {
+				pr = pr[:60]
+			}
+			fmt.Printf("      %s\n", string(pr))
+		}
+	case "audioall":
+		// 逐个音色试同一章，确认「音色按章支持」这个假设
+		bid := argOr(os.Args, 2, "")
+		iid := argOr(os.Args, 3, "")
+		if bid == "" || iid == "" {
+			fmt.Println("用法: fanqie-smoke audioall <book_id> <item_id>")
+			os.Exit(2)
+		}
+		api := appapi.New()
+		api.Warm()
+		tones, err := api.AudioTones(bid)
+		must(err)
+		arr, _ := tones.([]any)
+		for _, t := range arr {
+			m, _ := t.(map[string]any)
+			key := fcutil.StrOf(m["key"])
+			name := fcutil.StrOf(m["title"])
+			_, perr := api.AudioPlayInfo(iid, key)
+			if perr != nil {
+				fmt.Printf("  key=%-3s %-16s 失败: %v\n", key, name, perr)
+				continue
+			}
+			fmt.Printf("  key=%-3s %-16s OK\n", key, name)
+		}
+	case "audio":
+		// 探查听书链路：音色 → 播放信息 → 时间轴
+		bid := argOr(os.Args, 2, "")
+		iid := argOr(os.Args, 3, "")
+		if bid == "" || iid == "" {
+			fmt.Println("用法: fanqie-smoke audio <book_id> <item_id>")
+			os.Exit(2)
+		}
+		api := appapi.New()
+		api.Warm()
+
+		tones, err := api.AudioTones(bid)
+		must(err)
+		fmt.Println("== AudioTones ==")
+		dump(tones, 700)
+
+		toneID := firstKey(tones)
+		fmt.Println("选中音色 key =", toneID)
+
+		if toneID != "" {
+			pi, err := api.AudioPlayInfo(iid, toneID)
+			must(err)
+			fmt.Println("== AudioPlayInfo ==")
+			if m, ok := pi.(map[string]any); ok {
+				u := fcutil.StrOf(m["url"])
+				if u == "" {
+					u = fcutil.StrOf(m["backupUrl"])
+				}
+				fmt.Println("AUDIO_URL=" + u)
+			}
+			dump(pi, 300)
+
+			tp, err := api.AudioTimepoints(bid, iid, toneID)
+			must(err)
+			fmt.Println("== AudioTimepoints ==")
+			dump(tp, 1400)
+		}
+	case "content":
+		itemID := argOr(os.Args, 2, "")
+		if itemID == "" {
+			fmt.Println("需要 item_id(章节id)")
+			os.Exit(2)
+		}
+		api := appapi.New()
+		api.Warm()
+		m, err := api.FetchChapters([]string{itemID}, "", 1)
+		must(err)
+		txt, ok := m[itemID]
+		if !ok {
+			fmt.Println("返回中无该章节")
+			os.Exit(1)
+		}
+		fmt.Println("== appapi.FetchChapters:", itemID, "==")
+		fmt.Println("正文字符数:", len([]rune(txt)))
+		runes := []rune(txt)
+		prev := 120
+		if len(runes) < prev {
+			prev = len(runes)
+		}
+		fmt.Println("开头预览:", string(runes[:prev]))
+	default:
+		fmt.Println("未知命令:", cmd)
+		os.Exit(2)
+	}
+}
+
+func argOr(args []string, i int, def string) string {
+	if i < len(args) && args[i] != "" {
+		return args[i]
+	}
+	return def
+}
+
+func printBooks(res any) {
+	data, _ := json.Marshal(res)
+	var v any
+	if json.Unmarshal(data, &v) != nil {
+		fmt.Println("(结果无法解析)")
+		return
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		if m, isMap := v.(map[string]any); isMap {
+			arr, ok = m["books"].([]any)
+		}
+	}
+	if !ok {
+		b, _ := json.MarshalIndent(v, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Println("结果条数:", len(arr))
+	for i, it := range arr {
+		if i >= 3 {
+			break
+		}
+		m, _ := it.(map[string]any)
+		fmt.Printf("  [%d] %s / %s (book_id=%s)\n", i+1,
+			fcutil.StrOf(m["book_name"]), fcutil.StrOf(m["author"]), fcutil.StrOf(m["book_id"]))
+	}
+}
+
+func printBookDetail(res any) {
+	data, _ := json.Marshal(res)
+	var m map[string]any
+	if json.Unmarshal(data, &m) != nil {
+		fmt.Println("(结果无法解析)")
+		return
+	}
+	fmt.Println("书名:", fcutil.StrOf(m["book_name"]), "/ 作者:", fcutil.StrOf(m["author"]))
+	fmt.Println("简介:", trunc(fcutil.StrOf(m["abstract"]), 80))
+}
+
+func firstBookID(res any) string {
+	data, _ := json.Marshal(res)
+	var v any
+	if json.Unmarshal(data, &v) != nil {
+		return ""
+	}
+	arr, _ := v.([]any)
+	if arr == nil {
+		if m, ok := v.(map[string]any); ok {
+			arr, _ = m["books"].([]any)
+		}
+	}
+	if len(arr) == 0 {
+		return ""
+	}
+	m, _ := arr[0].(map[string]any)
+	if m == nil {
+		return ""
+	}
+	for _, k := range []string{"id", "book_id", "bookId"} {
+		if s := fcutil.StrOf(m[k]); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func firstItemID(res any) string {
+	data, _ := json.Marshal(res)
+	var arr []map[string]any
+	if json.Unmarshal(data, &arr) != nil || len(arr) == 0 {
+		return ""
+	}
+	return fcutil.StrOf(arr[0]["id"])
+}
+
+// dump 打印结构，最多 n 字节。
+func dump(v any, n int) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		fmt.Println("(无法序列化)")
+		return
+	}
+	if len(b) > n {
+		fmt.Printf("%s\n…（共 %d 字节，已截断）\n", b[:n], len(b))
+		return
+	}
+	fmt.Println(string(b))
+}
+
+// firstKey 从音色列表里取第一个 key。
+func firstKey(v any) string {
+	arr, ok := v.([]any)
+	if !ok || len(arr) == 0 {
+		return ""
+	}
+	m, _ := arr[0].(map[string]any)
+	if m == nil {
+		return ""
+	}
+	if s := fcutil.StrOf(m["key"]); s != "" {
+		return s
+	}
+	return fcutil.StrOf(m["id"])
+}
+
+func trunc(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n]) + "..."
+	}
+	return s
+}
+
+func must(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "FAIL:", err)
+		os.Exit(1)
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
