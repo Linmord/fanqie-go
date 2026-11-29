@@ -23,3 +23,7 @@ rd.out
 rd2.png
 rd3.png
 bisect.png
+
+# 误提交的临时草稿与截图
+glass.md
+glass*.png
