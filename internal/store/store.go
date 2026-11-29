@@ -1,0 +1,310 @@
+// Package store 本地书架与设置的 JSON 存储（移植自 fanqie-desktop 的 store.rs）。
+// 所有数据文件存放在 fcutil.DataDir() 下；写文件语义与 Rust 一致：
+// 两空格缩进的 pretty JSON、不转义 HTML 字符、对象键按字典序输出。
+package store
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"fanqie-go/internal/fcutil"
+)
+
+// at 取对象字段（非对象或缺失返回 nil，对应 serde_json 的 v["k"] → Null）
+func at(v any, key string) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return m[key]
+}
+
+// decodeStrict 对应 serde_json::from_str：整段必须是一个合法 JSON 值，数字保留为 json.Number
+func decodeStrict(data []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("JSON 含尾随数据")
+	}
+	return v, nil
+}
+
+var storeMu sync.Mutex // 多个命令可能同时读写同一个文件
+
+func readJSON(name string, fallback any) any {
+	data, err := os.ReadFile(filepath.Join(fcutil.DataDir(), name))
+	if err != nil {
+		return fallback
+	}
+	v, perr := decodeStrict(data)
+	if perr != nil {
+		return fallback
+	}
+	return v
+}
+
+// marshalPretty 对应 serde_json::to_string_pretty：两空格缩进、不转义 HTML 字符
+func marshalPretty(v any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimRight(buf.String(), "\n"), nil
+}
+
+func writeJSON(name string, data any) {
+	dir := fcutil.DataDir()
+	_ = os.MkdirAll(dir, 0o755)
+	if text, err := marshalPretty(data); err == nil {
+		_ = os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644)
+	}
+}
+
+func shelfIDsEq(item any, bookID string) bool {
+	return fcutil.StrOf(at(at(item, "book"), "id")) == bookID
+}
+
+func readShelf() []any {
+	if a, ok := readJSON("bookshelf.json", []any{}).([]any); ok {
+		return a
+	}
+	return []any{}
+}
+
+func GetBookshelf() any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	return readShelf()
+}
+
+func AddToBookshelf(item any) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	shelf := readShelf()
+	id := fcutil.StrOf(at(at(item, "book"), "id"))
+	for _, b := range shelf {
+		if shelfIDsEq(b, id) {
+			return shelf
+		}
+	}
+	shelf = append([]any{item}, shelf...)
+	writeJSON("bookshelf.json", shelf)
+	return shelf
+}
+
+func RemoveFromBookshelf(bookID string) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	out := []any{}
+	for _, b := range readShelf() {
+		if !shelfIDsEq(b, bookID) {
+			out = append(out, b)
+		}
+	}
+	writeJSON("bookshelf.json", out)
+	return out
+}
+
+func UpdateBookshelfItem(bookID string, data any) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	shelf := readShelf()
+	for _, b := range shelf {
+		if !shelfIDsEq(b, bookID) {
+			continue
+		}
+		dst, ok1 := b.(map[string]any)
+		src, ok2 := data.(map[string]any)
+		if ok1 && ok2 {
+			for k, v := range src {
+				dst[k] = v
+			}
+			dst["updatedAt"] = time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00")
+			writeJSON("bookshelf.json", shelf)
+		}
+		return shelf
+	}
+	return shelf
+}
+
+// ReplaceBookshelf 整体替换书架文件（items 原样写入，即使不是数组；读取端按非数组回退为空）
+func ReplaceBookshelf(items any) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	writeJSON("bookshelf.json", items)
+	return items
+}
+
+func defaultSettings() any {
+	return map[string]any{
+		"fontSize":    json.Number("18"),
+		"lineHeight":  json.Number("1.8"),
+		"pageWidth":   json.Number("720"),
+		"theme":       "auto",
+		"fontFamily":  "serif",
+		"readingMode": "scroll",
+		"paraSpacing": json.Number("0.6"),
+		"indent":      true,
+	}
+}
+
+func GetSettings() any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	return readJSON("settings.json", defaultSettings())
+}
+
+func SaveSettings(settings any) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	writeJSON("settings.json", settings)
+	return settings
+}
+
+// GetBookmarks 书签只存本地：{ [bookId]: Bookmark[] }
+func GetBookmarks(bookID string) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	if a, ok := at(readJSON("bookmarks.json", map[string]any{}), bookID).([]any); ok {
+		return a
+	}
+	return []any{}
+}
+
+func SaveBookmarks(bookID string, list any) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	all := readJSON("bookmarks.json", map[string]any{})
+	if m, ok := all.(map[string]any); ok {
+		if a, isArr := list.([]any); isArr && len(a) > 0 {
+			m[bookID] = list
+		} else {
+			delete(m, bookID)
+		}
+	}
+	writeJSON("bookmarks.json", all)
+	return list
+}
+
+func defaultMoyu() any {
+	return map[string]any{
+		"bounds":   nil,
+		"opacity":  json.Number("0"),
+		"fontSize": json.Number("15"),
+		"color":    "dark",
+	}
+}
+
+// GetMoyu 摸鱼窗口的位置、大小和外观，单独一个文件
+func GetMoyu() any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	return moyuLocked()
+}
+
+func moyuLocked() any {
+	v, _ := defaultMoyu().(map[string]any)
+	if src, ok := readJSON("moyu.json", map[string]any{}).(map[string]any); ok {
+		for k, x := range src {
+			v[k] = x
+		}
+	}
+	return v
+}
+
+func SaveMoyu(patch any) any {
+	v := GetMoyu()
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	if src, ok := patch.(map[string]any); ok {
+		if dst, ok2 := v.(map[string]any); ok2 {
+			for k, x := range src {
+				dst[k] = x
+			}
+		}
+	}
+	writeJSON("moyu.json", v)
+	return v
+}
+
+var appearances = map[string]bool{"system": true, "light": true, "dark": true}
+
+// GetAppearance 全应用外观：跟随系统 / 浅色 / 深色，单独存一个文件，不和阅读设置互相覆盖
+func GetAppearance() string {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	mode := fcutil.StrOf(readJSON("appearance.json", "system"))
+	if appearances[mode] {
+		return mode
+	}
+	return "system"
+}
+
+func SaveAppearance(mode string) (string, error) {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	value := mode
+	if !appearances[mode] {
+		value = "system"
+	}
+	writeJSON("appearance.json", value)
+	return value, nil
+}
+
+// MigrateLegacy 首次启动时把旧版（Electron）数据目录里的书架、设置、设备信息拷过来。
+// 云登录态是加密存的，带不过来，需重新扫码。
+func MigrateLegacy(oldDir string) {
+	dir := fcutil.DataDir()
+	if _, err := os.Stat(filepath.Join(dir, "bookshelf.json")); err == nil {
+		return
+	}
+	if _, err := os.Stat(oldDir); err != nil {
+		return
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	for _, name := range [...]string{"bookshelf.json", "settings.json", "appearance.json", "device.json", "bookmarks.json", "moyu.json"} {
+		src := filepath.Join(oldDir, name)
+		dst := filepath.Join(dir, name)
+		if _, err := os.Stat(src); err != nil {
+			continue
+		}
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		}
+		_ = copyFile(src, dst) // 忽略错误，与 Rust 的 let _ = 一致
+	}
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
+}
