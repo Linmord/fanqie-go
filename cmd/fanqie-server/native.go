@@ -274,26 +274,31 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if items == nil {
 			items = []any{}
 		}
-		backfillBooks(items)
+		backfillBooks(items, 0)
 		// 与 Rust 版一致：最近读过的排在最前
 		sort.SliceStable(items, func(i, j int) bool {
 			return fcutil.StrOf(mget(items[i], "updatedAt")) > fcutil.StrOf(mget(items[j], "updatedAt"))
 		})
 		return items, nil
 	}
-	// history() → BookshelfItem[]：APP 的「历史书架」没有独立接口，就是云书架按最近阅读排序，
-	// 与 service.History 同源；这里直接给前端一个裸数组，页面照书架卡片渲染即可。
+	// history() → BookshelfItem[]：数据源是云端「最近阅读」历史（上限 200 条）并上云书架补漏，
+	// 形状与 getCloudShelf 相同，前端照书架卡片渲染即可。
 	m["history"] = func(map[string]any) (any, error) {
 		v, err := svc.History()
 		if err != nil {
 			return nil, err
 		}
-		if m, ok := v.(map[string]any); ok {
-			if items, ok := m["items"].([]any); ok {
-				return items, nil
-			}
+		items, _ := v.(map[string]any)["items"].([]any)
+		if items == nil {
+			items = []any{}
 		}
-		return []any{}, nil
+		// 历史条目和书架条目一样缺作者：详情接口只给书名封面简介。
+		// 历史动辄上百本，全查一遍太久，只补最前面这些（页面上先看到的）。
+		backfillBooks(items, historyBackfillLimit)
+		sort.SliceStable(items, func(i, j int) bool {
+			return fcutil.StrOf(mget(items[i], "updatedAt")) > fcutil.StrOf(mget(items[j], "updatedAt"))
+		})
+		return items, nil
 	}
 	m["addToCloudShelf"] = func(p map[string]any) (any, error) {
 		return nil, account.AddToCloudShelf(pickS(p, "bookId", "book_id"))
@@ -319,9 +324,12 @@ func shelfList() any {
 	return []any{}
 }
 
+const historyBackfillLimit = 40
+
 // backfillBooks 云书架只带 id 与标题，作者/分类要补：先用本地书架缓存，
 // 仍缺作者的书再并发查详情（对应 Rust 版 account_get_cloud_shelf）。
-func backfillBooks(items []any) {
+// limit <= 0 表示不设上限。
+func backfillBooks(items []any, limit int) {
 	cached := map[string]any{}
 	for _, it := range service.BookList(store.GetBookshelf()) {
 		if book, ok := mget(it, "book").(map[string]any); ok {
@@ -348,6 +356,9 @@ func backfillBooks(items []any) {
 		if !fcutil.Truthy(book["author"]) {
 			need = append(need, book)
 		}
+	}
+	if limit > 0 && len(need) > limit {
+		need = need[:limit]
 	}
 	if len(need) == 0 {
 		return

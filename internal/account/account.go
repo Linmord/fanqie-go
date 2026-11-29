@@ -503,27 +503,115 @@ func GetCloudShelf() (any, error) {
 		return []any{}, nil
 	}
 
-	progressJSON := any(nil)
-	if v, perr := requestJSON(base+"/api/reader/book/progress", defaultOpts()); perr == nil {
-		progressJSON = v
+	progressMap, _ := readProgressMap()
+
+	ids := make([]string, 0, len(shelf))
+	for _, s := range shelf {
+		ids = append(ids, fcutil.StrOf(at(s, "book_id")))
 	}
-	progressMap := map[string]any{}
-	if parr, ok := at(progressJSON, "data").([]any); ok {
-		for _, p := range parr {
-			progressMap[fcutil.StrOf(at(p, "book_id"))] = p
-		}
+	details, err := fetchMultiDetail(ids, progressMap)
+	if err != nil {
+		return nil, err
 	}
 
+	out := make([]any, 0, len(shelf))
+	for _, s := range shelf {
+		id := fcutil.StrOf(at(s, "book_id"))
+		var progress any
+		if v, ok := progressMap[id]; ok {
+			progress = v
+		}
+		added := fcutil.Num(at(s, "add_shelf_time")) * 1000
+		out = append(out, buildShelfItem(id, details[id], progress, added))
+	}
+	return out, nil
+}
+
+// GetReadHistory 拉取阅读历史：GET /api/reader/book/progress 是番茄云端真正独立的
+// 「最近阅读」列表（App 里历史书架的来源），与服务端固定上限 200 条一致；
+// 它只带 book_id / 章节 / 进度 / 阅读时间，书名封面要用 multidetail 补。
+// 实测这与云书架是两回事——200 条里绝大多数书并不在书架里。
+// 返回形状与 GetCloudShelf 相同，前端可直接复用书架卡片渲染。
+func GetReadHistory() (any, error) {
+	if err := ensureLogin(); err != nil {
+		return nil, err
+	}
+	js, err := requestJSON(base+"/api/reader/book/progress", defaultOpts())
+	if err != nil {
+		return nil, err
+	}
+	if err := checkCode(js, "获取阅读历史"); err != nil {
+		return nil, err
+	}
+	arr, _ := at(js, "data").([]any)
+
+	// 同一本书每换一章就有一条记录：按 book_id 去重，保留 read_timestamp 最新的一条。
+	latest := map[string]any{}
+	ids := make([]string, 0, len(arr))
+	for _, p := range arr {
+		id := fcutil.StrOf(at(p, "book_id"))
+		if id == "" || id == "0" {
+			continue
+		}
+		old, ok := latest[id]
+		if !ok {
+			ids = append(ids, id)
+			latest[id] = p
+			continue
+		}
+		if fcutil.Num(at(p, "read_timestamp")) > fcutil.Num(at(old, "read_timestamp")) {
+			latest[id] = p
+		}
+	}
+	if len(ids) == 0 {
+		return []any{}, nil
+	}
+
+	details, err := fetchMultiDetail(ids, latest)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]any, 0, len(ids))
+	for _, id := range ids {
+		var progress any
+		if v, ok := latest[id]; ok {
+			progress = v
+		}
+		out = append(out, buildShelfItem(id, details[id], progress, 0))
+	}
+	// 最近读的排最前
+	sort.SliceStable(out, func(i, j int) bool {
+		return fcutil.StrOf(at(out[i], "updatedAt")) > fcutil.StrOf(at(out[j], "updatedAt"))
+	})
+	return out, nil
+}
+
+// readProgressMap 取「每本书最近读的一章」，key 为 book_id。失败时返回空表：
+// 调用方只是拿不到阅读时间与进度，书本身照样能显示。
+func readProgressMap() (map[string]any, error) {
+	out := map[string]any{}
+	js, err := requestJSON(base+"/api/reader/book/progress", defaultOpts())
+	if err != nil {
+		return out, err
+	}
+	arr, _ := at(js, "data").([]any)
+	for _, p := range arr {
+		out[fcutil.StrOf(at(p, "book_id"))] = p
+	}
+	return out, nil
+}
+
+// fetchMultiDetail 批量取书目详情（书名/封面/简介/连载状态/最新章节）。
+// /api/bookshelf/multidetail 对不在书架里的书同样有效，一次最多 50 本。
+func fetchMultiDetail(ids []string, progressMap map[string]any) (map[string]any, error) {
 	details := map[string]any{}
-	// multidetail 一次最多取 50 本
-	for i := 0; i < len(shelf); i += 50 {
+	for i := 0; i < len(ids); i += 50 {
 		end := i + 50
-		if end > len(shelf) {
-			end = len(shelf)
+		if end > len(ids) {
+			end = len(ids)
 		}
 		books := make([]any, 0, end-i)
-		for _, b := range shelf[i:end] {
-			id := fcutil.StrOf(at(b, "book_id"))
+		for _, id := range ids[i:end] {
 			itemID := "0"
 			if p, ok := progressMap[id]; ok {
 				if s := fcutil.StrOf(at(p, "item_id")); s != "" {
@@ -542,76 +630,62 @@ func GetCloudShelf() (any, error) {
 			}
 		}
 	}
+	return details, nil
+}
 
-	now := float64(time.Now().UnixMilli())
-	pick := func(a, b any) string {
-		if fcutil.Truthy(a) {
-			return fcutil.StrOf(a)
-		}
-		return fcutil.StrOf(b)
+// buildShelfItem 把一条书架/历史记录拼成前端条目形状。addedMs 为 0 表示这条记录
+// 没有「加入书架时间」（历史记录都是这种），此时用最近阅读时间兜底。
+func buildShelfItem(id string, item, progress any, addedMs float64) map[string]any {
+	readMs := fcutil.Num(at(progress, "read_timestamp")) * 1000
+	if !(readMs > 0) {
+		readMs = addedMs
 	}
-	out := make([]any, 0, len(shelf))
-	for _, s := range shelf {
-		id := fcutil.StrOf(at(s, "book_id"))
-		item := any(nil)
-		if v, ok := details[id]; ok {
-			item = v
-		}
-		progress := any(nil)
-		if v, ok := progressMap[id]; ok {
-			progress = v
-		}
-		added := fcutil.Num(at(s, "add_shelf_time")) * 1000
-		addedMs := added
-		if !(added > 0) {
-			addedMs = now
-		}
-		read := fcutil.Num(at(progress, "read_timestamp")) * 1000
-		readMs := read
-		if !(read > 0) {
-			readMs = addedMs
-		}
-		itemID := ""
-		if pv := at(progress, "item_id"); fcutil.Truthy(pv) && fcutil.StrOf(pv) != "0" {
-			itemID = fcutil.StrOf(pv)
-		}
-		rp := fcutil.Num(at(progress, "read_progress"))
-		div := 1.0
-		if rp > 1 {
-			div = 10000
-		}
-		ratio := rp / div
-		if ratio > 1 {
-			ratio = 1
-		}
-		status := "连载中"
-		if fcutil.StrOf(at(item, "creation_status")) == "0" {
-			status = "已完结"
-		}
-		lastTitle := ""
-		if itemID != "" {
-			lastTitle = fcutil.StrOf(at(item, "item_show_title"))
-		}
-		out = append(out, map[string]any{
-			"book": map[string]any{
-				"id":            id,
-				"title":         fcutil.StrOf(at(item, "book_name")),
-				"author":        fcutil.StrOf(at(item, "author")),
-				"cover":         normalizeCover(fcutil.StrOf(at(item, "thumb_url"))),
-				"description":   pick(at(item, "abstract"), at(item, "book_abstract_v2")),
-				"category":      fcutil.StrOf(at(item, "category")),
-				"wordCount":     fcutil.NumJSON(fcutil.Num(at(item, "word_number"))),
-				"status":        status,
-				"latestChapter": fcutil.StrOf(at(item, "last_chapter_title")),
-			},
-			"lastReadChapterId":    itemID,
-			"lastReadChapterTitle": lastTitle,
-			"progress":             fcutil.NumJSON(ratio),
-			"addedAt":              iso(addedMs),
-			"updatedAt":            iso(readMs),
-		})
+	if !(addedMs > 0) {
+		addedMs = readMs
 	}
-	return out, nil
+	itemID := ""
+	if pv := at(progress, "item_id"); fcutil.Truthy(pv) && fcutil.StrOf(pv) != "0" {
+		itemID = fcutil.StrOf(pv)
+	}
+	rp := fcutil.Num(at(progress, "read_progress"))
+	div := 1.0
+	if rp > 1 {
+		div = 10000
+	}
+	ratio := rp / div
+	if ratio > 1 {
+		ratio = 1
+	}
+	status := "连载中"
+	if fcutil.StrOf(at(item, "creation_status")) == "0" {
+		status = "已完结"
+	}
+	lastTitle := ""
+	if itemID != "" {
+		lastTitle = fcutil.StrOf(at(item, "item_show_title"))
+	}
+	desc := fcutil.StrOf(at(item, "abstract"))
+	if desc == "" {
+		desc = fcutil.StrOf(at(item, "book_abstract_v2"))
+	}
+	return map[string]any{
+		"book": map[string]any{
+			"id":            id,
+			"title":         fcutil.StrOf(at(item, "book_name")),
+			"author":        fcutil.StrOf(at(item, "author")),
+			"cover":         normalizeCover(fcutil.StrOf(at(item, "thumb_url"))),
+			"description":   desc,
+			"category":      fcutil.StrOf(at(item, "category")),
+			"wordCount":     fcutil.NumJSON(fcutil.Num(at(item, "word_number"))),
+			"status":        status,
+			"latestChapter": fcutil.StrOf(at(item, "last_chapter_title")),
+		},
+		"lastReadChapterId":    itemID,
+		"lastReadChapterTitle": lastTitle,
+		"progress":             fcutil.NumJSON(ratio),
+		"addedAt":              iso(addedMs),
+		"updatedAt":            iso(readMs),
+	}
 }
 
 func AddToCloudShelf(bookID string) error {

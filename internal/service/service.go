@@ -10,6 +10,7 @@ import (
 
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/appapi"
+	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/store"
 	"fanqie-go/internal/webapi"
 )
@@ -178,33 +179,68 @@ func (s *Service) CloudShelf() (any, error) {
 	}, nil
 }
 
-// History 返回云端阅读历史（云书架 items 按 updatedAt 倒序）。APP 里的「历史书架」用的就是这份数据：
-// 网关没有单独的历史接口，云书架 items 自带 progress / updatedAt，按最近阅读排序即可。
+// History 返回阅读历史：以番茄云端「最近阅读」（/api/reader/book/progress，服务端固定
+// 上限 200 条）为主干，再并上云书架里读过但没进过 progress 的书。APP 的历史书架就是
+// 这份数据——多数历史书并不在书架里，所以只读云书架会漏掉大半。
 func (s *Service) History() (any, error) {
-	v, err := account.GetCloudShelf()
+	hist, err := account.GetReadHistory()
 	if err != nil {
 		return nil, err
 	}
-	items, _ := v.([]any)
+	items, _ := hist.([]any)
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		if b, ok := itemBook(it); ok {
+			seen[fcutil.StrOf(b["id"])] = true
+		}
+	}
+
+	// 云书架补漏：history 接口只保留最近 200 条，更早读过的书还躺在书架里。
+	if shelf, serr := account.GetCloudShelf(); serr == nil {
+		if arr, ok := shelf.([]any); ok {
+			for _, it := range arr {
+				b, ok := itemBook(it)
+				if !ok || !fcutil.Truthy(b["id"]) || seen[fcutil.StrOf(b["id"])] {
+					continue
+				}
+				if !fcutil.Truthy(mgetStr(it, "lastReadChapterId")) {
+					continue
+				}
+				seen[fcutil.StrOf(b["id"])] = true
+				items = append(items, it)
+			}
+		}
+	}
+
 	out := make([]any, 0, len(items))
 	for _, it := range items {
-		item, ok := it.(map[string]any)
-		if !ok {
-			continue
-		}
-		if b, ok := item["book"].(map[string]any); ok {
-			item["book"] = b
-		}
-		out = append(out, item)
+		out = append(out, it)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		return cloudUpdatedAt(out[i]) > cloudUpdatedAt(out[j])
 	})
 	return map[string]any{
-		"source": "cloud",
+		"source": "cloud-progress",
 		"count":  len(out),
 		"items":  out,
 	}, nil
+}
+
+func itemBook(v any) (map[string]any, bool) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	b, ok := m["book"].(map[string]any)
+	return b, ok
+}
+
+func mgetStr(v any, key string) string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return ""
+	}
+	return fcutil.StrOf(m[key])
 }
 
 func cloudUpdatedAt(item any) string {

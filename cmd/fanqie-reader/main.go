@@ -572,7 +572,7 @@ func (a *reader) loadShelf() {
 	}()
 }
 
-// loadHistory 拉云端阅读历史（云书架 items 按 updatedAt 倒序）。
+// loadHistory 拉云端阅读历史（/api/reader/book/progress 上限 200 条 + 云书架补漏，按 updatedAt 倒序）。
 func (a *reader) loadHistory() {
 	a.busy = true
 	loggedIn := a.loggedIn

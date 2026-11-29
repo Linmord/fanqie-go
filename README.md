@@ -151,7 +151,7 @@ FANQIE_LIVE=1 go test ./cmd/fanqie-server/ -run TestLiveSearch -v   # 真网络�
 | 组 | 方法 |
 |---|---|
 | 基础 | `ping` `search` `bookDetail` `chapters` `chapterContent` |
-| 书架与历史 | `bookshelf`（本地） `history`（云端阅读历史，按最近阅读倒序） |
+| 书架与历史 | `bookshelf`（本地） `history`（云端阅读历史：`/api/reader/book/progress` 最多 200 条 + 云书架补漏，按最近阅读倒序，含未加入书架的书） |
 | 听书 | `audioTones` `audioPlay` `audioTimeline` `audioNarration` |
 | 段评 | `commentStats` `commentList` `commentReplies` `commentAdd` `commentReply` `commentDigg` `emojis` |
 | 书城 | `categories` `ranking` `recommend` |
@@ -190,6 +190,22 @@ cd ../fanqie-desktop && npm install --include=dev && ./node_modules/.bin/vite bu
 
 对真实服务器跑「App 搜索 → 章节目录 → 正文解密 → 分段解析」全链路。
 分步：`websearch` / `appsearch` / `detail <book_id>` / `content <item_id>`。
+
+## 阅读历史的数据源
+
+番茄 App 里「历史」看的不是书架，是一条独立的接口：
+
+- `GET https://fanqienovel.com/api/reader/book/progress` —— 只认 Cookie，返回
+  `{book_id, index, item_id, read_progress, read_timestamp}`，**服务端固定 200 条**，
+  `limit/offset/page/cursor` 等参数全部无效（试过十几种写法，都返回 200 条）。
+  实测 200 条里有 169 本不在书架里——这就是「App 有历史、云书架没有」的原因。
+- `POST /api/bookshelf/multidetail` —— 前面那条只给 id 和章节，书名/封面/简介/连载状态
+  要靠它补；**对不在书架的书同样有效**，一次最多 50 本。
+- 云书架接口 `/reading/bookapi/bookshelf/info` 只包含加入书架的书，用来给历史补漏
+  （更早读过、已经滑出 200 条窗口的书）。
+
+所以 `history()` 的返回是「progress ∪ 云书架」按 `updatedAt` 倒序，形状与 `getCloudShelf()`
+一致，前端可以直接复用书架卡片。作者字段这两个接口都不给，网关按需再查一次详情。
 
 ## 已知限制
 
