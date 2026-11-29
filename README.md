@@ -192,11 +192,24 @@ App 的「排行榜」是一个 `show_type=117` 的 cell，一个 cell 按 `cell
 
 | id | 名字 | 来源 |
 | --- | --- | --- |
-| `recommend` `finish` `tomato` `dark_horse` `hot_search` | 推荐榜 / 完本榜 / 番茄榜 / 黑马榜 / 热搜榜 | 排行榜 cell `6800923207869136909` 的 sub 0–4 |
-| `audio_hot` | 听书榜 | 听书榜 cell `6812858334333370375` sub 0 |
-| `top` | 巅峰榜 | `/api/author/misc/top_book_list/v1/` |
-| `male_pick` `male_new` `female_pick` `female_new` | 男频/女频 高分、新上 | 各自的独立 cell |
-| `random` | 换一批 | `/reading/bookapi/ranklist/random`，每次不同，可用 limit 多拉几轮去重 |
+| `recommend` `finish` `tomato` `dark_horse` `hot_search` | 推荐榜 / 完本榜 / 番茄榜 / 黑马榜 / 热搜榜 | **APP 签名通道** + 排行榜 cell `6800923207869136909` 的 sub 0–4 |
+| `audio_hot` | 听书榜 | **APP 签名通道** + 听书榜 cell `6812858334333370375` sub 0 |
+| `top` | 巅峰榜 | 网页通道 `/api/author/misc/top_book_list/v1/` |
+| `random` | 换一批 | 网页通道 `/reading/bookapi/ranklist/random`，每次不同，可用 limit 多拉几轮去重 |
+
+### 为什么 cell 榜必须走 APP 签名通道
+
+这是本项目最容易踩错的地方。**同一个 cell_id，两条通道拿到的书完全不是同一批**：
+
+- 网页通道（`fanqienovel.com` + Cookie）：永远返回那批老牌完结书——「推荐榜」=《我在精神病院学斩神》
+  《十日终焉》《我不是戏神》《天渊》……不管怎么刷新都一样，是一份公共兜底榜。
+- APP 签名通道（`reading.snssdk.com` + SM3/SPECK 签名）：返回的是 App 里真正看到的榜，
+  每天在换，带 `read_count`（「xx 人在读」）。**把网页登录的 Cookie 一并带上后，榜单按账号个性化**；
+  未登录时落回公共档，同样是 App 里能看到的那一批。
+
+实现上，`appapi.CellChange(path, extra, cookie)` 负责这条通道：`buildQuery` 补公共参数、
+`signHeaders` 签名、Cookie 可选。`webapi.fetchRankCell` 调它并把 `book_data` 整形为统一的 Book 形状
+（`normalizeRankBook` 比网页端多带 `readCount` / `shelfCount`）。
 
 几条实测出来的限制，改之前先看这里：
 
@@ -204,7 +217,10 @@ App 的「排行榜」是一个 `show_type=117` 的 cell，一个 cell 按 `cell
 - `offset` / `limit` / `cell_gender` 对 `cell/change` 完全无效（换个值返回同一批 JSON），
   所以 cell 榜不翻页，`hasMore` 恒 `false`；「换一批」只能走 `ranklist/random`。
 - 不带 `change_type=1` 时 `book_data` 是空的——这是最容易踩的一脚。
-- 榜单与登录态无关，匿名返回的书完全一样。
+- 男频/女频的高分、新上 cell（`6862907148259557384` 等）在**两条通道上都已下线**（返回无 cell），
+  故不再收录，保持 `rankBoards` 只列真正有数据的榜。
+- 「新书榜 / 书友榜 / 追更榜」在 APK dex 的全部字符串表里都搜不到路径，
+  站点 `activity_api/get_multi_rank_list` 那一套在 fanqienovel.com 上 404，暂时接不了。
 - 老的 `/api/rank/category/list`（分类榜）线上恒返回空，别再往那条路上接。
 - App 里确认存在的榜只有上面这些；「新书榜 / 书友榜 / 追更榜」在 dex 全字符串表里查不到，
   属于别的产品线或者旧版本，不要再去猜 `rank_name`（已爆破约 250 个，只有

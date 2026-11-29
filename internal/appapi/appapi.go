@@ -399,6 +399,49 @@ func (a *AppApi) SearchBooks(query string) (any, error) {
 	}, nil
 }
 
+// CellChange 走 App 签名通道取一个书城 cell（榜单等）：path 以 /bookapi/ 开头，
+// 公共参数由 buildQuery 补全。返回原始 JSON 文本，整形交给调用方（webapi）。
+//
+// 这条通道与网页通道拿到的榜数据不同批次：网页通道是公共兜底榜，
+// 只有 App 签名通道才和 App 里看到的一致。
+// CellChange 走 App 签名通道取一个书城 cell（榜单等）：path 以 /bookapi/ 开头，
+// 公共参数由 buildQuery 补全。cookie 非空时一并带上，榜单会按账号个性化。
+// 返回原始 JSON 文本，整形交给调用方（webapi）。
+//
+// 这条通道与网页通道拿到的榜数据不同批次：网页通道是公共兜底榜，
+// 只有 App 签名通道才和 App 里看到的一致。
+func (a *AppApi) CellChange(path string, extra [][2]string, cookie string) (string, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return "", err
+	}
+	a.throttle()
+	u := APP_BASE + path + "?" + buildQuery(rd.Device, extra)
+	req := fcutil.Get(u).
+		Headers(signHeaders(u, nil)).
+		Header("User-Agent", APP_UA).
+		Header("Accept", "*/*").
+		Timeout(TIMEOUT)
+	if cookie != "" {
+		req = req.Header("Cookie", cookie)
+	}
+	res, err := req.Send()
+	if err != nil {
+		return "", err
+	}
+	if res.Status != 200 || len(res.Body) == 0 {
+		return "", fmt.Errorf("APP 接口返回 HTTP %d", res.Status)
+	}
+	payload, err := parseJSON(res.Body)
+	if err != nil {
+		return "", err
+	}
+	if code := fcutil.Num(at(payload, "code")); code != 0 {
+		return "", fmt.Errorf("APP 接口错误 %v：%s", code, fcutil.StrOf(at(payload, "message")))
+	}
+	return string(res.Body), nil
+}
+
 // commentCall 段评统一请求（对应 appapi.rs comment_call）：
 // 读接口签名只覆盖 URL；写接口把 body 一起签且必须带 Cookie
 func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie string) (any, error) {

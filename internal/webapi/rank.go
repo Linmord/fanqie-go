@@ -1,20 +1,28 @@
 package webapi
 
-// 书城榜单。App 的「排行榜」是一个 show_type=117 的 cell，一个 cell 下按 cell_sub_id
-// 分成多个榜；每个榜固定 30 本，offset/limit/cell_gender 对服务端都无效（实测返回同一批），
-// 所以榜内不翻页，只有「换一批」走 ranklist/random 才能换出别的书。
+// 书城榜单。
 //
-// 主榜全部来自同一个 cell（rankCellID），男频女频的「高分佳作 / 最新上架」各是独立 cell。
+// 数据来源有两条通道，不能混用：
+//   - App 签名通道（reading.snssdk.com + SM3/SPECK 签名）：推荐/完本/番茄/黑马/热搜/听书，
+//     拿到的是与 App 内看到的同一批个性化榜。网页通道（fanqienovel.com + Cookie）返回的是
+//     公共兜底榜，和 App 里的完全不同批次，所以 cell 榜必须走这条。
+//   - 网页通道（fanqienovel.com + Cookie）：巅峰榜、换一批。
+//
+// App 的「排行榜」是一个 show_type=117 的 cell，一个 cell 下按 cell_sub_id 分成多个榜；
+// 每个榜固定 30 本，offset/limit/cell_gender 对服务端都无效，所以榜内不翻页，
+// 只有「换一批」走 ranklist/random 才能换出别的书。
+//
 // cell_id 必须用 19 位全值：JSON 里当数字解析会丢精度，前端传回来的 id 一律按字符串拼。
 
 import (
 	"fmt"
 
+	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/fcutil"
 )
 
 const (
-	rankCellID  = "6800923207869136909" // 排行榜：推荐/完本/番茄/黑马/热搜
+	rankCellID  = "6800923207869136909" // 完整榜单页：推荐/完本/番茄/黑马/热搜
 	audioCellID = "6812858334333370375" // 听书榜：热播
 )
 
@@ -23,7 +31,7 @@ type RankBoard struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Desc  string `json:"desc"`
-	Group string `json:"group"` // main 主榜 / pick 男频女频精选
+	Group string `json:"group"` // main 主榜 / pick 其它榜
 	cell  string
 	sub   int64
 }
@@ -35,11 +43,7 @@ var rankBoards = []RankBoard{
 	{ID: "dark_horse", Name: "黑马榜", Desc: "根据昨日新增阅读人数排行", Group: "main", cell: rankCellID, sub: 3},
 	{ID: "hot_search", Name: "热搜榜", Desc: "根据昨日搜索次数排行", Group: "main", cell: rankCellID, sub: 4},
 	{ID: "audio_hot", Name: "听书榜", Desc: "根据实时听书热度排行 | 实时更新", Group: "main", cell: audioCellID, sub: 0},
-	{ID: "top", Name: "巅峰榜", Desc: "番茄综合得分排行", Group: "main"},
-	{ID: "male_pick", Name: "男频高分", Desc: "男频口碑好书", Group: "pick", cell: "6862907148259557384"},
-	{ID: "male_new", Name: "男频新上", Desc: "最新上架 · 热门飙升", Group: "pick", cell: "6862911337765273608"},
-	{ID: "female_pick", Name: "女频高分", Desc: "女频口碑好书", Group: "pick", cell: "6862908054241804295"},
-	{ID: "female_new", Name: "女频新上", Desc: "最新上架 · 热门飙升", Group: "pick", cell: "6862913558984785934"},
+	{ID: "top", Name: "巅峰榜", Desc: "番茄综合得分排行", Group: "pick"},
 	{ID: "random", Name: "换一批", Desc: "随机换一批热门书 | 每次不同", Group: "pick"},
 }
 
@@ -61,8 +65,10 @@ func findRankBoard(id string) (RankBoard, bool) {
 	return RankBoard{}, false
 }
 
-// GetRankBoard 取一个榜单的书。limit 只对「换一批」生效，cell 榜固定 30 本。
-func GetRankBoard(id string, limit int64) (any, error) {
+// GetRankBoard 取一个榜单的书。api 是 App 签名通道的客户端（各 cell 榜要用），
+// 传 nil 时只影响 cell 榜，巅峰榜与换一批走网页通道不受影响。
+// cookie 是网页登录的 Cookie，带上后榜单按账号个性化。
+func GetRankBoard(api *appapi.AppApi, id string, limit int64, cookie string) (any, error) {
 	b, ok := findRankBoard(id)
 	if !ok {
 		return nil, fmt.Errorf("未知榜单: %s", id)
@@ -73,14 +79,24 @@ func GetRankBoard(id string, limit int64) (any, error) {
 	case "random":
 		return fetchRankRandom(limit)
 	}
-	return fetchRankCell(b)
+	if api == nil {
+		return nil, fmt.Errorf("榜单 %s 需要 APP 通道，客户端未初始化", id)
+	}
+	return fetchRankCell(api, b, cookie)
 }
 
-// fetchRankCell 取 cell 榜：书在 cell_data[0].book_data，或（男频女频的精选 cell）直接在 cell_view.book_data。
-func fetchRankCell(b RankBoard) (any, error) {
-	path := fmt.Sprintf("/reading/bookapi/bookmall/cell/change/v:version/?aid=1967&iid=0&version_code=57700&update_version_code=57700&cell_gender=1&change_type=1&cell_id=%s&cell_sub_id=%d&offset=0&limit=30",
-		b.cell, b.sub)
-	text, _, err := webRequest(path)
+// fetchRankCell 取 cell 榜：书在 cell_data[0].book_data。
+// cookie 传登录态时榜单按账号个性化；未登录也能拿到公共档。
+func fetchRankCell(api *appapi.AppApi, b RankBoard, cookie string) (any, error) {
+	text, err := api.CellChange("/bookapi/bookmall/cell/change/v1/", [][2]string{
+		{"cell_id", b.cell},
+		{"cell_sub_id", fmt.Sprint(b.sub)},
+		{"cell_gender", "1"},
+		{"change_type", "1"},
+		{"offset", "0"},
+		{"limit", "30"},
+		{"client_req_type", "0"},
+	}, cookie)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +113,7 @@ func fetchRankCell(b RankBoard) (any, error) {
 	books := []any{}
 	if arr, ok := raw.([]any); ok {
 		for _, it := range arr {
-			if n, ok := normalizeWebBook(it); ok {
+			if n, ok := normalizeRankBook(it); ok {
 				books = append(books, n)
 			}
 		}
@@ -111,13 +127,47 @@ func fetchRankCell(b RankBoard) (any, error) {
 	}
 	desc := fcutil.StrOf(at(first, "cell_alias"))
 	if desc == "" {
-		// 男频女频那几个 cell 没有 cell_alias，用我们自己的说明
+		// 个别 cell 没有 cell_alias，用我们自己的说明
 		desc = b.Desc
 	}
 	return map[string]any{
 		"id": b.ID, "name": name, "desc": desc,
 		"books": books, "total": len(books), "hasMore": false,
 	}, nil
+}
+
+// normalizeRankBook 把 App 榜单里的书整形为前端统一的 Book 形状。
+// read_count 是「xx 人在读」的原始数，网页端没有这个字段。
+func normalizeRankBook(v any) (map[string]any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	id := fcutil.StrOf(at(v, "book_id"))
+	if id == "" {
+		return nil, false
+	}
+	status := "连载中"
+	if fcutil.StrOf(at(v, "creation_status")) == "0" {
+		status = "已完结"
+	}
+	out := map[string]any{
+		"id":            id,
+		"title":         fcutil.StrOf(at(v, "book_name")),
+		"author":        fcutil.StrOf(at(v, "author")),
+		"cover":         fcutil.StrOf(at(v, "thumb_url")),
+		"description":   fcutil.StrOf(at(v, "abstract")),
+		"category":      fcutil.StrOf(at(v, "category")),
+		"wordCount":     fcutil.Num(at(v, "word_number")),
+		"status":        status,
+		"latestChapter": fcutil.StrOf(at(v, "last_chapter_title")),
+	}
+	if rc := fcutil.Num(at(v, "read_count")); rc > 0 {
+		out["readCount"] = fcutil.NumJSON(rc)
+	}
+	if sc := fcutil.Num(at(v, "all_bookshelf_count")); sc > 0 {
+		out["shelfCount"] = fcutil.NumJSON(sc)
+	}
+	return out, true
 }
 
 // fetchTopRank 巅峰榜：官网首页的综合得分排行，30 本、不分页、文字是明文。
@@ -194,7 +244,7 @@ func fetchRankRandom(limit int64) (any, error) {
 		}
 	}
 	return map[string]any{
-		"id": "random", "name": "换一批", "desc": "随机交换一批热门书 | 每次不同",
+		"id": "random", "name": "换一批", "desc": "随机换一批热门书 | 每次不同",
 		"books": books, "total": len(books), "hasMore": false,
 	}, nil
 }

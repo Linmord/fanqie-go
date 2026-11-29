@@ -389,8 +389,9 @@ func (s *Service) Ranking(rankID string, page int64) (any, error) {
 func (s *Service) RankBoards() any { return webapi.GetRankBoards() }
 
 // RankBoard 取一个榜单的书。limit 只对「换一批」这类随机榜生效。
+// cell 榜走 App 签名通道（与 App 里看到的同一批个性化榜），巅峰榜与换一批走网页通道。
 func (s *Service) RankBoard(id string, limit int64) (any, error) {
-	v, err := webapi.GetRankBoard(strings.TrimSpace(id), limit)
+	v, err := webapi.GetRankBoard(s.api, strings.TrimSpace(id), limit, account.GetCookieHeader())
 	if err != nil {
 		return nil, fmt.Errorf("取榜单失败: %w", err)
 	}
