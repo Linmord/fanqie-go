@@ -385,6 +385,18 @@ func (s *Service) Ranking(rankID string, page int64) (any, error) {
 	return v, nil
 }
 
+// RankBoards 榜单目录：前端据此渲染 tab（名称与说明都来自这里，不在前端写死）。
+func (s *Service) RankBoards() any { return webapi.GetRankBoards() }
+
+// RankBoard 取一个榜单的书。limit 只对「换一批」这类随机榜生效。
+func (s *Service) RankBoard(id string, limit int64) (any, error) {
+	v, err := webapi.GetRankBoard(strings.TrimSpace(id), limit)
+	if err != nil {
+		return nil, fmt.Errorf("取榜单失败: %w", err)
+	}
+	return v, nil
+}
+
 // Recommend 首页推荐。
 func (s *Service) Recommend() (any, error) {
 	v, err := webapi.GetRecommend()

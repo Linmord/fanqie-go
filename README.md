@@ -154,7 +154,7 @@ FANQIE_LIVE=1 go test ./cmd/fanqie-server/ -run TestLiveSearch -v   # 真网络�
 | 书架与历史 | `bookshelf`（本地） `history`（云端阅读历史：`/api/reader/book/progress` 最多 200 条 + 云书架补漏，按最近阅读倒序，含未加入书架的书） |
 | 听书 | `audioTones` `audioPlay` `audioTimeline` `audioNarration` |
 | 段评 | `commentStats` `commentList` `commentReplies` `commentAdd` `commentReply` `commentDigg` `emojis` |
-| 书城 | `categories` `ranking` `recommend` |
+| 书城 | `categories` `ranking` `recommend` `rankBoards` `rankBoard` |
 
 写操作（`commentAdd` / `commentReply` / `commentDigg`）没有登录态会直接返回「请先登录番茄账号」，不会静默失败。
 `TestMethodRegistryCoverage` 守住这个清单：少一个方法测试就红，新增方法时同步更新它。
@@ -181,6 +181,34 @@ cd ../fanqie-desktop && npm install --include=dev && ./node_modules/.bin/vite bu
 
 书籍对象在 App 与网页两条路径上键名一致：
 `id` / `title` / `author` / `cover` / `description` / `category` / `wordCount` / `status` / `latestChapter`。
+
+## 榜单
+
+App 的「排行榜」是一个 `show_type=117` 的 cell，一个 cell 按 `cell_sub_id` 分出多个榜，
+每个榜服务端固定给 30 本。接入方式（`internal/webapi/rank.go`）：
+
+- 目录：`rankBoards()` → `[{id,name,desc,group}]`，前端据此渲染 tab。
+- 取书：`rankBoard(id, limit)` → `{id,name,desc,books,total,hasMore}`。
+
+| id | 名字 | 来源 |
+| --- | --- | --- |
+| `recommend` `finish` `tomato` `dark_horse` `hot_search` | 推荐榜 / 完本榜 / 番茄榜 / 黑马榜 / 热搜榜 | 排行榜 cell `6800923207869136909` 的 sub 0–4 |
+| `audio_hot` | 听书榜 | 听书榜 cell `6812858334333370375` sub 0 |
+| `top` | 巅峰榜 | `/api/author/misc/top_book_list/v1/` |
+| `male_pick` `male_new` `female_pick` `female_new` | 男频/女频 高分、新上 | 各自的独立 cell |
+| `random` | 换一批 | `/reading/bookapi/ranklist/random`，每次不同，可用 limit 多拉几轮去重 |
+
+几条实测出来的限制，改之前先看这里：
+
+- `cell_id` 必须是 19 位全值。JSON 当数字解析会丢精度，全都按字符串拼。
+- `offset` / `limit` / `cell_gender` 对 `cell/change` 完全无效（换个值返回同一批 JSON），
+  所以 cell 榜不翻页，`hasMore` 恒 `false`；「换一批」只能走 `ranklist/random`。
+- 不带 `change_type=1` 时 `book_data` 是空的——这是最容易踩的一脚。
+- 榜单与登录态无关，匿名返回的书完全一样。
+- 老的 `/api/rank/category/list`（分类榜）线上恒返回空，别再往那条路上接。
+- App 里确认存在的榜只有上面这些；「新书榜 / 书友榜 / 追更榜」在 dex 全字符串表里查不到，
+  属于别的产品线或者旧版本，不要再去猜 `rank_name`（已爆破约 250 个，只有
+  `popular` / `hot_search` / `finish` 三个有效，各 15 本）。
 
 ## 冒烟验证
 

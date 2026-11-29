@@ -159,6 +159,17 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 
 	m["categories"] = func(map[string]any) (any, error) { return svc.Categories() }
 	m["recommend"] = func(map[string]any) (any, error) { return svc.Recommend() }
+
+	// rankBoards() → [{id,name,desc,group}]：榜单 tab 目录
+	m["rankBoards"] = func(map[string]any) (any, error) { return svc.RankBoards(), nil }
+	// rankBoard(id, limit) → {id,name,desc,books,total,hasMore}
+	m["rankBoard"] = func(p map[string]any) (any, error) {
+		id := pickS(p, "id", "boardId", "board_id")
+		if id == "" {
+			id = "recommend"
+		}
+		return svc.RankBoard(id, int64(pickN(p, "limit")))
+	}
 	m["ranking"] = func(p map[string]any) (any, error) {
 		rankID := pickS(p, "rankId", "rank_id")
 		if rankID == "" {

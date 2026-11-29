@@ -488,22 +488,16 @@ func GetRanking(rankID string, page int64) (any, error) {
 
 func runRanking(rankID string, page int64) (any, error) {
 	if rankID == "top" {
-		text, _, err := webRequest("/api/author/misc/top_book_list/v1/?limit=200&offset=0")
+		v, err := fetchTopRank()
 		if err != nil {
 			return nil, err
 		}
-		v, err := decodeStrict([]byte(text))
-		if err != nil {
-			return nil, err
-		}
-		arr, _ := at(v, "book_list").([]any)
-		books := []any{}
-		for _, raw := range arr {
-			if b, ok := normalizeWebBook(raw); ok {
-				books = append(books, b)
-			}
-		}
-		return map[string]any{"books": books, "total": json.Number(strconv.Itoa(len(books))), "hasMore": false}, nil
+		books, _ := at(v, "books").([]any)
+		return map[string]any{
+			"books":   books,
+			"total":   json.Number(strconv.Itoa(len(books))),
+			"hasMore": false,
+		}, nil
 	}
 
 	parts := strings.Split(rankID, "_")
