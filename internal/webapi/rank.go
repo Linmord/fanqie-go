@@ -43,7 +43,7 @@ var rankBoards = []RankBoard{
 	{ID: "dark_horse", Name: "黑马榜", Desc: "根据昨日新增阅读人数排行", Group: "main", cell: rankCellID, sub: 3},
 	{ID: "hot_search", Name: "热搜榜", Desc: "根据昨日搜索次数排行", Group: "main", cell: rankCellID, sub: 4},
 	{ID: "audio_hot", Name: "听书榜", Desc: "根据实时听书热度排行 | 实时更新", Group: "main", cell: audioCellID, sub: 0},
-	{ID: "top", Name: "巅峰榜", Desc: "番茄综合得分排行", Group: "pick"},
+	{ID: "top", Name: "巅峰榜", Desc: "番茄综合得分排行", Group: "main"},
 	{ID: "random", Name: "换一批", Desc: "随机换一批热门书 | 每次不同", Group: "pick"},
 }
 
