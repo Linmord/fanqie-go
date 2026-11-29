@@ -56,6 +56,9 @@ func DataDir() string { return filepath.Join(rootDir(), "data") }
 // ChapterCacheDir 章节正文缓存
 func ChapterCacheDir() string { return filepath.Join(rootDir(), "cache", "chapters") }
 
+// OfflineDir 离线下载的书索引（章节正文仍落在 ChapterCacheDir，靠索引把这些章标成受保护）
+func OfflineDir() string { return filepath.Join(rootDir(), "offline") }
+
 // ---------------------------------------------------------------- JSON 取值（照 JS 的宽松语义）
 
 // StrOf JS 的 String(v)：字符串原样，数字按原字面量，布尔小写，null 记空串

@@ -157,6 +157,41 @@ func toData(xhtml string) (ChapterData, bool) {
 	return ChapterData{Content: strings.Join(ch.Paragraphs, "\n"), ParaIdx: ch.ParaIdx}, true
 }
 
+// HasChapter 该章正文是否已经落在磁盘上（离线下载用来跳过已下过的章）
+func HasChapter(itemID string) bool {
+	if itemID == "" {
+		return false
+	}
+	if _, err := os.Stat(chapterFile(itemID)); err == nil {
+		return true
+	}
+	return false
+}
+
+// StoreChapter 把一整章的 xhtml 解析后写进缓存；解析不出段落返回 false。
+// 离线下载直接用它落盘，与在线阅读共用同一份缓存，读的时候不必区分来源。
+func StoreChapter(itemID, xhtml string) bool {
+	if itemID == "" || xhtml == "" {
+		return false
+	}
+	data, ok := toData(xhtml)
+	if !ok {
+		return false
+	}
+	writeCached(itemID, &data)
+	return true
+}
+
+// protectFn 受保护章节的判断函数，由离线模块注入
+var protectFn func() map[string]struct{}
+
+// SetProtectFn 注册受保护章节（离线下载的书），Prune 清理缓存时跳过它们
+func SetProtectFn(fn func() map[string]struct{}) {
+	cacheMu.Lock()
+	protectFn = fn
+	cacheMu.Unlock()
+}
+
 // RegisterBook 登记一本书的章节顺序（对应 chapters.rs register_book）
 func RegisterBook(bookID string, chapterIDs []string) {
 	withCache(func(c *cacheState) {
@@ -314,9 +349,28 @@ func Prune() {
 	if len(files) <= DISK_SIZE {
 		return
 	}
-	sort.SliceStable(files, func(i, j int) bool { return files[i].t.Before(files[j].t) })
-	excess := len(files) - DISK_SIZE
-	for _, f := range files[:excess] {
-		_ = os.Remove(f.p)
+	// 离线下载的章节不参与淘汰：删了用户就白下了
+	protected := map[string]struct{}{}
+	cacheMu.Lock()
+	fn := protectFn
+	cacheMu.Unlock()
+	if fn != nil {
+		protected = fn()
+	}
+	kept := files
+	if len(protected) > 0 {
+		kept = make([]fileTime, 0, len(files))
+		for _, f := range files {
+			id := strings.TrimSuffix(filepath.Base(f.p), ".json")
+			if _, ok := protected[id]; ok {
+				continue
+			}
+			kept = append(kept, f)
+		}
+	}
+	sort.SliceStable(kept, func(i, j int) bool { return kept[i].t.Before(kept[j].t) })
+	excess := len(kept) - DISK_SIZE
+	for i := 0; i < excess && i < len(kept); i++ {
+		_ = os.Remove(kept[i].p)
 	}
 }

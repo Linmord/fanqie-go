@@ -118,3 +118,70 @@ func TestPrune(t *testing.T) {
 		t.Fatalf("最新文件应保留：%v", err)
 	}
 }
+
+// TestPruneKeepsOffline 离线书下载的章节不能被清理掉：删了用户就白下了。
+func TestPruneKeepsOffline(t *testing.T) {
+	resetCache(t)
+	SetProtectFn(nil)
+	dir := fcutil.ChapterCacheDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-time.Hour)
+	// 最旧的两个文件名就是离线章节，本该被淘汰却要留下
+	protected := map[string]struct{}{"keep-0000": {}, "keep-0001": {}}
+	for i := 0; i < DISK_SIZE+2; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("keep-%04d.json", i))
+		if err := os.WriteFile(p, []byte(`{"content":"x","paraIdx":[0]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		st := base.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(p, st, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	SetProtectFn(func() map[string]struct{} { return protected })
+	defer SetProtectFn(nil)
+
+	Prune()
+
+	for _, id := range []string{"keep-0000", "keep-0001"} {
+		if _, err := os.Stat(filepath.Join(dir, id+".json")); err != nil {
+			t.Fatalf("离线章节 %s 不应被清理：%v", id, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "keep-0002.json")); !os.IsNotExist(err) {
+		t.Fatal("未受保护的旧章节应被清理")
+	}
+}
+
+// TestStoreChapter 离线下载落盘走的就是在线阅读的缓存文件，读完能直接命中。
+func TestStoreChapter(t *testing.T) {
+	resetCache(t)
+	if StoreChapter("sc-1", "") {
+		t.Fatal("空正文不应写入")
+	}
+	if StoreChapter("sc-2", "<p></p>") {
+		t.Fatal("解析不出段落的正文不应写入")
+	}
+	xhtml := `<article><p>第一段正文</p><p>第二段正文</p></article>`
+	if !StoreChapter("sc-3", xhtml) {
+		t.Fatal("正常正文应写入成功")
+	}
+	if !HasChapter("sc-3") {
+		t.Fatal("写入后 HasChapter 应为 true")
+	}
+	got, ok := readCached("sc-3")
+	if !ok || got.Content == "" || len(got.ParaIdx) == 0 {
+		t.Fatalf("离线写入的章节应能被在线读取命中：ok=%v data=%+v", ok, got)
+	}
+}
+
+// TestOfflineDir 离线索引与章节缓存分开放（InitRoot 只认第一次，这里沿用当前根目录）。
+func TestOfflineDir(t *testing.T) {
+	// 章节缓存在 <root>/cache/chapters，离线索引应是同级的 <root>/offline
+	want := filepath.Join(filepath.Dir(filepath.Dir(fcutil.ChapterCacheDir())), "offline")
+	if got := fcutil.OfflineDir(); got != want {
+		t.Fatalf("OfflineDir = %s，期望 %s", got, want)
+	}
+}

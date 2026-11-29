@@ -13,6 +13,7 @@ import (
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/chapters"
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/offline"
 	"fanqie-go/internal/service"
 	"fanqie-go/internal/store"
 	"fanqie-go/internal/webapi"
@@ -325,7 +326,114 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		)
 	}
 
+	// ---- 离线下载 ----
+	// 正文落在章节缓存盘里，断网也能读；索引单本一个 json 放在 <root>/offline。
+
+	// offlineList() → OfflineItem[]：全部离线记录，正在下载的排最前
+	m["offlineList"] = func(map[string]any) (any, error) {
+		items := offline.List()
+		out := make([]any, 0, len(items))
+		for _, it := range items {
+			out = append(out, offlineItem(it))
+		}
+		return out, nil
+	}
+
+	// offlineStatus(bookId) → OfflineItem|null
+	m["offlineStatus"] = func(p map[string]any) (any, error) {
+		bookID := pickS(p, "bookId", "book_id")
+		if bookID == "" {
+			return nil, errBookID
+		}
+		it, ok := offline.Status(bookID)
+		if !ok {
+			return nil, nil
+		}
+		return offlineItem(it), nil
+	}
+
+	// offlineDownload(bookId, title) → OfflineItem：目录由网关自己拉，前端不必先取一遍
+	m["offlineDownload"] = func(p map[string]any) (any, error) {
+		bookID := pickS(p, "bookId", "book_id")
+		if bookID == "" {
+			return nil, errBookID
+		}
+		title := pickS(p, "title", "bookName", "book_name")
+		ids, err := chapterIDs(svc, bookID)
+		if err != nil {
+			return nil, err
+		}
+		it, err := offline.Start(svc.API(), bookID, title, ids)
+		if err != nil {
+			return nil, err
+		}
+		return offlineItem(it), nil
+	}
+
+	m["offlineCancel"] = func(p map[string]any) (any, error) {
+		bookID := pickS(p, "bookId", "book_id")
+		if bookID == "" {
+			return nil, errBookID
+		}
+		it, err := offline.Cancel(bookID)
+		if err != nil {
+			return nil, err
+		}
+		return offlineItem(it), nil
+	}
+
+	m["offlineRemove"] = func(p map[string]any) (any, error) {
+		bookID := pickS(p, "bookId", "book_id")
+		if bookID == "" {
+			return nil, errBookID
+		}
+		return nil, offline.Remove(bookID)
+	}
+
 	return m
+}
+
+// offlineItem 转成前端直接能用的 JSON 形状（字段名与 Rust 侧 camelCase 对齐）
+func offlineItem(it offline.Item) map[string]any {
+	pct := 0
+	if it.Total > 0 {
+		pct = it.Done * 100 / it.Total
+		if pct > 100 {
+			pct = 100
+		}
+	}
+	return map[string]any{
+		"bookId":    it.BookID,
+		"title":     it.Title,
+		"total":     it.Total,
+		"done":      it.Done,
+		"failed":    it.Failed,
+		"percent":   pct,
+		"state":     it.State,
+		"error":     it.Error,
+		"missing":   len(it.Missing),
+		"startedAt": it.StartedAt,
+		"updatedAt": it.UpdatedAt,
+	}
+}
+
+// chapterIDs 取全书章节 id（动作/目录与 chapters 同一通道），顺带登记顺序供预取使用
+func chapterIDs(svc *service.Service, bookID string) ([]string, error) {
+	v, err := svc.Chapters(bookID, 0, service.MaxChapterLimit)
+	if err != nil {
+		return nil, err
+	}
+	arr := service.BookList(mget(v, "chapters"))
+	ids := make([]string, 0, len(arr))
+	for _, it := range arr {
+		if id := fcutil.StrOf(mget(it, "id")); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("这本书没有可下载的章节")
+	}
+	return ids, nil
 }
 
 // shelfList 本地书架统一成数组形状：nil 会让前端 map 直接抛错。

@@ -197,6 +197,7 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"getCloudShelf", "addToCloudShelf", "removeFromCloudShelf", "updateCloudProgress",
 		"commentEmojis", "audioPlayInfo", "audioTimepoints", "bookDetail",
 		"history", "rankBoards", "rankBoard",
+		"offlineList", "offlineStatus", "offlineDownload", "offlineCancel", "offlineRemove",
 	}
 	for _, name := range nativeWant {
 		if _, ok := g.methods[name]; !ok {

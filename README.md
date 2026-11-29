@@ -307,6 +307,25 @@ GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=196
 
 `webapi.GetBookDetail` / `webapi.GetChapters` 保留但已标 `Deprecated`，站点若恢复还能用。
 
+## 离线下载
+
+正文落到本地后不联网也能读：网关按书批量拉章节、写成和普通缓存同一种文件，前端只负责发进度。
+
+- 索引在 `<data-dir>/offline/<book_id>.json`，章节正文仍在 `<data-dir>/cache/chapters/<item_id>.json`。同一章只存一份，在线读过的直接计入已下载，续传不会从 0 开始。
+- 一次只跑一本，批大小 30 章，批间沿用 `appapi` 的 6 秒节流；因此 300 多章大约要一分多钟，关掉页面下载继续。
+- 取消 / 删书只动索引，不动章节文件；`chapters.Prune()` 现在会跳过离线书保护名单里的章节，磁盘上限（2000 章）只清没被离线引用的。
+- 网关重启时，索引里还在 `downloading` 的记录会被标成 `canceled`（错误写「上次下载被中断」），点「点此继续」即续传。
+
+| WS 方法 | 参数 | 返回 |
+|---|---|---|
+| `offlineList` | — | 全部离线条目，下载中的排前面 |
+| `offlineStatus` | `bookId` | 单本状态，没有该书记录时为 null |
+| `offlineDownload` | `bookId`, `title?` | 立即返回条目（state=downloading），后台继续 |
+| `offlineCancel` | `bookId` | 当前条目，state=canceled |
+| `offlineRemove` | `bookId` | 删索引与进度，章节文件留给缓存管理 |
+
+前端入口：书籍详情页第三个按钮（下载离线 / 进度条 / 已离线 N 章），书架与历史卡片右上角角标（下载中显示百分比、完成显示「离线」）。Tauri 版尚未实现这五个命令，界面按 `canOffline` 隐藏入口。
+
 ## 已知限制
 
 - **网页端搜索已失效**：fanqienovel.com 的 `searchBookList` 现在返回 null（不再服务端渲染），原 Rust 实现同样搜不到。因此搜索优先走 App 接口，网页端仅作兜底。

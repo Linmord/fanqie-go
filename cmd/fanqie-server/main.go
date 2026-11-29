@@ -33,7 +33,9 @@ import (
 
 	"github.com/coder/websocket"
 
+	"fanqie-go/internal/chapters"
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/offline"
 	"fanqie-go/internal/service"
 )
 
@@ -180,6 +182,18 @@ func main() {
 		root = filepath.Join(cfg, "fanqie-go")
 	}
 	fcutil.InitRoot(root)
+
+	// 离线下载的章节不能被缓存淘汰清掉，先把保护名单接上再清理一次旧缓存
+	chapters.SetProtectFn(offline.ProtectedIDs)
+	chapters.Prune()
+	go func() {
+		// 长时间开着也不至于把磁盘撑满：每小时清一次，超出上限删最旧的
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			chapters.Prune()
+		}
+	}()
 
 	tk := strings.TrimSpace(*token)
 	if tk == "" {
