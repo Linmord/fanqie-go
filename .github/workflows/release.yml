@@ -130,8 +130,7 @@ jobs:
         include:
           - { name: "Windows x64", runner: windows-latest, goos: windows, goarch: amd64, ext: ".exe" }
           - { name: "macOS Apple Silicon", runner: macos-14, goos: darwin, goarch: arm64, ext: "" }
-          - { name: "macOS Intel", runner: macos-13, goos: darwin, goarch: amd64, ext: "" }
-          - { name: "Linux x86_64", runner: ubuntu-latest, goos: linux, goarch: amd64, ext: "" }
+          - { name: "macOS Intel", runner: macos-15-intel, goos: darwin, goarch: amd64, ext: "" }
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -147,12 +146,6 @@ jobs:
         with:
           name: web-dist
           path: cmd/fanqie-server/webdist
-
-      - name: 安装 WebKit 开发库（仅 Linux）
-        if: matrix.goos == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential
 
       - name: 编译服务端与桌面壳
         shell: bash
