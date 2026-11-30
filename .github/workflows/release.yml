@@ -1,6 +1,7 @@
 name: 构建与发布
 
-# 打 tag（v*）自动出三平台六架构绿色安装包；也可以在 Actions 页面手动运行只出构建产物。
+# 打 tag（v*）编译六平台单文件客户端并发布到本仓库 Release；
+# 也可以在 Actions 页面手动运行，只出构建产物不发布。
 on:
   push:
     tags:
@@ -8,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "手动构建时的版本号（如 0.1.0），不会创建 Release"
+        description: "手动构建时的版本号（如 1.2.0），不会创建 Release"
         required: false
         default: "dev"
 
@@ -22,7 +23,7 @@ env:
 
 jobs:
   # ----------------------------------------------------------------
-  # 1. 前端只构建一次，六个平台共用同一份 dist
+  # 1. 前端构建一次，六个平台共用同一份 dist（构建时拷进 webdist 内嵌进二进制）
   # ----------------------------------------------------------------
   frontend:
     name: 构建前端
@@ -44,11 +45,11 @@ jobs:
 
       - name: 安装依赖
         working-directory: frontend
-        run: npm ci
+        run: npm ci --loglevel=error
 
       - name: 构建前端
         working-directory: frontend
-        run: npm run build:web
+        run: npm run build:web > build.log 2>&1 || (tail -40 build.log; exit 1)
 
       - name: 上传前端产物
         uses: actions/upload-artifact@v4
@@ -58,10 +59,10 @@ jobs:
           if-no-files-found: error
 
   # ----------------------------------------------------------------
-  # 2. 纯 Go 交叉编译，无需 CGO 与目标平台工具链
+  # 2. 纯 Go 交叉编译：不需要 CGO，也不需要目标平台的工具链
   # ----------------------------------------------------------------
   build:
-    name: 交叉编译 ${{ matrix.goos }}/${{ matrix.goarch }}
+    name: 编译 ${{ matrix.goos }}/${{ matrix.goarch }}
     needs: frontend
     runs-on: ubuntu-latest
     strategy:
@@ -75,7 +76,7 @@ jobs:
           - { goos: windows, goarch: amd64, ext: ".exe", label: "Windows x64" }
           - { goos: windows, goarch: arm64, ext: ".exe", label: "Windows arm64" }
     steps:
-      - name: 检出 Go 仓库
+      - name: 检出仓库
         uses: actions/checkout@v4
 
       - name: 安装 Go
@@ -84,22 +85,17 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: 下载前端产物
+      - name: 取回前端产物并放进 webdist
         uses: actions/download-artifact@v4
         with:
           name: web-dist
-          path: dist
+          path: cmd/fanqie-server/webdist
 
-      - name: 编译
+      - name: 编译单文件客户端
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
-        run: |
-          go build -trimpath -ldflags "-s -w" -o "fanqie-server${{ matrix.ext }}" ./cmd/fanqie-server
-          ls -l "fanqie-server${{ matrix.ext }}"
-
-      - name: 打包
         run: |
           set -eu
           if [ "${{ github.ref_type }}" = "tag" ]; then
@@ -108,47 +104,15 @@ jobs:
             VERSION="${{ inputs.version }}"
             if [ -z "$VERSION" ]; then VERSION="dev"; fi
           fi
-
-          NAME="fanqie-server-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
-          BIN="fanqie-server${{ matrix.ext }}"
-          PKG="out/${NAME}"
-
-          mkdir -p "${PKG}/static"
-          cp "${BIN}" "${PKG}/"
-          cp -r dist/. "${PKG}/static/"
-          cp README.md "${PKG}/"
-
-          printf '%s\n' \
-            '#!/bin/sh' \
-            'set -eu' \
-            'cd "$(dirname "$0")"' \
-            'exec ./fanqie-server -addr 127.0.0.1:8787 -static ./static -data-dir ./data' \
-            > "${PKG}/run.sh"
-          chmod +x "${PKG}/run.sh"
-
-          printf '%s\r\n' \
-            '@echo off' \
-            'cd /d "%~dp0"' \
-            'fanqie-server.exe -addr 127.0.0.1:8787 -static .\static -data-dir .\data' \
-            'pause' \
-            > "${PKG}/run.bat"
-
-          cd out
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            zip -qr "${NAME}.zip" "${NAME}"
-          else
-            tar -czf "${NAME}.tar.gz" "${NAME}"
-          fi
-          rm -rf "${NAME}"
-          ls -lh
+          NAME="fanqie-server-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
+          go build -trimpath -ldflags "-s -w" -o "out/${NAME}" ./cmd/fanqie-server
+          ls -lh out
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: |
-            out/*.zip
-            out/*.tar.gz
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: out/*
           if-no-files-found: error
 
   # ----------------------------------------------------------------
@@ -163,12 +127,16 @@ jobs:
       - name: 收集产物
         uses: actions/download-artifact@v4
         with:
-          pattern: pkg-*
+          pattern: bin-*
           path: artifacts
           merge-multiple: true
 
-      - name: 列出产物
-        run: ls -lh artifacts
+      - name: 生成校验和
+        working-directory: artifacts
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: 创建 Release
         uses: softprops/action-gh-release@v2

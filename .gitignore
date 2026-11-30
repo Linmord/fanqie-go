@@ -8,6 +8,10 @@ bin/
 .gotemp/
 .gotmp/
 
+# 构建前拷进 webdist 的前端产物，只留占位文件
+cmd/fanqie-server/webdist/*
+!cmd/fanqie-server/webdist/.gitkeep
+
 # 运行期数据（登录态、书架缓存、WS 令牌）
 .runtime/
 # 夹具目录只有签名测试向量要入库，其余（真机抓包、探针输出）保持忽略

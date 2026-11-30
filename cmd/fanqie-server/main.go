@@ -21,10 +21,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,7 +43,7 @@ import (
 	"fanqie-go/internal/service"
 )
 
-const serverVersion = "0.1.0"
+const serverVersion = "1.2.0"
 
 // methodFunc 是一个 WS 方法：入参为解好的 params，返回可直接 JSON 化的结果。
 type methodFunc func(map[string]any) (any, error)
@@ -167,6 +171,7 @@ func main() {
 	staticDir := flag.String("static", "", "前端静态目录；非空则一并托管（SPA 回落 index.html）")
 	dataDir := flag.String("data-dir", "", "数据目录；缺省取 FANQIE_DATA_DIR，再次取系统配置目录下的 fanqie-go")
 	token := flag.String("token", "", "连接令牌；缺省随机生成")
+	openBrowserFlag := flag.Bool("open", true, "启动后用系统浏览器打开页面；-open=false 关闭")
 	flag.Parse()
 
 	root := *dataDir
@@ -217,13 +222,21 @@ func main() {
 		fmt.Fprintf(w, "{\"ok\":true,\"version\":%q,\"methods\":%d}\n", serverVersion, len(g.methods))
 	})
 	mux.HandleFunc("/ws", g.handleWS(tk))
+	// 前端来源：优先 -static 指定的目录（改前端时方便），否则用编进二进制的产物。
+	var front fs.FS
 	if *staticDir != "" {
+		front = os.DirFS(*staticDir)
+	} else if em, ok := embeddedFrontend(); ok {
+		front = em
+	}
+	useEmbedded := *staticDir == ""
+	if front != nil {
 		// 前端是单页应用，运行时才知道令牌；页面里注入一段 boot 脚本，
 		// 浏览器打开就不用再手工拼 ?token=。
-		mux.Handle("/", spaHandler(*staticDir, tk))
+		mux.Handle("/", spaHandler(front, tk))
 	} else {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "未托管前端；用 -static <目录> 指定，或只连接 /ws", http.StatusNotFound)
+			http.Error(w, "二进制里没有前端产物；用 -static <目录> 指定，或只连接 /ws", http.StatusNotFound)
 		})
 	}
 
@@ -233,8 +246,21 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	fmt.Fprintf(os.Stderr, "fanqie-server %s\n  WS:  ws://%s/ws?token=%s\n  数据: %s\n  令牌文件: %s\n",
-		serverVersion, *addr, tk, root, tokenPath)
+	pageURL := "http://" + *addr + "/"
+	fmt.Fprintf(os.Stderr, "fanqie-server %s\n  页面: %s\n  WS:  ws://%s/ws?token=%s\n  数据: %s\n  令牌文件: %s\n",
+		serverVersion, pageURL, *addr, tk, root, tokenPath)
+	if *openBrowserFlag && front != nil {
+		if useEmbedded {
+			// 从任意目录双击也能用：数据落在用户目录，不依赖工作目录
+			fmt.Fprintln(os.Stderr, "  前端: 已内置在二进制里")
+		}
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			if err := openInBrowser(pageURL); err != nil {
+				fmt.Fprintf(os.Stderr, "打不开浏览器（%v），请手动访问 %s\n", err, pageURL)
+			}
+		}()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -397,25 +423,33 @@ func truthy(p map[string]any, k string) bool {
 	return false
 }
 
-// spaHandler 托管静态文件，找不到实体文件时回落到 index.html（前端路由用）。
+// spaHandler 托管前端文件（磁盘目录或编进二进制的产物都行），
+// 找不到实体文件时回落到 index.html（前端路由用）。
 // 返回首页时把网关地址与令牌注入 boot 脚本，前端据此直接连 WS。
-func spaHandler(dir, token string) http.Handler {
-	fs := http.FileServer(http.Dir(dir))
+func spaHandler(front fs.FS, token string) http.Handler {
+	files := http.FileServer(http.FS(front))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		clean := filepath.Clean("/" + r.URL.Path)
-		target := filepath.Join(dir, clean)
-		if st, err := os.Stat(target); err == nil && !st.IsDir() {
-			fs.ServeHTTP(w, r)
+		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if name == "" {
+			name = "index.html"
+		}
+		// 首页不走文件服务器，否则注入不了 window.__FANQIE_WS__，前端连不上 WS
+		if name == "index.html" {
+			serveIndex(w, r, front, token)
 			return
 		}
-		serveIndex(w, r, filepath.Join(dir, "index.html"), token)
+		if st, err := fs.Stat(front, name); err == nil && !st.IsDir() {
+			files.ServeHTTP(w, r)
+			return
+		}
+		serveIndex(w, r, front, token)
 	})
 }
 
 // serveIndex 读取 index.html，在 </head> 前插一段 window.__FANQIE_WS__，
 // 让前端知道令牌；注入失败就退回原样发送，保证页面一定能打开。
-func serveIndex(w http.ResponseWriter, r *http.Request, path, token string) {
-	raw, err := os.ReadFile(path)
+func serveIndex(w http.ResponseWriter, r *http.Request, front fs.FS, token string) {
+	raw, err := fs.ReadFile(front, "index.html")
 	if err != nil {
 		http.Error(w, "找不到前端页面；确认 -static 指向 vite build 出来的 dist", http.StatusNotFound)
 		return
@@ -437,4 +471,18 @@ func serveIndex(w http.ResponseWriter, r *http.Request, path, token string) {
 		return
 	}
 	_, _ = io.WriteString(w, page)
+}
+
+// openInBrowser 用系统默认浏览器打开本地页面：三个平台各自的启动方式。
+func openInBrowser(url string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	case "darwin":
+		cmd = exec.Command("open", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
+	}
+	return cmd.Start()
 }

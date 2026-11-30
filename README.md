@@ -5,14 +5,21 @@
 
 ## 下载
 
-[Releases](https://github.com/Linmord/fanqie-go/releases) 里有 Linux / macOS / Windows 六种架构的绿色包，解压后直接跑：
+[Releases](https://github.com/Linmord/fanqie-desktop/releases) 里每个平台一个文件，前端已经内嵌在里面，双击就能跑：
 
-```bash
-./run.sh      # macOS、Linux
-run.bat       # Windows（双击也可以）
-```
+| 平台 | 文件 |
+|---|---|
+| Windows x64 | `fanqie-server-<版本>-windows-amd64.exe` |
+| Windows arm64 | `fanqie-server-<版本>-windows-arm64.exe` |
+| macOS Intel / Apple Silicon | `fanqie-server-<版本>-darwin-amd64` / `-arm64` |
+| Linux x86_64 / arm64 | `fanqie-server-<版本>-linux-amd64` / `-arm64` |
 
-浏览器打开 <http://127.0.0.1:8787> 就能用。包里的 `static/` 是已经构建好的前端，不需要装 Node。
+启动后会自己叫起系统默认浏览器打开 <http://127.0.0.1:8787>，不需要装 Node，也不需要 `static/` 目录。
+数据（登录态、离线章节）默认存在可执行文件旁边的 `data/`，可以用 `-data-dir` 改。
+
+> macOS / Linux 拿到文件后需要 `chmod +x`。用到的开关：`-addr` 换端口、`-open=false` 不自动开浏览器、`-token` 固定 WS 令牌。
+
+本仓库只发布二进制，源码不公开。
 
 ## 结构
 
