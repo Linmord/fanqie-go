@@ -217,6 +217,9 @@ jobs:
         env:
           GOOS: linux
           GOARCH: amd64
+          # 容器里 checkout 出来的仓库属主和运行用户不同，git 会报 dubious ownership，
+          # Go 取 VCS 版本信息时就失败（error obtaining VCS status: exit status 128）。
+          GOFLAGS: -mod=mod -buildvcs=false
         run: |
           set -eu
           if [ "${{ github.ref_type }}" = "tag" ]; then
