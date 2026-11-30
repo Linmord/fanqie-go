@@ -181,11 +181,71 @@ jobs:
           path: out/*
           if-no-files-found: error
   # ----------------------------------------------------------------
+  # 3b. Linux 桌面壳：webkit2gtk-4.0 只在新版 Ubuntu 之前还有，
+  #     所以固定用 22.04 容器编，产物依赖 libwebkit2gtk-4.0
+  # ----------------------------------------------------------------
+  app-linux:
+    name: 打包桌面版 Linux x64
+    needs: frontend
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: 装系统依赖
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.0-dev
+
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 取回前端产物并放进 webdist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: cmd/fanqie-server/webdist
+
+      - name: 编译服务端与桌面壳
+        env:
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          set -eu
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+            if [ -z "$VERSION" ]; then VERSION="dev"; fi
+          fi
+          mkdir -p cmd/fanqie-app/bin out
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+            -o cmd/fanqie-app/bin/fanqie-server ./cmd/fanqie-server
+          CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" \
+            -o "out/fanqie-desktop-${VERSION}-linux-amd64" ./cmd/fanqie-app
+          ls -lh out
+          ldd "out/fanqie-desktop-${VERSION}-linux-amd64" | grep -Ei 'webkit|gtk' || true
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-linux-amd64
+          path: out/*
+          if-no-files-found: error
+
+  # ----------------------------------------------------------------
   # 4. 只有打 tag 才发 Release
   # ----------------------------------------------------------------
   release:
     name: 发布 Release
-    needs: [build, app]
+    needs: [build, app, app-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

@@ -390,6 +390,18 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return nil, offline.Remove(bookID)
 	}
 
+	// ---- 版本与更新 ----
+	// 版本号就是 main.go 的 serverVersion，前端拿它显示与比对；
+	// checkUpdate 先看仓库根目录的 version.json，取不到再退到 Releases API。
+
+	m["appVersion"] = func(map[string]any) (any, error) {
+		return map[string]any{"version": serverVersion, "repo": releaseRepo, "page": releasePage}, nil
+	}
+
+	m["checkUpdate"] = func(map[string]any) (any, error) {
+		return checkUpdate(serverVersion)
+	}
+
 	return m
 }
 

@@ -198,6 +198,8 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"commentEmojis", "audioPlayInfo", "audioTimepoints", "bookDetail",
 		"history", "rankBoards", "rankBoard",
 		"offlineList", "offlineStatus", "offlineDownload", "offlineCancel", "offlineRemove",
+		"checkUpdate",
+		"appVersion",
 	}
 	for _, name := range nativeWant {
 		if _, ok := g.methods[name]; !ok {
