@@ -3,6 +3,17 @@
 番茄小说接口层的 Go 实现：加密签名、设备注册、正文解密、网页端接口、账号与本地存储。
 逐函数移植自 [fanqie-desktop](https://github.com/MoYiC6/fanqie-desktop) 的 Rust 后端，默认值、控制流与重试语义与原实现保持一致。
 
+## 下载
+
+[Releases](https://github.com/Linmord/fanqie-go/releases) 里有 Linux / macOS / Windows 六种架构的绿色包，解压后直接跑：
+
+```bash
+./run.sh      # macOS、Linux
+run.bat       # Windows（双击也可以）
+```
+
+浏览器打开 <http://127.0.0.1:8787> 就能用。包里的 `static/` 是已经构建好的前端，不需要装 Node。
+
 ## 结构
 
 ```

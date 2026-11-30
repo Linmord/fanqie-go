@@ -1,0 +1,178 @@
+name: 构建与发布
+
+# 打 tag（v*）自动出三平台六架构绿色安装包；也可以在 Actions 页面手动运行只出构建产物。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "手动构建时的版本号（如 0.1.0），不会创建 Release"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: "22"
+  FRONTEND_REPO: "Linmord/fanqie-desktop"
+  FRONTEND_REF: "main"
+
+jobs:
+  # ----------------------------------------------------------------
+  # 1. 前端只构建一次，六个平台共用同一份 dist
+  # ----------------------------------------------------------------
+  frontend:
+    name: 构建前端
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出前端仓库
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FRONTEND_REPO }}
+          ref: ${{ env.FRONTEND_REF }}
+          path: frontend
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装依赖
+        working-directory: frontend
+        run: npm ci
+
+      - name: 构建前端
+        working-directory: frontend
+        run: npm run build:web
+
+      - name: 上传前端产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: frontend/dist
+          if-no-files-found: error
+
+  # ----------------------------------------------------------------
+  # 2. 纯 Go 交叉编译，无需 CGO 与目标平台工具链
+  # ----------------------------------------------------------------
+  build:
+    name: 交叉编译 ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: frontend
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux,   goarch: amd64, ext: "",     label: "Linux x86_64" }
+          - { goos: linux,   goarch: arm64, ext: "",     label: "Linux arm64" }
+          - { goos: darwin,  goarch: amd64, ext: "",     label: "macOS Intel" }
+          - { goos: darwin,  goarch: arm64, ext: "",     label: "macOS Apple Silicon" }
+          - { goos: windows, goarch: amd64, ext: ".exe", label: "Windows x64" }
+          - { goos: windows, goarch: arm64, ext: ".exe", label: "Windows arm64" }
+    steps:
+      - name: 检出 Go 仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 下载前端产物
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: dist
+
+      - name: 编译
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -ldflags "-s -w" -o "fanqie-server${{ matrix.ext }}" ./cmd/fanqie-server
+          ls -l "fanqie-server${{ matrix.ext }}"
+
+      - name: 打包
+        run: |
+          set -eu
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+            if [ -z "$VERSION" ]; then VERSION="dev"; fi
+          fi
+
+          NAME="fanqie-server-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}"
+          BIN="fanqie-server${{ matrix.ext }}"
+          PKG="out/${NAME}"
+
+          mkdir -p "${PKG}/static"
+          cp "${BIN}" "${PKG}/"
+          cp -r dist/. "${PKG}/static/"
+          cp README.md "${PKG}/"
+
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'set -eu' \
+            'cd "$(dirname "$0")"' \
+            'exec ./fanqie-server -addr 127.0.0.1:8787 -static ./static -data-dir ./data' \
+            > "${PKG}/run.sh"
+          chmod +x "${PKG}/run.sh"
+
+          printf '%s\r\n' \
+            '@echo off' \
+            'cd /d "%~dp0"' \
+            'fanqie-server.exe -addr 127.0.0.1:8787 -static .\static -data-dir .\data' \
+            'pause' \
+            > "${PKG}/run.bat"
+
+          cd out
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            zip -qr "${NAME}.zip" "${NAME}"
+          else
+            tar -czf "${NAME}.tar.gz" "${NAME}"
+          fi
+          rm -rf "${NAME}"
+          ls -lh
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            out/*.zip
+            out/*.tar.gz
+          if-no-files-found: error
+
+  # ----------------------------------------------------------------
+  # 3. 只有打 tag 才发 Release
+  # ----------------------------------------------------------------
+  release:
+    name: 发布 Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 收集产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: 列出产物
+        run: ls -lh artifacts
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: artifacts/*
