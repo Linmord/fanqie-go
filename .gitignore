@@ -10,7 +10,10 @@ bin/
 
 # 运行期数据（登录态、书架缓存、WS 令牌）
 .runtime/
-testdata/
+# 夹具目录只有签名测试向量要入库，其余（真机抓包、探针输出）保持忽略
+testdata/*
+!testdata/argus.txt
+!testdata/ladon.txt
 
 # 测试与冒烟脚本的临时输出
 *.out
