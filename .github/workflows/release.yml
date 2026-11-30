@@ -209,3 +209,17 @@ jobs:
           name: ${{ github.ref_name }}
           generate_release_notes: true
           files: artifacts/*
+
+      # 私有仓编出来的二进制，同步一份到公开的前端仓库，那边才是用户的下载入口。
+      # 跨仓发布用不了默认 GITHUB_TOKEN（它只对当前仓库有权限），所以走 PUBLIC_RELEASE_TOKEN。
+      - name: 同步到公开仓库
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ${{ env.FRONTEND_REPO }}
+          token: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          target_commitish: main
+          body_path: .github/public-release-notes.md
+          files: artifacts/*
+          fail_on_unmatched_files: true
