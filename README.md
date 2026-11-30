@@ -7,12 +7,13 @@
 
 [Releases](https://github.com/Linmord/fanqie-desktop/releases) 里每个平台一个文件，前端已经内嵌在里面，双击就能跑：
 
-| 平台 | 文件 |
-|---|---|
-| Windows x64 | `fanqie-server-<版本>-windows-amd64.exe` |
+| 平台 | 文件 | 说明 |
+|---|---|---|
+| Windows x64 | `fanqie-desktop-<版本>-windows-amd64.exe` | 桌面版，双击就开窗口（WebView2） |
+| Windows x64（服务端） | `fanqie-server-<版本>-windows-amd64.exe` | 只跑服务，用浏览器开界面 |
 | Windows arm64 | `fanqie-server-<版本>-windows-arm64.exe` |
-| macOS Intel / Apple Silicon | `fanqie-server-<版本>-darwin-amd64` / `-arm64` |
-| Linux x86_64 / arm64 | `fanqie-server-<版本>-linux-amd64` / `-arm64` |
+| macOS Intel / Apple Silicon | `fanqie-desktop-<版本>-darwin-amd64` / `-arm64` | 桌面版 |
+| Linux x86_64 / arm64 | `fanqie-server-<版本>-linux-amd64` / `-arm64` | 服务端（需系统 WebKit 时用桌面版） |
 
 启动后会自己叫起系统默认浏览器打开 <http://127.0.0.1:8787>，不需要装 Node，也不需要 `static/` 目录。
 数据（登录态、离线章节）默认存在系统配置目录下的 `fanqie-go/data`，用 `-data-dir ./data` 可以改成绿色版（数据落在程序旁边）。
@@ -20,6 +21,23 @@
 > macOS / Linux 拿到文件后需要 `chmod +x`。用到的开关：`-addr` 换端口、`-open=false` 不自动开浏览器、`-token` 固定 WS 令牌。
 
 本仓库是私有源码库：对外只发布二进制，下载与更新说明见 [fanqie-desktop 的 Releases](https://github.com/Linmord/fanqie-desktop/releases)。
+
+## 桌面版（单文件 fanqie-desktop.exe）
+
+`cmd/fanqie-app` 是一个很薄的壳：内嵌服务端可执行文件与前端，启动时释放到缓存目录、
+挑一个空闲端口、生成一次性令牌、把服务端拉起来，然后用系统 WebView 开窗口——
+Windows 走 WebView2，macOS 走 WebKit，单文件 16 MB 左右，不依赖 Node，也不打包 Chromium。
+
+- 不需要改服务端：壳只传 `-addr` / `-token` / `-open=false` 三个现成开关。
+- 关窗即退出，服务端进程随壳一起收（Windows 上挂在 job object 上，壳被强杀也不会留孤儿）。
+- 服务端二进制落在 `%LOCALAPPDATA%\fanqie-app\`（macOS/Linux 同理在缓存目录），同尺寸复用不重复写。
+- 构建（Windows 本机）：
+
+```powershell
+pwsh -File scripts\build-app.ps1          # 产物 dist\fanqie-desktop.exe
+```
+
+需要 Go + gcc（cgo）。CI 里由 `release.yml` 的 `app` 任务在三个系统上分别打包。
 
 ## 结构
 
@@ -35,6 +53,7 @@ internal/service    业务门面：MCP 与 WebSocket 两条适配层共用
 internal/mcpclient  最小 MCP 客户端封装（把 server 当子进程拉起）
 cmd/fanqie-mcp      MCP server（stdio）
 cmd/fanqie-server   面向界面的本地服务（WebSocket + 可选静态托管）
+cmd/fanqie-app      桌面壳（内嵌服务端 + 系统 WebView，cgo）
 cmd/fanqie-reader   阅读器（MyGo 原生 UI 桌面程序）
 cmd/fanqie-dev      MCP 测试台（MyGo 原生 UI 桌面程序）
 cmd/fanqie-smoke    真接口冒烟验证工具

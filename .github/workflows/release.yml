@@ -115,19 +115,91 @@ jobs:
           path: out/*
           if-no-files-found: error
 
+
   # ----------------------------------------------------------------
-  # 3. 只有打 tag 才发 Release
+  # 3. 桌面壳：cgo + 系统 WebView（Windows 用 WebView2，macOS 用 WebKit）
+  #    壳里内嵌对应平台的服务端可执行文件，交付物是单文件 fanqie-desktop
+  # ----------------------------------------------------------------
+  app:
+    name: 打包桌面版 ${{ matrix.name }}
+    needs: frontend
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Windows x64", runner: windows-latest, goos: windows, goarch: amd64, ext: ".exe" }
+          - { name: "macOS Apple Silicon", runner: macos-14, goos: darwin, goarch: arm64, ext: "" }
+          - { name: "macOS Intel", runner: macos-13, goos: darwin, goarch: amd64, ext: "" }
+          - { name: "Linux x86_64", runner: ubuntu-latest, goos: linux, goarch: amd64, ext: "" }
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 取回前端产物并放进 webdist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: cmd/fanqie-server/webdist
+
+      - name: 安装 WebKit 开发库（仅 Linux）
+        if: matrix.goos == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential
+
+      - name: 编译服务端与桌面壳
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CC: ${{ matrix.goos == 'windows' && 'gcc' || 'clang' }}
+          CXX: ${{ matrix.goos == 'windows' && 'g++' || 'clang++' }}
+        run: |
+          set -eu
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            export PATH="/c/msys64/mingw64/bin:$PATH"
+          fi
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+            if [ -z "$VERSION" ]; then VERSION="dev"; fi
+          fi
+          mkdir -p cmd/fanqie-app/bin out
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+            -o "cmd/fanqie-app/bin/fanqie-server${{ matrix.ext }}" ./cmd/fanqie-server
+          LDFLAGS="-s -w"
+          if [ "${{ matrix.goos }}" = "windows" ]; then LDFLAGS="-H windowsgui -s -w"; fi
+          CGO_ENABLED=1 go build -trimpath -ldflags "$LDFLAGS" \
+            -o "out/fanqie-desktop-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./cmd/fanqie-app
+          ls -lh out
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: out/*
+          if-no-files-found: error
+  # ----------------------------------------------------------------
+  # 4. 只有打 tag 才发 Release
   # ----------------------------------------------------------------
   release:
     name: 发布 Release
-    needs: build
+    needs: [build, app]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: 收集产物
         uses: actions/download-artifact@v4
         with:
-          pattern: bin-*
+          pattern: '{bin-*,app-*}'
           path: artifacts
           merge-multiple: true
 

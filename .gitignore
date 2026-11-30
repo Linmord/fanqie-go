@@ -1,5 +1,6 @@
 # 构建产物
 bin/
+dist/
 *.exe
 
 # 本会话为绕开模块缓存 ACL 问题而用的本地 GOPATH / 缓存，不入库
@@ -7,6 +8,7 @@ bin/
 .gomodcache/
 .gotemp/
 .gotmp/
+.shellbuild/
 
 # 构建前拷进 webdist 的前端产物，只留占位文件
 cmd/fanqie-server/webdist/*
