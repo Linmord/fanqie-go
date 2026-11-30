@@ -252,6 +252,14 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      # 发布说明存在 .github/public-release-notes.md，没有 checkout 就取不到这个文件，
+      # 之前 body_path 直接被忽略、Release 说明是空的。
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
+
       - name: 收集产物
         uses: actions/download-artifact@v4
         with:
@@ -270,7 +278,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: .github/public-release-notes.md
           files: artifacts/*
 
       # 私有仓编出来的二进制，同步一份到公开的前端仓库，那边才是用户的下载入口。
