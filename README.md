@@ -19,7 +19,7 @@
 
 > macOS / Linux 拿到文件后需要 `chmod +x`。用到的开关：`-addr` 换端口、`-open=false` 不自动开浏览器、`-token` 固定 WS 令牌。
 
-本仓库只发布二进制，源码不公开。
+本仓库是私有源码库：对外只发布二进制，下载与更新说明见 [fanqie-desktop 的 Releases](https://github.com/Linmord/fanqie-desktop/releases)。
 
 ## 结构
 
