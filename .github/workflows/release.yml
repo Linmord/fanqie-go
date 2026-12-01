@@ -193,10 +193,19 @@ jobs:
     steps:
       - name: 装系统依赖
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git build-essential pkg-config \
-            libgtk-3-dev libwebkit2gtk-4.0-dev
+          set -eu
+          # 容器里的 apt 偶发 exit 100（镜像源抖动），失败重试三次再说
+          PKGS="ca-certificates curl git build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev"
+          for i in 1 2 3; do
+            if apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PKGS; then
+              echo "系统依赖已就绪（第 $i 次尝试）"
+              exit 0
+            fi
+            echo "第 $i 次安装失败，10 秒后重试"
+            sleep 10
+          done
+          echo "系统依赖连续安装失败三次"
+          exit 1
 
       - name: 检出仓库
         uses: actions/checkout@v4

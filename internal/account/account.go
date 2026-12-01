@@ -778,7 +778,7 @@ func buildShelfItem(id string, item, progress any, addedMs float64) map[string]a
 		}
 	}
 	return map[string]any{
-		"book": book,
+		"book":                 book,
 		"lastReadChapterId":    itemID,
 		"lastReadChapterTitle": lastTitle,
 		"progress":             fcutil.NumJSON(ratio),

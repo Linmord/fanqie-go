@@ -30,10 +30,10 @@ const (
 	iconSmall = 0
 	iconBig   = 1
 
-	smCXIcon    = 11
-	smCYIcon    = 12
-	smCXSmIcon  = 49
-	smCYSmIcon  = 50
+	smCXIcon   = 11
+	smCYIcon   = 12
+	smCXSmIcon = 49
+	smCYSmIcon = 50
 
 	// 0x00030000 是图标资源的版本号，LoadIcon/CreateIconFromResourceEx 都要它
 	iconResVersion = 0x00030000
