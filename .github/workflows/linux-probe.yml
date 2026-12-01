@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# 容器 job 默认用 sh，没有 bash 的 $SECONDS，统一指定 bash
+defaults:
+  run:
+    shell: bash
+
 jobs:
   frontend:
     name: 构建前端
