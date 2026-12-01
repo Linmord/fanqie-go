@@ -213,7 +213,7 @@ cd ../fanqie-desktop && npm install --include=dev && ./node_modules/.bin/vite bu
 
 托管时 `serveIndex` 会把 `window.__FANQIE_WS__ = {token, path}` 注入 `index.html`，
 前端 `src/services/ws.ts` 拿到就直接连本机网关，不用手动填令牌。
-纯桌面能力（摸鱼小窗拖拽、老板键、窗口全屏）在网页里由浏览器 API 兜底，行为一致但不依赖 Tauri。
+窗口全屏在网页里由浏览器 API 兜底，行为一致但不依赖 Tauri。
 请求在同一连接上并发处理，响应按 `id` 对应，不保证顺序。
 
 书籍对象在 App 与网页两条路径上键名一致：
@@ -352,6 +352,8 @@ GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=196
 - 一次只跑一本，批大小 30 章，批间沿用 `appapi` 的 6 秒节流；因此 300 多章大约要一分多钟，关掉页面下载继续。
 - 取消 / 删书只动索引，不动章节文件；`chapters.Prune()` 现在会跳过离线书保护名单里的章节，磁盘上限（2000 章）只清没被离线引用的。
 - 网关重启时，索引里还在 `downloading` 的记录会被标成 `canceled`（错误写「上次下载被中断」），点「点此继续」即续传。
+- 下载前会把这本书的**详情、全量目录、封面**一起固化到 `<data-dir>/offline/catalog/<book_id>.json` 与 `offline/covers/`。断网后打开详情页 / 目录页读的就是这份快照，不用等上游超时。
+- 漫画书另外逐图下载（6 并发）到 `offline/images/<md5>.img`，进度单独记在 `images` / `imagesDone`；图片失败不算章节失败，重跑一遍就补齐。
 
 | WS 方法 | 参数 | 返回 |
 |---|---|---|
@@ -362,6 +364,16 @@ GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=196
 | `offlineRemove` | `bookId` | 删索引与进度，章节文件留给缓存管理 |
 
 前端入口：书籍详情页第三个按钮（下载离线 / 进度条 / 已离线 N 章），书架与历史卡片右上角角标（下载中显示百分比、完成显示「离线」）。Tauri 版尚未实现这五个命令，界面按 `canOffline` 隐藏入口。
+
+## 断网判定
+
+番茄的 App 通道断网要等 dial 超时（15 秒）才报错，详情页忍不了——点一本书转十几秒才看到本地内容，体感就是卡死。`internal/netstate` 管这一件事：
+
+- 任何一次网络类失败都记一笔（`Note`，按错误文本认：timeout / dial tcp / connection refused / EOF…），之后 **30 秒**内网关直接把请求交给本地数据，不再往上游打。「书不存在」「设备被作废」这类业务错误不算断网，不会把标记打上。
+- 标记过期时先做一次轻量 TCP 探活（`reading.snssdk.com:443`，超时 1.2 秒，结果缓存 5 秒）确认网回没回来，避免一个 CDN 抽风就把整个网关按进离线模式半分钟。
+- 自测断网不必拔网线：`FANQIE_PROBE_ADDR=127.0.0.1:1` 起一个实例，探活必然失败，行为等同断网。
+
+读接口的兜底顺序统一是「在线就取上游并顺手存快照 → 取不到或判定断网就用快照 → 都没有就明确报『还没有离线缓存，联网后再打开一次』」。
 
 ## 漫画
 
@@ -380,8 +392,10 @@ GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=196
 - 同一张图有多个候选地址，某个地址有时返回的不是图片，要换下一个重试，不能直接落盘。
 - `comic_book_type` 决定客户端能切哪几种翻页：`"1"` 只能上下滚动，`"2"` 上下和左右都行，没有这个字段时按图片高宽比兜底。
 - 网关只吐解密后的明文，并且按真实文件头回 `Content-Type`；前端不需要知道上游给了什么。
+- 图片落盘是「按内容寻址」的第 `.img` 文件，**不是**原样转发上游字节：判断一张图是否可用不能只看文件在不在，要读头几个字节认图片魔数，老版本落过一批密文，被当成可用的话整本书都是空白。
 
 图片落盘在 `<data-dir>/offline/images/<md5>.img`，由 `/comic-img/<md5>` 与 `/offline-img/<md5>` 提供给界面。
+前端那一半（判定、三种翻页、跨章连读、自动阅读）见 [fanqie-desktop/docs/comic.md](https://github.com/Linmord/fanqie-desktop/blob/main/docs/comic.md)。
 
 ## 已知限制
 

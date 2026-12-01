@@ -365,13 +365,6 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	// 网关没有全局快捷键：前端据此显示「无老板键」，不当错误。
 	m["bossKeyRegistered"] = func(map[string]any) (any, error) { return false, nil }
 
-	// ---- 摸鱼窗口偏好（窗口由浏览器实现，这里只存偏好） ----
-
-	m["getMoyuPrefs"] = func(map[string]any) (any, error) { return store.GetMoyu(), nil }
-	m["saveMoyuPrefs"] = func(p map[string]any) (any, error) {
-		return store.SaveMoyu(p["patch"]), nil
-	}
-
 	// ---- 账号 ----
 
 	m["getQrcode"] = func(map[string]any) (any, error) { return account.GetQRCode() }

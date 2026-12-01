@@ -205,47 +205,6 @@ func SaveBookmarks(bookID string, list any) any {
 	return list
 }
 
-func defaultMoyu() any {
-	return map[string]any{
-		"bounds":   nil,
-		"opacity":  json.Number("0"),
-		"fontSize": json.Number("15"),
-		"color":    "dark",
-	}
-}
-
-// GetMoyu 摸鱼窗口的位置、大小和外观，单独一个文件
-func GetMoyu() any {
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	return moyuLocked()
-}
-
-func moyuLocked() any {
-	v, _ := defaultMoyu().(map[string]any)
-	if src, ok := readJSON("moyu.json", map[string]any{}).(map[string]any); ok {
-		for k, x := range src {
-			v[k] = x
-		}
-	}
-	return v
-}
-
-func SaveMoyu(patch any) any {
-	v := GetMoyu()
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	if src, ok := patch.(map[string]any); ok {
-		if dst, ok2 := v.(map[string]any); ok2 {
-			for k, x := range src {
-				dst[k] = x
-			}
-		}
-	}
-	writeJSON("moyu.json", v)
-	return v
-}
-
 var appearances = map[string]bool{"system": true, "light": true, "dark": true}
 
 // GetAppearance 全应用外观：跟随系统 / 浅色 / 深色，单独存一个文件，不和阅读设置互相覆盖
@@ -281,7 +240,7 @@ func MigrateLegacy(oldDir string) {
 		return
 	}
 	_ = os.MkdirAll(dir, 0o755)
-	for _, name := range [...]string{"bookshelf.json", "settings.json", "appearance.json", "device.json", "bookmarks.json", "moyu.json"} {
+	for _, name := range [...]string{"bookshelf.json", "settings.json", "appearance.json", "device.json", "bookmarks.json"} {
 		src := filepath.Join(oldDir, name)
 		dst := filepath.Join(dir, name)
 		if _, err := os.Stat(src); err != nil {

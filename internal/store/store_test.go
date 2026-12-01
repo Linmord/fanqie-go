@@ -132,23 +132,6 @@ func TestStore(t *testing.T) {
 		}
 	})
 
-	t.Run("Moyu", func(t *testing.T) {
-		m := GetMoyu().(map[string]any)
-		if m["bounds"] != nil || fcutil.StrOf(m["opacity"]) != "0" ||
-			fcutil.StrOf(m["fontSize"]) != "15" || fcutil.StrOf(m["color"]) != "dark" {
-			t.Fatalf("摸鱼默认值不符: %v", m)
-		}
-		m2 := SaveMoyu(map[string]any{"opacity": json.Number("50"), "extra": "x"}).(map[string]any)
-		if fcutil.StrOf(m2["opacity"]) != "50" || fcutil.StrOf(m2["extra"]) != "x" ||
-			fcutil.StrOf(m2["fontSize"]) != "15" || m2["bounds"] != nil {
-			t.Fatalf("摸鱼补丁应合并到默认值上: %v", m2)
-		}
-		m3 := GetMoyu().(map[string]any)
-		if fcutil.StrOf(m3["extra"]) != "x" || fcutil.StrOf(m3["opacity"]) != "50" {
-			t.Fatalf("摸鱼合并结果应已落盘: %v", m3)
-		}
-	})
-
 	t.Run("Appearance", func(t *testing.T) {
 		if got := GetAppearance(); got != "system" {
 			t.Fatalf("默认外观 = %q, want system", got)

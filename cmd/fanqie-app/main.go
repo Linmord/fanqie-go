@@ -55,6 +55,8 @@ func main() {
 	defer w.Destroy()
 	w.SetTitle(appTitle)
 	w.SetSize(1280, 820, webview.HintNone)
+	// webview 建窗口时用的是系统默认图标，得自己发 WM_SETICON 换掉
+	applyWindowIcon(w)
 	w.Navigate(url)
 	w.Run()
 }
@@ -108,6 +110,7 @@ func showError(url string, cause error) {
 	defer w.Destroy()
 	w.SetTitle(appTitle)
 	w.SetSize(820, 420, webview.HintNone)
+	applyWindowIcon(w)
 	w.Navigate("data:text/html;charset=utf-8," + html)
 	w.Run()
 	os.Exit(1)

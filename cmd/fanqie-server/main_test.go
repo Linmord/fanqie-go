@@ -192,7 +192,7 @@ func TestMethodRegistryCoverage(t *testing.T) {
 	nativeWant := []string{
 		"getBookshelf", "addToBookshelf", "removeFromBookshelf", "updateBookshelfItem", "replaceBookshelf",
 		"getBookmarks", "saveBookmarks", "getSettings", "saveSettings", "getAppearance", "setAppearance",
-		"bossKeyRegistered", "getMoyuPrefs", "saveMoyuPrefs",
+		"bossKeyRegistered",
 		"getQrcode", "checkQrcode", "getUser", "logout",
 		"getCloudShelf", "addToCloudShelf", "removeFromCloudShelf", "updateCloudProgress",
 		"commentEmojis", "audioPlayInfo", "audioTimepoints", "bookDetail",
