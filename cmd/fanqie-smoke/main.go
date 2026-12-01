@@ -8,8 +8,12 @@ import (
 	"os"
 	"path/filepath"
 
+	"time"
+
 	"fanqie-go/internal/appapi"
+	"fanqie-go/internal/chapters"
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/offline"
 	"fanqie-go/internal/webapi"
 )
 
@@ -159,6 +163,112 @@ func main() {
 			must(err)
 			fmt.Println("== AudioTimepoints ==")
 			dump(tp, 1400)
+		}
+	case "comic":
+		// 漫画：详情判定 → 目录 → 首章图片清单 → 下载前两张到本地
+		bid := argOr(os.Args, 2, "")
+		if bid == "" {
+			fmt.Println("用法: fanqie-smoke comic <book_id> [章数,默认2]")
+			os.Exit(2)
+		}
+		api := appapi.New()
+		api.Warm()
+		raw, err := api.BookInfo(bid)
+		must(err)
+		book := appapi.NormalizeBook(raw)
+		fmt.Println("== BookInfo ==")
+		fmt.Println("  title          =", fcutil.StrOf(book["title"]))
+		fmt.Println("  comic          =", book["comic"])
+		fmt.Println("  comicLayout    =", book["comicLayout"])
+		fmt.Println("  comic_book_type=", fcutil.StrOf(raw["comic_book_type"]))
+		fmt.Println("  img_number     =", fcutil.StrOf(raw["img_number"]))
+		if book["comic"] != true {
+			fmt.Println("!! 这本没被判成漫画")
+		}
+		cat, err := api.Catalog(bid)
+		must(err)
+		chaptersList := appapi.NormalizeCatalog(bid, cat)
+		fmt.Printf("== 目录 %d 章 ==\n", len(chaptersList))
+		n := 2
+		if len(chaptersList) < n {
+			n = len(chaptersList)
+		}
+		ids := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			m, _ := chaptersList[i].(map[string]any)
+			ids = append(ids, fcutil.StrOf(m["id"]))
+		}
+		txts, err := api.FetchChapters(ids, bid, n)
+		must(err)
+		total := 0
+		var first []appapi.ComicImage
+		for _, id := range ids {
+			ch := appapi.ParseChapterXhtml(txts[id])
+			fmt.Printf("  章 %s: %d 段, %d 图\n", id, len(ch.Paragraphs), len(ch.Images))
+			total += len(ch.Images)
+			if len(first) == 0 {
+				first = ch.Images
+			}
+		}
+		fmt.Println("== 合计图片 ==", total)
+		if len(first) == 0 {
+			fmt.Println("!! 首章没解析出图片")
+			os.Exit(1)
+		}
+		okN := 0
+		for i, im := range first {
+			if i >= 2 {
+				break
+			}
+			fmt.Printf("  下载 %s (%dx%d) … ", im.MD5, im.Width, im.Height)
+			body, err := chapters.FetchImage(im)
+			if err != nil {
+				fmt.Println("失败:", err)
+				continue
+			}
+			if err := chapters.SaveImage(im.MD5, body); err != nil {
+				fmt.Println("落盘失败:", err)
+				continue
+			}
+			fmt.Printf("OK %d B, local=%v\n", len(body), chapters.ImageLocal(im.MD5))
+			okN++
+		}
+		fmt.Printf("== 图片落盘 %d/2，目录 %s ==\n", okN, chapters.ImageDir())
+	case "offline":
+		// 整本离线（含逐图下载），轮询到结束
+		bid := argOr(os.Args, 2, "")
+		if bid == "" {
+			fmt.Println("用法: fanqie-smoke offline <book_id> [标题]")
+			os.Exit(2)
+		}
+		title := argOr(os.Args, 3, "离线测试")
+		api := appapi.New()
+		api.Warm()
+		cat, err := api.Catalog(bid)
+		must(err)
+		list := appapi.NormalizeCatalog(bid, cat)
+		ids := make([]string, 0, len(list))
+		for _, c := range list {
+			m, _ := c.(map[string]any)
+			ids = append(ids, fcutil.StrOf(m["id"]))
+		}
+		it, err := offline.Start(api, bid, title, ids, offline.Options{})
+		must(err)
+		fmt.Println("== offline.Start ==", it.BookID, it.Total, "章")
+		for i := 0; i < 240; i++ {
+			time.Sleep(500 * time.Millisecond)
+			cur, ok := offline.Status(bid)
+			if !ok {
+				break
+			}
+			if i%4 == 0 {
+				fmt.Printf("  %d/%d 章, 图 %d/%d, %s\n", cur.Done, cur.Total, cur.ImagesDone, cur.Images, cur.State)
+			}
+			if cur.State != "downloading" {
+				fmt.Printf("== 结束 %s: %d/%d 章, 图 %d/%d, 失败 %d 章, err=%q\n",
+					cur.State, cur.Done, cur.Total, cur.ImagesDone, cur.Images, cur.Missing, cur.Error)
+				break
+			}
 		}
 	case "content":
 		itemID := argOr(os.Args, 2, "")

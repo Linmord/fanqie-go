@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/fcutil"
 )
 
@@ -661,7 +662,12 @@ func readProgressArr() (map[string]any, error) {
 // fetchMultiDetail 批量取书目详情（书名/封面/简介/连载状态/最新章节）。
 // /api/bookshelf/multidetail 对不在书架里的书同样有效，一次最多 50 本。
 func fetchMultiDetail(ids []string, progressMap map[string]any) (map[string]any, error) {
-	details := map[string]any{}
+	// 历史动辄五六百本，50 本一批就是十来个请求。串行跑一遍要十秒上下，
+	// 分四路并发能压到三秒出头；结果按 book_id 入 map，本来就是无序的。
+	type batch struct {
+		books []any
+	}
+	batches := make([]batch, 0, (len(ids)+49)/50)
 	for i := 0; i < len(ids); i += 50 {
 		end := i + 50
 		if end > len(ids) {
@@ -677,15 +683,40 @@ func fetchMultiDetail(ids []string, progressMap map[string]any) (map[string]any,
 			}
 			books = append(books, map[string]any{"book_id": id, "item_id": itemID})
 		}
-		js, err := requestJSON(base+"/api/bookshelf/multidetail", bodyOpts(map[string]any{"books": books}))
-		if err != nil {
-			return nil, err
-		}
-		if darr, ok := at(at(js, "data"), "detail_list").([]any); ok {
+		batches = append(batches, batch{books: books})
+	}
+
+	var mu sync.Mutex
+	details := map[string]any{}
+	var firstErr error
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, b := range batches {
+		wg.Add(1)
+		go func(books []any) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			js, err := requestJSON(base+"/api/bookshelf/multidetail", bodyOpts(map[string]any{"books": books}))
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			darr, _ := at(at(js, "data"), "detail_list").([]any)
+			mu.Lock()
 			for _, item := range darr {
 				details[fcutil.StrOf(at(item, "book_id"))] = item
 			}
-		}
+			mu.Unlock()
+		}(b.books)
+	}
+	wg.Wait()
+	if len(details) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return details, nil
 }
@@ -725,18 +756,29 @@ func buildShelfItem(id string, item, progress any, addedMs float64) map[string]a
 	if desc == "" {
 		desc = fcutil.StrOf(at(item, "book_abstract_v2"))
 	}
+	book := map[string]any{
+		"id":            id,
+		"title":         fcutil.StrOf(at(item, "book_name")),
+		"author":        fcutil.StrOf(at(item, "author")),
+		"cover":         normalizeCover(fcutil.StrOf(at(item, "thumb_url"))),
+		"description":   desc,
+		"category":      fcutil.StrOf(at(item, "category")),
+		"wordCount":     fcutil.NumJSON(fcutil.Num(at(item, "word_number"))),
+		"status":        status,
+		"latestChapter": fcutil.StrOf(at(item, "last_chapter_title")),
+	}
+	// 书架/历史条目也带「漫」角标：上游列表里能拿到 comic_book_type / img_number 就够判。
+	// item 是 any（上游返回的是 map[string]any），先断言再传。
+	if raw, ok := item.(map[string]any); ok {
+		if appapi.IsComicInfo(raw) {
+			book["comic"] = true
+			if layout := appapi.ComicLayout(raw); layout != "" {
+				book["comicLayout"] = layout
+			}
+		}
+	}
 	return map[string]any{
-		"book": map[string]any{
-			"id":            id,
-			"title":         fcutil.StrOf(at(item, "book_name")),
-			"author":        fcutil.StrOf(at(item, "author")),
-			"cover":         normalizeCover(fcutil.StrOf(at(item, "thumb_url"))),
-			"description":   desc,
-			"category":      fcutil.StrOf(at(item, "category")),
-			"wordCount":     fcutil.NumJSON(fcutil.Num(at(item, "word_number"))),
-			"status":        status,
-			"latestChapter": fcutil.StrOf(at(item, "last_chapter_title")),
-		},
+		"book": book,
 		"lastReadChapterId":    itemID,
 		"lastReadChapterTitle": lastTitle,
 		"progress":             fcutil.NumJSON(ratio),

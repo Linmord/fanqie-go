@@ -103,6 +103,14 @@ func NormalizeBook(m map[string]any) map[string]any {
 	if n := fcutil.Num(at(m, "content_chapter_number")); n > 0 {
 		out["chapterCount"] = fcutil.NumJSON(n)
 	}
+	// 漫画标记：书架 / 历史 / 离线三处靠它显示封面角标。
+	// comicLayout 决定客户端允不允许左右翻页（空串＝交给前端按图片高宽比判断）。
+	if IsComicInfo(m) {
+		out["comic"] = true
+		if layout := ComicLayout(m); layout != "" {
+			out["comicLayout"] = layout
+		}
+	}
 	return out
 }
 

@@ -21,13 +21,13 @@ func resetOffline(t *testing.T) {
 
 func TestStartRejectsEmpty(t *testing.T) {
 	resetOffline(t)
-	if _, err := Start(nil, "", "书名", []string{"c1"}); err == nil {
+	if _, err := Start(nil, "", "书名", []string{"c1"}, Options{}); err == nil {
 		t.Fatal("空 bookId 应报错")
 	}
-	if _, err := Start(nil, "bk1", "书名", nil); err == nil {
+	if _, err := Start(nil, "bk1", "书名", nil, Options{}); err == nil {
 		t.Fatal("没有章节应报错")
 	}
-	if _, err := Start(nil, "bk1", "书名", []string{"c1"}); err == nil {
+	if _, err := Start(nil, "bk1", "书名", []string{"c1"}, Options{}); err == nil {
 		t.Fatal("接口为空应报错")
 	}
 }

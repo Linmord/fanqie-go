@@ -30,6 +30,9 @@ const (
 type ChapterData struct {
 	Content string  `json:"content"`
 	ParaIdx []int64 `json:"paraIdx"`
+	// Images 漫画章的图片清单；小说章为空。老缓存文件没有这个键，
+	// readCached 的必填键检查只认 content / paraIdx，所以照样能读。
+	Images []appapi.ComicImage `json:"images,omitempty"`
 }
 
 // inflight 对应 Rust 的 watch::Receiver<Outcome>：结果只写一次，done 关闭后可读
@@ -148,13 +151,20 @@ func writeCached(id string, data *ChapterData) {
 	}
 }
 
-// toData xhtml → ChapterData；解析不出段落视为失败（对应 chapters.rs to_data）
+// toData xhtml → ChapterData；既没有段落也没有图片才算失败。
+//
+// 漫画章（尤其是 JSON picInfos 形态）段落数为 0、只有图片，
+// 以前在这里被判定为「解析失败」，一路报「正文解析为空」。
 func toData(xhtml string) (ChapterData, bool) {
 	ch := appapi.ParseChapterXhtml(xhtml)
-	if len(ch.Paragraphs) == 0 {
+	if len(ch.Paragraphs) == 0 && len(ch.Images) == 0 {
 		return ChapterData{}, false
 	}
-	return ChapterData{Content: strings.Join(ch.Paragraphs, "\n"), ParaIdx: ch.ParaIdx}, true
+	return ChapterData{
+		Content: strings.Join(ch.Paragraphs, "\n"),
+		ParaIdx: ch.ParaIdx,
+		Images:  ch.Images,
+	}, true
 }
 
 // HasChapter 该章正文是否已经落在磁盘上（离线下载用来跳过已下过的章）
@@ -168,18 +178,83 @@ func HasChapter(itemID string) bool {
 	return false
 }
 
+// Reset 丢掉一章的磁盘与内存缓存。离线「删除已缓存数据」要靠它真正把坏内容清掉，
+// 否则下次进阅读页读到的还是上次那份解析失败的正文。
+func Reset(itemID string) {
+	if itemID == "" {
+		return
+	}
+	withCache(func(c *cacheState) {
+		delete(c.mem, itemID)
+		for i, k := range c.memOrder {
+			if k == itemID {
+				c.memOrder = append(c.memOrder[:i], c.memOrder[i+1:]...)
+				break
+			}
+		}
+	})
+	_ = os.Remove(chapterFile(itemID))
+}
+
+// CachedCount 数一下这批章节里有多少章正文已经在本地。
+func CachedCount(ids []string) int {
+	n := 0
+	for _, id := range ids {
+		if HasChapter(id) {
+			n++
+		}
+	}
+	return n
+}
+
+// CachedData 只读本地缓存，不联网。离线删除时要先拿到这一章有哪些图。
+func CachedData(itemID string) (ChapterData, bool) {
+	return readCached(itemID)
+}
+
+// DropImage 删掉一张图的明文与取图侧车。
+func DropImage(md5 string) {
+	if p := ImageFile(md5); p != "" {
+		_ = os.Remove(p)
+	}
+	if p := SourceFile(md5); p != "" {
+		_ = os.Remove(p)
+	}
+}
+
+// CachedIDs 给定章节顺序，返回其中正文已经落在本地的那些 id。
+// 目录抽屉用它给每章标「已缓存」，离线页用它算「已缓存章 / 总章」。
+func CachedIDs(ids []string) map[string]bool {
+	out := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if HasChapter(id) {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 // StoreChapter 把一整章的 xhtml 解析后写进缓存；解析不出段落返回 false。
 // 离线下载直接用它落盘，与在线阅读共用同一份缓存，读的时候不必区分来源。
 func StoreChapter(itemID, xhtml string) bool {
+	_, ok := StoreChapterDetail(itemID, xhtml)
+	return ok
+}
+
+// StoreChapterDetail 同 StoreChapter，但把解析结果返回给调用方——
+// 离线下载要靠它拿到本章的图片清单，再逐张落盘。
+func StoreChapterDetail(itemID, xhtml string) (ChapterData, bool) {
 	if itemID == "" || xhtml == "" {
-		return false
+		return ChapterData{}, false
 	}
 	data, ok := toData(xhtml)
 	if !ok {
-		return false
+		return ChapterData{}, false
 	}
+	// 图片能不能取回来由正文决定，这里只负责把章节级密钥带到每张图上。
+	// 老版本缓存缺 encrypt_key（字段是后加的），重拉一次就能补上。
 	writeCached(itemID, &data)
-	return true
+	return data, true
 }
 
 // protectFn 受保护章节的判断函数，由离线模块注入
@@ -205,7 +280,20 @@ func RegisterBook(bookID string, chapterIDs []string) {
 func GetChapter(api *appapi.AppApi, itemID string) (ChapterData, error) {
 	id := itemID
 	if hit, ok := readCached(id); ok {
-		return hit, nil
+		// 空壳缓存要当未命中处理：既没有正文也没有图的那种（老版本解析失败时也落了盘）。
+		// 以前在这里直接 return，于是那章永远显示「本章没有图片 / 空白页」，只能手动清缓存。
+		//
+		// 有图但「取不回来」的缓存同样算坏缓存：加密章缺 encrypt_key 时，
+		// 每张图走到 /comic-img 都会 502（用户报的「好多图片 502」就是这个），
+		// 必须重拉正文把密钥补回来，而不是把这份缓存原样交出去。
+		if (hit.Content != "" || len(hit.Images) > 0) && ImagesResolvable(hit.Images) {
+			return hit, nil
+		}
+		if hit.Content == "" && len(hit.Images) == 0 {
+			Reset(id)
+		}
+		// 重拉时顺带看一眼：密钥到底是「正文没给」还是「解析时丢了」。
+		// 老缓存里 encrypted 标记也是后加的，可能是 false，不能只依赖它。
 	}
 
 	type sender struct {

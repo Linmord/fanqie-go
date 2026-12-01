@@ -160,6 +160,10 @@ func defaultSettings() any {
 		"readingMode": "scroll",
 		"paraSpacing": json.Number("0.6"),
 		"indent":      true,
+		// 漫画：翻页模式（vertical/manga/normal）、画幅宽度（0=铺满）、自动阅读停留毫秒
+		"comicMode":  "vertical",
+		"comicWidth": json.Number("0"),
+		"autoReadMs": json.Number("3000"),
 	}
 }
 

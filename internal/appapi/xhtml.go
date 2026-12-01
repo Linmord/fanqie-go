@@ -1,6 +1,11 @@
 package appapi
 
 // 章节正文 XHTML 解析（对应 appapi.rs clean_fragment 与 parse_chapter_xhtml）。
+//
+// 2026-12 起支持漫画：漫画章有两种正文格式（见 comic.go），
+//   - JSON picInfos：整个正文就是一段 JSON，直接交给 comicImagesFromJSON；
+//   - XHTML：图片藏在 <p class="picture"><img .../></p> 里，cleanFragment 清完是空串，
+//     原先会被当成空段落丢掉，导致「正文解析为空」。现在改成提取图片而不是丢弃。
 
 import (
 	"regexp"
@@ -8,10 +13,14 @@ import (
 	"strings"
 )
 
-// Chapter 解析结果：段落文本与段评定位 idx（没有时 -1）
+// Chapter 解析结果：段落文本、段评定位 idx（没有时 -1），以及漫画图片
 type Chapter struct {
 	Paragraphs []string
 	ParaIdx    []int64
+	// Images 本章的漫画图片；非漫画章为空
+	Images []ComicImage
+	// Comic 本章是否含图片（图文混排的章也算）
+	Comic bool
 }
 
 var (
@@ -41,11 +50,20 @@ func cleanFragment(fragment string) string {
 	return strings.TrimSpace(text)
 }
 
-// ParseChapterXhtml 解析章节 XHTML（对应 appapi.rs parse_chapter_xhtml）
+// ParseChapterXhtml 解析章节正文（XHTML 或漫画 JSON 两种形态都吃）
 func ParseChapterXhtml(xhtml string) Chapter {
-	out := Chapter{Paragraphs: []string{}, ParaIdx: []int64{}}
-	if xhtml == "" {
+	out := Chapter{Paragraphs: []string{}, ParaIdx: []int64{}, Images: []ComicImage{}}
+	trimmed := strings.TrimSpace(xhtml)
+	if trimmed == "" {
 		return out
+	}
+	// 漫画 JSON 形态：整段就是 picInfos，解析到图就直接返回
+	if strings.HasPrefix(trimmed, "{") {
+		if imgs := comicImagesFromJSON(trimmed); len(imgs) > 0 {
+			out.Images = imgs
+			out.Comic = true
+			return out
+		}
 	}
 	x := reStyle.ReplaceAllString(xhtml, "")
 	title := ""
@@ -56,6 +74,15 @@ func ParseChapterXhtml(xhtml string) Chapter {
 	for _, m := range reP.FindAllStringSubmatch(x, -1) {
 		text := cleanFragment(m[2])
 		if text == "" {
+			// 清完是空说明这个 <p> 里只有标签——漫画的 <p class="picture"><img/></p>
+			// 就走这里。以前直接 continue 丢掉，于是整章解析成空。
+			if strings.Contains(strings.ToLower(m[2]), "<img") {
+				for _, tag := range reComicImgTag.FindAllString(m[2], -1) {
+					if img, ok := comicImageFromTag(tag); ok {
+						out.Images = append(out.Images, img)
+					}
+				}
+			}
 			continue
 		}
 		idx := int64(-1)
@@ -77,5 +104,6 @@ func ParseChapterXhtml(xhtml string) Chapter {
 			}
 		}
 	}
+	out.Comic = len(out.Images) > 0
 	return out
 }

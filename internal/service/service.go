@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/appapi"
@@ -18,10 +20,28 @@ import (
 // Service 持有可复用的客户端实例（appapi 内部有节流与设备状态，必须复用同一份）。
 type Service struct {
 	api *appapi.AppApi
+	// detailCache 缓存详情结果：书架/历史一次要对几十本书补详情，
+	// 每次都打 App 接口会撞上 6 秒节流，一本就要等好几秒。
+	detailMu    sync.Mutex
+	detailCache map[string]detailEntry
+}
+
+// 详情缓存有效期：书名封面这类信息变动很慢，10 分钟足够，
+// 太长会在改书名后一直显示旧的，太短又压不住书架/历史的重复拉取。
+const detailCacheTTL = 10 * time.Minute
+
+// 缓存条目上限，防止长时间开着把内存撑大（历史 500 本也只会用到几百条）。
+const detailCacheMax = 2000
+
+type detailEntry struct {
+	book any
+	at   time.Time
 }
 
 // New 创建业务门面。
-func New() *Service { return &Service{api: appapi.New()} }
+func New() *Service {
+	return &Service{api: appapi.New(), detailCache: make(map[string]detailEntry)}
+}
 
 // API 暴露底层 App 客户端：正文缓存（chapters）要与网关共用同一个实例，
 // 否则会重复注册设备、各走一套节流。
@@ -66,15 +86,54 @@ func (s *Service) BookDetail(bookID string) (any, error) {
 	if id == "" {
 		return nil, errors.New("book_id 不能为空")
 	}
+	return s.BookDetailCached(id)
+}
+
+// BookDetailCached 带 TTL 缓存的详情：返回上一次结果，0 次网络请求。
+// 书架、历史、离线这些一次要几十本的场景都走这条；单本详情页也走它，
+// 改书名最多滞后 10 分钟，比每次等 6 秒节流划算。
+func (s *Service) BookDetailCached(bookID string) (any, error) {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return nil, errors.New("book_id 不能为空")
+	}
+	if book, ok := s.cachedDetail(id); ok {
+		return book, nil
+	}
 	// 网页详情页 2026-11-30 起整站返回空响应，改走 App 签名通道。
 	info, err := s.api.BookInfo(id)
 	if err != nil {
 		return nil, fmt.Errorf("取详情失败: %w", err)
 	}
-	if book := appapi.NormalizeBook(info); book != nil {
-		return book, nil
+	book := appapi.NormalizeBook(info)
+	if book == nil {
+		return nil, errors.New("未取到该书详情，请确认 book_id")
 	}
-	return nil, errors.New("未取到该书详情，请确认 book_id")
+	s.storeDetail(id, book)
+	return book, nil
+}
+
+func (s *Service) cachedDetail(id string) (any, bool) {
+	s.detailMu.Lock()
+	defer s.detailMu.Unlock()
+	e, ok := s.detailCache[id]
+	if !ok || time.Since(e.at) > detailCacheTTL {
+		return nil, false
+	}
+	return e.book, true
+}
+
+func (s *Service) storeDetail(id string, book any) {
+	s.detailMu.Lock()
+	defer s.detailMu.Unlock()
+	if s.detailCache == nil {
+		s.detailCache = make(map[string]detailEntry)
+	}
+	// 满了直接清空重来：比维护 LRU 简单，条目都是可再生的小对象
+	if len(s.detailCache) >= detailCacheMax {
+		s.detailCache = make(map[string]detailEntry)
+	}
+	s.detailCache[id] = detailEntry{book: book, at: time.Now()}
 }
 
 // 目录分页默认值与上限。
@@ -141,14 +200,17 @@ func (s *Service) ChapterContent(itemID, bookID string) (any, error) {
 		return nil, errors.New("服务器未返回该章节，可能是付费章或需要登录")
 	}
 	ch := appapi.ParseChapterXhtml(raw)
-	if len(ch.Paragraphs) == 0 {
+	// 漫画章只有图片没有段落，不能按段落数判空
+	if len(ch.Paragraphs) == 0 && len(ch.Images) == 0 {
 		return nil, errors.New("正文解析为空，章节可能不是正文结构")
 	}
 	return map[string]any{
 		"item_id":    iid,
 		"paragraphs": ch.Paragraphs,
 		"para_idx":   ch.ParaIdx,
+		"images":     ch.Images,
 		"count":      len(ch.Paragraphs),
+		"comic":      len(ch.Images) > 0,
 	}, nil
 }
 

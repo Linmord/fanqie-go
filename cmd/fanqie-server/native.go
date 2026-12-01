@@ -11,8 +11,10 @@ import (
 	"sync"
 
 	"fanqie-go/internal/account"
+	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/chapters"
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/netstate"
 	"fanqie-go/internal/offline"
 	"fanqie-go/internal/service"
 	"fanqie-go/internal/store"
@@ -110,8 +112,43 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return res, nil
 	}
 
+	// bookDetail(bookId) → Book
+	// 在线成功就顺手留一份本地快照；失败时先读快照，再退到离线记录拼出来的详情。
+	// 没有这层兜底，整本书明明已经下到本地，断网打开详情页却显示「书籍不存在」。
 	m["bookDetail"] = func(p map[string]any) (any, error) {
-		return svc.BookDetail(pickS(p, "bookId", "book_id"))
+		bookID := pickS(p, "bookId", "book_id")
+		if bookID == "" {
+			return nil, errBookID
+		}
+		// 已经判定断网就不打上游了：详情走签名通道，断网要干等 15 秒超时，
+		// 而本地多半有快照，直接给出去比转圈快得多。
+		var v any
+		var err error
+		online := !netstate.Offline()
+		if online {
+			v, err = svc.BookDetail(bookID)
+			if err != nil {
+				netstate.Note(err)
+			}
+		}
+		if online && err == nil {
+			if m, ok := v.(map[string]any); ok && len(m) > 0 {
+				offline.SaveCatalogBook(bookID, m)
+				return v, nil
+			}
+		}
+		// 本地优先：断网 / 上游失败 / 上游给了空壳，都读快照与离线记录。
+		if m, ok := offline.CatalogBook(bookID); ok {
+			return m, nil
+		}
+		if m, ok := offline.SyntheticBook(bookID); ok {
+			return m, nil
+		}
+		if !online || err != nil {
+			// 断网且本地什么都没有：给一句能看懂的，而不是上游的 dial 错误
+			return nil, errors.New("这本书还没有离线缓存，联网后再打开一次")
+		}
+		return v, nil
 	}
 
 	// chapters(bookId) → Chapter[]（前端当裸数组用；顺带登记顺序以便预取后几章）
@@ -120,13 +157,37 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if bookID == "" {
 			return nil, errBookID
 		}
-		// 目录走 App 通道（网页详情页已失效），一次全量返回
-		v, err := svc.Chapters(bookID, 0, service.MaxChapterLimit)
-		if err != nil {
-			return nil, err
+		// 目录走 App 通道（网页详情页已失效），一次全量返回。
+		// 断网时不打上游，直接用本地快照 / 离线记录拼出来的目录。
+		var v any
+		var err error
+		online := !netstate.Offline()
+		if online {
+			v, err = svc.Chapters(bookID, 0, service.MaxChapterLimit)
+			if err != nil {
+				netstate.Note(err)
+			}
 		}
-		arr := service.BookList(mget(v, "chapters"))
+		arr := []any{}
+		if online && err == nil {
+			arr = service.BookList(mget(v, "chapters"))
+			if len(arr) > 0 {
+				offline.SaveCatalogChapters(bookID, arr)
+			}
+		}
+		// 没联网、或联网没拿到任何章：一律走本地。快照优先（标题分级都全），
+		// 没有快照就用离线记录里的章节顺序拼一份，至少能点进去读。
 		if len(arr) == 0 {
+			if saved := offline.CatalogChapters(bookID); len(saved) > 0 {
+				arr = saved
+			} else {
+				arr = offline.SyntheticChapters(bookID)
+			}
+		}
+		if len(arr) == 0 {
+			if err != nil {
+				return nil, err
+			}
 			return []any{}, nil
 		}
 		ids := make([]string, 0, len(arr))
@@ -139,18 +200,59 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return arr, nil
 	}
 
+	// chapterPayload 把缓存的章节转成前端要的形状，顺手把每张图的取图信息写到侧车。
+	// 在线读取和断网只读本地两条路都走它，免得两边各写一遍。
+	chapterPayload := func(d chapters.ChapterData) map[string]any {
+		// 漫画图要先记下"怎么取回来"（地址 + 章级密钥），前端才能通过 /comic-img 拿到明文；
+		// 侧车写失败不影响阅读，只是那张图会退化成直接连 CDN。
+		for _, im := range d.Images {
+			if im.MD5 == "" || (im.URL == "" && im.OriginURL == "") {
+				continue
+			}
+			_ = chapters.SaveImageSource(im.MD5, chapters.ImageSource{
+				URL:        im.URL,
+				OriginURL:  im.OriginURL,
+				EncryptKey: im.EncryptKey,
+			})
+		}
+		return map[string]any{
+			"content": d.Content,
+			"fontCss": "",
+			"paraIdx": d.ParaIdx,
+			"images":  localImages(d.Images),
+		}
+	}
+
 	// chapterContent(itemId) → {content, fontCss, paraIdx}
 	m["chapterContent"] = func(p map[string]any) (any, error) {
 		itemID := pickS(p, "itemId", "item_id")
 		if itemID == "" {
 			return nil, errItemID
 		}
+		// 断网时一次上游都不会发：正文这条路失败要干等 15~30 秒超时，最后
+		// 还是抛一句 dial 错误，前端只能把它翻成"网络连接失败"，用户根本不知道
+		// 是「这章没下到本地」。有缓存就给缓存，没有就明说。
+		if netstate.Offline() {
+			if d, ok := chapters.CachedData(itemID); ok && (d.Content != "" || len(d.Images) > 0) {
+				return chapterPayload(d), nil
+			}
+			return nil, errors.New("这一章还没有缓存到本地，联网后再打开一次")
+		}
 		// 先走 App 接口 + 本地缓存（含后台预取），失败再退网页端
 		if d, err := chapters.GetChapter(svc.API(), itemID); err == nil {
-			return map[string]any{"content": d.Content, "fontCss": "", "paraIdx": d.ParaIdx}, nil
+			// 老缓存缺 encrypt_key 的重拉已经在 chapters.GetChapter 里做了（ImagesResolvable 判据），
+			// 这里不再重复请求，否则每打开一次坏缓存章就多打一次网络。
+			return chapterPayload(d), nil
+		} else {
+			netstate.Note(err)
 		}
 		v, err := webapi.GetChapterContent(itemID)
 		if err != nil {
+			netstate.Note(err)
+			// 两条通道都失败时才看本地：走到这里说明要么没缓存，要么缓存被判坏了。
+			if d, ok := chapters.CachedData(itemID); ok && (d.Content != "" || len(d.Images) > 0) {
+				return chapterPayload(d), nil
+			}
 			return nil, err
 		}
 		if s := fcutil.StrOf(mget(v, "content")); s != "" {
@@ -279,13 +381,27 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["getUser"] = func(map[string]any) (any, error) { return account.GetUser(), nil }
 	m["logout"] = func(map[string]any) (any, error) { account.Logout(); return nil, nil }
 	m["getCloudShelf"] = func(map[string]any) (any, error) {
-		v, err := account.GetCloudShelf()
-		if err != nil {
-			return nil, err
+		// 断网时云书架拉不到，但本地存着上一次同步的结果：给出去比报错好，
+		// 前端那句话也就不会糊到用户脸上。
+		var v any
+		var err error
+		if !netstate.Offline() {
+			v, err = account.GetCloudShelf()
+			if err != nil {
+				netstate.Note(err)
+			}
 		}
 		items, _ := v.([]any)
 		if items == nil {
-			items = []any{}
+			// 拉不到就用本地书架顶着：里面已经是上一次同步合并后的结果，
+			// 断网时用户看到的书架不该是空的。
+			if cached, ok := store.GetBookshelf().([]any); ok && len(cached) > 0 {
+				return cached, nil
+			}
+			if !netstate.Offline() && err != nil {
+				return nil, err
+			}
+			return []any{}, nil
 		}
 		backfillBooks(items, 0, svc.BookDetail)
 		// 与 Rust 版一致：最近读过的排在最前
@@ -299,6 +415,14 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["history"] = func(map[string]any) (any, error) {
 		v, err := svc.History()
 		if err != nil {
+			netstate.Note(err)
+			// 断网时历史拉不到：本地书架是上一次同步的结果，拿它顶着，
+			// 比让用户对着「网络连接失败」的空页强。
+			if netstate.Offline() || netstate.IsNetworkError(err) {
+				if cached, ok := store.GetBookshelf().([]any); ok && len(cached) > 0 {
+					return cached, nil
+				}
+			}
 			return nil, err
 		}
 		items, _ := v.(map[string]any)["items"].([]any)
@@ -307,7 +431,8 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		}
 		// 历史条目和书架条目一样缺作者：详情接口只给书名封面简介。
 		// 历史动辄上百本，全查一遍太久，只补最前面这些（页面上先看到的）。
-		backfillBooks(items, historyBackfillLimit, svc.BookDetail)
+		// 走带缓存的详情：同一本书第二次进来直接命中，不再吃 6 秒节流。
+		backfillBooks(items, historyBackfillLimit, svc.BookDetailCached)
 		sort.SliceStable(items, func(i, j int) bool {
 			return fcutil.StrOf(mget(items[i], "updatedAt")) > fcutil.StrOf(mget(items[j], "updatedAt"))
 		})
@@ -363,7 +488,13 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if err != nil {
 			return nil, err
 		}
-		it, err := offline.Start(svc.API(), bookID, title, ids)
+		// from / to 是用户在正文页自己圈的范围，不传就是整本
+		opts := offline.Options{
+			From:  pickS(p, "from", "startChapterId", "start_chapter_id"),
+			To:    pickS(p, "to", "endChapterId", "end_chapter_id"),
+			Cover: pickS(p, "cover"),
+		}
+		it, err := offline.Start(svc.API(), bookID, title, ids, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -390,6 +521,27 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return nil, offline.Remove(bookID)
 	}
 
+	// chapterCached(bookId) → string[]：这本书哪些章的正文已经在本地。
+	// 目录抽屉拿它给已缓存的章打勾，用户不用点进去才知道哪章下过了。
+	m["chapterCached"] = func(p map[string]any) (any, error) {
+		bookID := pickS(p, "bookId", "book_id")
+		if bookID == "" {
+			return nil, errBookID
+		}
+		ids, err := chapterIDs(svc, bookID)
+		if err != nil {
+			return nil, err
+		}
+		hit := chapters.CachedIDs(ids)
+		out := make([]any, 0, len(hit))
+		for _, id := range ids {
+			if hit[id] {
+				out = append(out, id)
+			}
+		}
+		return out, nil
+	}
+
 	// ---- 版本与更新 ----
 	// 版本号就是 main.go 的 serverVersion，前端拿它显示与比对；
 	// checkUpdate 先看仓库根目录的 version.json，取不到再退到 Releases API。
@@ -403,6 +555,34 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 
 	return m
+}
+
+// localImages 给每张图补一个 local 标记：已下载到本地的，前端改用 /offline-img/<md5>，
+// 断网时也能看。现算不写缓存——图片随时可能被下载或被清掉。
+//
+// 不管有没有下到本地，都会额外给一个 gateway 地址 /comic-img/<md5>：
+// 番茄自有漫画的图是密文，浏览器的 <img> 打不开，必须由后端取回解密再吐。
+func localImages(images []appapi.ComicImage) []any {
+	out := make([]any, 0, len(images))
+	for _, im := range images {
+		item := map[string]any{
+			"md5":       im.MD5,
+			"url":       im.URL,
+			"originUrl": im.OriginURL,
+			"width":     im.Width,
+			"height":    im.Height,
+			"local":     im.MD5 != "" && chapters.ImageLocal(im.MD5),
+		}
+		if im.MD5 != "" {
+			item["gateway"] = "/comic-img/" + im.MD5
+			// encrypted 让前端知道这张图必须走网关（直连 CDN 只会拿到密文），
+			// ready=false 表示后端还缺密钥，需要重新打开本话补。
+			item["encrypted"] = im.Encrypted || im.EncryptKey != ""
+			item["ready"] = chapters.ImageResolvable(im)
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // offlineItem 转成前端直接能用的 JSON 形状（字段名与 Rust 侧 camelCase 对齐）
@@ -426,26 +606,75 @@ func offlineItem(it offline.Item) map[string]any {
 		"missing":   len(it.Missing),
 		"startedAt": it.StartedAt,
 		"updatedAt": it.UpdatedAt,
+		// 漫画书：comic 用来显示「漫」角标，images/imagesDone 显示图片下载进度
+		"comic":      it.Comic,
+		"images":     it.Images,
+		"imagesDone": it.ImagesDone,
+		// chapters / cached 给「已缓存 12 / 540 章」，小说和漫画都适用
+		"chapters": it.Chapters,
+		"cached":   it.Cached,
+		"cover":    it.Cover,
+		"author":   it.Author,
+		"category": it.Category,
 	}
+}
+
+// detailForSnapshot 给离线快照留一份详情：作者、分类、封面这些断网时补不回来。
+// 走缓存那条路，命中不到才发一次请求；失败就返回 nil，不影响下载本身。
+func detailForSnapshot(svc *service.Service, bookID string) map[string]any {
+	if netstate.Offline() {
+		return nil
+	}
+	v, err := svc.BookDetail(bookID)
+	if err != nil {
+		netstate.Note(err)
+		return nil
+	}
+	m, _ := v.(map[string]any)
+	return m
 }
 
 // chapterIDs 取全书章节 id（动作/目录与 chapters 同一通道），顺带登记顺序供预取使用
 func chapterIDs(svc *service.Service, bookID string) ([]string, error) {
-	v, err := svc.Chapters(bookID, 0, service.MaxChapterLimit)
+	collect := func(items []any) []string {
+		ids := make([]string, 0, len(items))
+		for _, it := range items {
+			if id := fcutil.StrOf(mget(it, "id")); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	var v any
+	var err error
+	if !netstate.Offline() {
+		v, err = svc.Chapters(bookID, 0, service.MaxChapterLimit)
+		if err != nil {
+			netstate.Note(err)
+		}
+	}
+	if err == nil {
+		if arr := service.BookList(mget(v, "chapters")); len(arr) > 0 {
+			// 下载前先把目录和详情钉进本地：这本书一旦下到本地，断网也要能打开目录
+			offline.SaveCatalogChapters(bookID, arr)
+			offline.SaveCatalogBook(bookID, detailForSnapshot(svc, bookID))
+			if ids := collect(arr); len(ids) > 0 {
+				return ids, nil
+			}
+		}
+	}
+	// 断网时目录拿不到，退回本地快照，再退到离线记录里的章节顺序，
+	// 否则离线书在断网状态下连「继续下载 / 查看已下载」都点不动。
+	if ids := collect(offline.CatalogChapters(bookID)); len(ids) > 0 {
+		return ids, nil
+	}
+	if ids := collect(offline.SyntheticChapters(bookID)); len(ids) > 0 {
+		return ids, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	arr := service.BookList(mget(v, "chapters"))
-	ids := make([]string, 0, len(arr))
-	for _, it := range arr {
-		if id := fcutil.StrOf(mget(it, "id")); id != "" {
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) == 0 {
-		return nil, errors.New("这本书没有可下载的章节")
-	}
-	return ids, nil
+	return nil, errors.New("这本书没有可下载的章节")
 }
 
 // shelfList 本地书架统一成数组形状：nil 会让前端 map 直接抛错。
@@ -456,7 +685,10 @@ func shelfList() any {
 	return []any{}
 }
 
-const historyBackfillLimit = 40
+// 历史一次最多补多少本详情。详情接口有 6 秒全局限速：
+// 40 本实测等 30.8 秒，12 本 9.1 秒，只有首屏那几本真会被看到，
+// 所以压到 4（约 3 秒），其余留给详情页自己去补。
+const historyBackfillLimit = 4
 
 // backfillBooks 云书架只带 id 与标题，作者/分类要补：先用本地书架缓存，
 // 仍缺作者的书再并发查详情（对应 Rust 版 account_get_cloud_shelf）。
@@ -470,7 +702,7 @@ func backfillBooks(items []any, limit int, detail func(string) (any, error)) {
 			}
 		}
 	}
-	fields := []string{"author", "category", "wordCount", "cover", "latestChapter", "description"}
+	fields := []string{"author", "category", "wordCount", "cover", "latestChapter", "description", "comic", "comicLayout"}
 
 	need := make([]map[string]any, 0, len(items))
 	for _, it := range items {
@@ -485,6 +717,10 @@ func backfillBooks(items []any, limit int, detail func(string) (any, error)) {
 				}
 			}
 		}
+		// 只补「缺作者」的：卡片上作者是唯一来自详情的字段，
+		// comic 角标历史条目走 multidetail 时已按 genre 判过，不必再查。
+		// 这条判据曾经让 500 本里几乎全部排进补详情队列，每本一次 6 秒节流，
+		// 同步实测要 30.8 秒；现在靠 historyBackfillLimit 把数量压到一屏之内。
 		if !fcutil.Truthy(book["author"]) {
 			need = append(need, book)
 		}

@@ -363,6 +363,26 @@ GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=196
 
 前端入口：书籍详情页第三个按钮（下载离线 / 进度条 / 已离线 N 章），书架与历史卡片右上角角标（下载中显示百分比、完成显示「离线」）。Tauri 版尚未实现这五个命令，界面按 `canOffline` 隐藏入口。
 
+## 漫画
+
+漫画章正文有两种格式，解析入口都在 `internal/appapi`：
+
+| 格式 | 长相 | 出处 |
+|---|---|---|
+| JSON | 首字符是 `{`，`picInfos[]` 里每项带 `picUrl` / `width` / `height` / `md5` | 番茄自有漫画（`genre=1`） |
+| XHTML | `<p class="picture"><img src=…>` | 媒体库漫画（`genre=6`） |
+
+两条路径都归一成 `appapi.ComicImage`，后面的取图、落盘、离线全部共用同一套逻辑。
+
+几个坑，改之前先看：
+
+- 图片地址是**带时效的**，过期后连同原图域一起失效，所以离线必须把图片本身缓下来，只存地址等于没存。
+- 同一张图有多个候选地址，某个地址有时返回的不是图片，要换下一个重试，不能直接落盘。
+- `comic_book_type` 决定客户端能切哪几种翻页：`"1"` 只能上下滚动，`"2"` 上下和左右都行，没有这个字段时按图片高宽比兜底。
+- 网关只吐解密后的明文，并且按真实文件头回 `Content-Type`；前端不需要知道上游给了什么。
+
+图片落盘在 `<data-dir>/offline/images/<md5>.img`，由 `/comic-img/<md5>` 与 `/offline-img/<md5>` 提供给界面。
+
 ## 已知限制
 
 - **网页端搜索已失效**：fanqienovel.com 的 `searchBookList` 现在返回 null（不再服务端渲染），原 Rust 实现同样搜不到。因此搜索优先走 App 接口，网页端仅作兜底。

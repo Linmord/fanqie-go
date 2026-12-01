@@ -341,7 +341,24 @@ func marshalBody(v any) []byte {
 }
 
 // SearchBooks 搜索书（只取第一页）（对应 appapi.rs search_books）
+//
+// 设备被作废时接口照常回 HTTP 200 但 body 为空，这里换一次设备再试，
+// 否则用户会以为「搜什么都是空的」。
 func (a *AppApi) SearchBooks(query string) (any, error) {
+	v, err := a.searchBooksOnce(query)
+	if err == nil {
+		return v, nil
+	}
+	if strings.Contains(err.Error(), "空响应") {
+		time.Sleep(3 * time.Second)
+		if rerr := a.recoverDevice(); rerr == nil {
+			return a.searchBooksOnce(query)
+		}
+	}
+	return nil, err
+}
+
+func (a *AppApi) searchBooksOnce(query string) (any, error) {
 	rd, err := a.ready()
 	if err != nil {
 		return nil, err
@@ -355,8 +372,11 @@ func (a *AppApi) SearchBooks(query string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if res.Status != 200 || len(res.Body) == 0 {
+	if res.Status != 200 {
 		return nil, fmt.Errorf("搜索接口返回 HTTP %d", res.Status)
+	}
+	if len(res.Body) == 0 {
+		return nil, errors.New("搜索接口返回空响应（设备可能被作废）")
 	}
 	payload, err := parseJSON(res.Body)
 	if err != nil {
@@ -411,6 +431,29 @@ func (a *AppApi) SearchBooks(query string) (any, error) {
 // 这条通道与网页通道拿到的榜数据不同批次：网页通道是公共兜底榜，
 // 只有 App 签名通道才和 App 里看到的一致。
 func (a *AppApi) CellChange(path string, extra [][2]string, cookie string) (string, error) {
+	body, err := a.cellChangeOnce(path, extra, cookie)
+	if err == nil {
+		return body, nil
+	}
+	// 服务端会悄悄作废设备：状态码照样 200，body 却是空的。
+	// 设备作废后，正文（走另一条通道）还能读，但详情、目录这些全成了空响应，
+	// 用户看到的就是「所有书的详情都不存在」。换一次设备再试。
+	if errors.Is(err, errEmptyBody) {
+		time.Sleep(3 * time.Second)
+		if rerr := a.recoverDevice(); rerr == nil {
+			if body, err2 := a.cellChangeOnce(path, extra, cookie); err2 == nil {
+				return body, nil
+			}
+		}
+	}
+	return "", err
+}
+
+// errEmptyBody 设备被作废时的特征错误（HTTP 200 + 空 body）
+var errEmptyBody = errors.New("APP 接口返回空响应（设备可能被作废）")
+
+// cellChangeOnce 发一次请求，不做恢复重试
+func (a *AppApi) cellChangeOnce(path string, extra [][2]string, cookie string) (string, error) {
 	rd, err := a.ready()
 	if err != nil {
 		return "", err
@@ -429,8 +472,14 @@ func (a *AppApi) CellChange(path string, extra [][2]string, cookie string) (stri
 	if err != nil {
 		return "", err
 	}
-	if res.Status != 200 || len(res.Body) == 0 {
+	a.lastMu.Lock()
+	a.lastRequest = time.Now()
+	a.lastMu.Unlock()
+	if res.Status != 200 {
 		return "", fmt.Errorf("APP 接口返回 HTTP %d", res.Status)
+	}
+	if len(res.Body) == 0 {
+		return "", errEmptyBody
 	}
 	payload, err := parseJSON(res.Body)
 	if err != nil {

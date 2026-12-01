@@ -37,13 +37,14 @@ import (
 
 	"github.com/coder/websocket"
 
+	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/chapters"
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/offline"
 	"fanqie-go/internal/service"
 )
 
-const serverVersion = "1.2.3"
+const serverVersion = "1.3.0"
 
 // methodFunc 是一个 WS 方法：入参为解好的 params，返回可直接 JSON 化的结果。
 type methodFunc func(map[string]any) (any, error)
@@ -222,6 +223,13 @@ func main() {
 		fmt.Fprintf(w, "{\"ok\":true,\"version\":%q,\"methods\":%d}\n", serverVersion, len(g.methods))
 	})
 	mux.HandleFunc("/ws", g.handleWS(tk))
+	// 离线漫画的图片：下载时按 md5 落在 <root>/offline/images/<md5>.img，
+	// 这里按 md5 吐回去。文件名本身就是内容哈希，所以可以放心长缓存。
+	mux.HandleFunc("/offline-img/", serveOfflineImage)
+	mux.HandleFunc("/comic-img/", serveComicImage)
+	// 离线封面：下载离线时顺手把封面落盘，断网时详情页 / 书架指到这里，
+	// 否则只会挂一个指向远程的白框。一本书一张，内容不会再变，长缓存。
+	mux.HandleFunc("/offline-cover/", serveOfflineCover)
 	// 前端来源：优先 -static 指定的目录（改前端时方便），否则用编进二进制的产物。
 	var front fs.FS
 	if *staticDir != "" {
@@ -280,6 +288,172 @@ func main() {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}
+}
+
+// serveOfflineImage 吐离线漫画的本地图片：/offline-img/<md5>。
+// md5 是图片内容的哈希，同一个 md5 永远对应同一张图，所以可以 immutable 长缓存。
+//
+// 落盘的是解密后的明文，按文件头猜 Content-Type（绝大多数是 JPEG，也有 PNG），
+// 不再硬编码 image/jpeg——猜错会让浏览器解码失败，画面上就是一片空白。
+func serveOfflineImage(w http.ResponseWriter, r *http.Request) {
+	md5 := strings.TrimPrefix(r.URL.Path, "/offline-img/")
+	if !chapters.ValidImageMD5(md5) {
+		http.Error(w, "图片 id 不合法", http.StatusBadRequest)
+		return
+	}
+	path := chapters.ImagePathOf(md5)
+	f, err := os.Open(path)
+	if err != nil {
+		http.Error(w, "图片还没下载到本地", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		http.Error(w, "读图片失败", http.StatusInternalServerError)
+		return
+	}
+	head := make([]byte, 16)
+	n, _ := io.ReadFull(f, head)
+	mime, ok := appapi.ImageMagic(head[:n])
+	name := md5 + ".jpg"
+	if !ok {
+		// 老版本留下的密文：先解出来再吐，不逼用户重下。
+		if _, err := f.Seek(0, io.SeekStart); err == nil {
+			if plain, derr := appapi.DecryptComicImage(r.URL.Query().Get("k"), readAllLimit(f, 32<<20)); derr == nil {
+				if m, ok2 := appapi.ImageMagic(plain); ok2 {
+					w.Header().Set("Content-Type", m)
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					_, _ = w.Write(plain)
+					return
+				}
+			}
+		}
+		http.Error(w, "本地图片损坏，请重新下载离线", http.StatusUnprocessableEntity)
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err == nil {
+		w.Header().Set("Content-Type", mime)
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		http.ServeContent(w, r, name, st.ModTime(), f)
+		return
+	}
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeContent(w, r, name, st.ModTime(), f)
+}
+
+// serveComicImage 漫画图统一出口：/comic-img/<md5>。
+//
+// 番茄自有漫画的图是 AES-256-GCM 密文，原始 CDN 地址直接丢给 <img> 只会得到一张
+// 空白（用户报的"图片无法显示"就是这个）。这里负责：本地有明文就直发；
+// 没有就用章节详情时记下的侧车（地址 + 章级密钥）回源、解密、落盘，再发。
+func serveComicImage(w http.ResponseWriter, r *http.Request) {
+	md5 := strings.TrimPrefix(r.URL.Path, "/comic-img/")
+	if !chapters.ValidImageMD5(md5) {
+		http.Error(w, "图片 id 不合法", http.StatusBadRequest)
+		return
+	}
+	if _, ok := chapters.LoadImageSource(md5); !ok && !chapters.ImageLocal(md5) {
+		http.Error(w, "还没有这张图的信息，请重新打开这一话", http.StatusNotFound)
+		return
+	}
+	path := chapters.ImagePathOf(md5)
+	if !chapters.ImageLocal(md5) {
+		// 回源：地址带签名会过期，但刚打开章节时记下的那份还有效
+		src, ok := chapters.LoadImageSource(md5)
+		if !ok {
+			http.Error(w, "图片地址已过期，请重新打开这一话", http.StatusNotFound)
+			return
+		}
+		body, ferr := chapters.FetchImage(appapi.ComicImage{
+			MD5:        md5,
+			URL:        src.URL,
+			OriginURL:  src.OriginURL,
+			EncryptKey: src.EncryptKey,
+		})
+		if ferr != nil {
+			http.Error(w, "图片取回失败："+ferr.Error(), http.StatusBadGateway)
+			return
+		}
+		if err := chapters.SaveImage(md5, body); err == nil {
+			writeImageFile(w, r, path, md5, true)
+			return
+		}
+		writeImageBytes(w, body, md5)
+		return
+	}
+	writeImageFile(w, r, path, md5, false)
+}
+
+// writeImageFile 把一个本地图片文件按真实类型吐出去
+func writeImageFile(w http.ResponseWriter, r *http.Request, path, md5 string, noCache bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		http.Error(w, "读图片失败", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		http.Error(w, "读图片失败", http.StatusInternalServerError)
+		return
+	}
+	head := make([]byte, 16)
+	n, _ := io.ReadFull(f, head)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		http.Error(w, "读图片失败", http.StatusInternalServerError)
+		return
+	}
+	if mime, ok := appapi.ImageMagic(head[:n]); ok {
+		w.Header().Set("Content-Type", mime)
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	if noCache {
+		w.Header().Set("Cache-Control", "no-store")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	http.ServeContent(w, r, md5+".img", st.ModTime(), f)
+}
+
+// writeImageBytes 手上只有字节（刚下回来还没落盘成功）时直接写
+func writeImageBytes(w http.ResponseWriter, body []byte, md5 string) {
+	mime, ok := appapi.ImageMagic(body)
+	if !ok {
+		http.Error(w, "图片解码失败", http.StatusUnprocessableEntity)
+		return
+	}
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
+}
+
+// readAllLimit 读文件到上限（给就地解密老密文用）
+func readAllLimit(f *os.File, limit int64) []byte {
+	b, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// serveOfflineCover 吐离线时存下的封面。<bookId>.img 就是一张图，一本书一张，
+// 内容不会变，所以可以放心长缓存——断网时详情页和书架都靠它。
+func serveOfflineCover(w http.ResponseWriter, r *http.Request) {
+	bookID := strings.TrimPrefix(r.URL.Path, "/offline-cover/")
+	// 书名目录是纯数字 id，挡掉带分隔符的路径，避免 ../ 逃出目录
+	if bookID == "" || strings.ContainsAny(bookID, "/\\.") {
+		http.Error(w, "书籍 id 不合法", http.StatusBadRequest)
+		return
+	}
+	if !offline.CoverLocal(bookID) {
+		http.Error(w, "这本书没有离线封面", http.StatusNotFound)
+		return
+	}
+	writeImageFile(w, r, offline.CoverFile(bookID), bookID, false)
 }
 
 // handleWS 接受连接并在单条连接上并发处理请求。
