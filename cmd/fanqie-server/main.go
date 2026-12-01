@@ -227,6 +227,9 @@ func main() {
 	// 这里按 md5 吐回去。文件名本身就是内容哈希，所以可以放心长缓存。
 	mux.HandleFunc("/offline-img/", serveOfflineImage)
 	mux.HandleFunc("/comic-img/", serveComicImage)
+	// 短剧：源是 HEVC + CENC 加密，浏览器播不了。这里现场解密转成 H.264 再喂 <video>，
+	// 转好的成品落在 <root>/data/drama 下，第二次起直接发文件（支持 Range）。
+	mux.HandleFunc("/drama-stream/", g.handleDramaStream())
 	// 离线封面：下载离线时顺手把封面落盘，断网时详情页 / 书架指到这里，
 	// 否则只会挂一个指向远程的白框。一本书一张，内容不会再变，长缓存。
 	mux.HandleFunc("/offline-cover/", serveOfflineCover)

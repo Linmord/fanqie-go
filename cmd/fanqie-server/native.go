@@ -274,6 +274,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		}
 		return svc.RankBoard(id, int64(pickN(p, "limit")))
 	}
+	// dramaPlay(seriesId, videoId) → 短剧分集 + 某一集的 mp4 直链（videoId 空则第一集）
+	m["dramaPlay"] = func(p map[string]any) (any, error) {
+		return svc.DramaPlay(pickS(p, "seriesId", "series_id"), pickS(p, "videoId", "video_id"))
+	}
 	m["ranking"] = func(p map[string]any) (any, error) {
 		rankID := pickS(p, "rankId", "rank_id")
 		if rankID == "" {

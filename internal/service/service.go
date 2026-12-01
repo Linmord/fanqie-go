@@ -5,6 +5,8 @@ package service
 import (
 	"errors"
 	"fmt"
+	"log"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +14,7 @@ import (
 
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/appapi"
+	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/store"
 	"fanqie-go/internal/webapi"
@@ -460,6 +463,101 @@ func (s *Service) RankBoard(id string, limit int64) (any, error) {
 		return nil, fmt.Errorf("取榜单失败: %w", err)
 	}
 	return v, nil
+}
+
+// DramaPlay 取一部短剧的分集列表和某一集的播放地址；videoID 为空时从第一集开始。
+func (s *Service) DramaPlay(seriesID, videoID string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, errors.New("series_id 不能为空")
+	}
+	v, err := webapi.GetDramaPlay(s.api, seriesID, videoID, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取短剧失败: %w", err)
+	}
+	// 前端拿到地址马上就要播，先在后台把这一集转好，<video> 请求过来时多半已经命中成品。
+	if m, ok := v.(map[string]any); ok {
+		s.warmDrama(m)
+	}
+	return v, nil
+}
+
+// warmDrama 后台预热当前集和下一集：一次性任务，失败只记日志，不影响这次返回。
+// 下一集也备好是为了连播——播完一集切过去不用重新等转码。
+func (s *Service) warmDrama(play map[string]any) {
+	cur := fcutil.StrOf(play["videoId"])
+	if !dramavid.ValidID(cur) {
+		return
+	}
+	next := ""
+	if eps, ok := play["episodes"].([]any); ok {
+		idx := int(fcutil.Num(play["index"]))
+		for _, it := range eps {
+			ep, _ := it.(map[string]any)
+			if ep == nil || int(fcutil.Num(ep["index"])) != idx+1 {
+				continue
+			}
+			if !fcutil.Truthy(ep["needUnlock"]) {
+				next = fcutil.StrOf(ep["videoId"])
+			}
+			break
+		}
+	}
+	go func() {
+		s.warmDramaOne(cur)
+		if next != "" {
+			s.warmDramaOne(next)
+		}
+	}()
+}
+
+func (s *Service) warmDramaOne(videoID string) {
+	if _, ok := s.CachedDramaVideo(videoID); ok {
+		return
+	}
+	if _, err := s.PrepareDramaVideo(videoID); err != nil {
+		log.Printf("短剧预热 %s 失败：%v", videoID, err)
+	}
+}
+
+// dramaCacheDir 是短剧成品（解密 + 转码后的 H.264）的落盘目录。
+func dramaCacheDir() string {
+	return filepath.Join(fcutil.DataDir(), "drama")
+}
+
+// CachedDramaVideo 报某一集是否已经转好。有成品就不用再取一次播放地址。
+func (s *Service) CachedDramaVideo(videoID string) (string, bool) {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return "", false
+	}
+	return dramavid.CachedPath(dramaCacheDir(), videoID)
+}
+
+// PrepareDramaVideo 确保某一集的 H.264 成品在本地，返回文件路径。
+// 首次要下载密文再转码，720p 一集约十几秒；同一集并发进来只转一份。
+func (s *Service) PrepareDramaVideo(videoID string) (string, error) {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return "", errors.New("video_id 不能为空")
+	}
+	if p, ok := s.CachedDramaVideo(videoID); ok {
+		return p, nil
+	}
+	src, err := webapi.GetDramaSource(s.api, videoID, account.GetCookieHeader())
+	if err != nil {
+		return "", fmt.Errorf("取播放地址失败: %w", err)
+	}
+	if !src.Encrypt {
+		return "", errors.New("这一集没有加密信息，无法本地转码")
+	}
+	return dramavid.Prepare(dramaCacheDir(), dramavid.Source{
+		VideoID:  src.VideoID,
+		URL:      src.URL,
+		SpadeA:   src.SpadeA,
+		Codec:    src.Codec,
+		Duration: src.Duration,
+	}, log.Printf)
 }
 
 // Recommend 首页推荐。

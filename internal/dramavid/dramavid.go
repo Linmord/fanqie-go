@@ -1,0 +1,578 @@
+// Package dramavid 把番茄短剧的加密 mp4 变成浏览器能直接播的普通 H.264。
+//
+// 服务端只给 bytevc1(HEVC) + CENC-AES-CTR 加密的那一档：moov 是明文（所以
+// <video> 能读到总时长），mdat 是密文（所以画面全黑、没有声音）。要用的
+// AES-128 密钥不在响应里，得从 encrypt_info.spade_a 按固定字节变换推出来。
+// 密钥到手后 ffmpeg 的 -decryption_key 自己就能处理 CENC，不必手写 senc/saiz。
+package dramavid
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/bits"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Source 是转码一集需要的全部输入。
+//
+// Codec 是服务端标的编码：bytevc1 是 HEVC（ffmpeg 直接就能读），bytevc2 是 H.266/VVC
+// （ffmpeg 8 能解，但只吃 annexb 裸流，得自己拆包，见 buildVVC）。Duration 只有 VVC
+// 那条路用得上：裸流 demuxer 猜不出帧率，得靠「画面帧数 / 时长」反算，不然音画不同步。
+type Source struct {
+	VideoID  string
+	URL      string
+	SpadeA   string
+	Codec    string
+	Duration float64
+}
+
+// cacheTTL 是成品的有效期。源地址带签名 6 小时过期，但转好的文件已经不依赖它；
+// 片源偶尔会被替换，留太久只是占盘。
+const cacheTTL = 72 * time.Hour
+
+// userAgent 只用于从 CDN 取密文：实测不带 Referer、不带 Cookie，普通 UA 就能下。
+const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+	"(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+
+// ValidID 判断 video_id 是否像番茄的视频 id，同时挡掉目录穿越。
+func ValidID(id string) bool {
+	if len(id) < 8 || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// KeyHex 从 spade_a 推出 32 位十六进制的 AES-128 内容密钥。
+//
+// 算法来自客户端 native 层（App 侧同样是一个字节一个字节算的）：
+// base64 解开后取 raw[1:1+v8] 一段，逐字节做 (prev ^ old) - 21 - popcount(i)，
+// 结果里 [1:33] 正好是 32 位 ascii 十六进制。
+func KeyHex(spadeA string) (string, error) {
+	s := strings.TrimSpace(spadeA)
+	if s == "" {
+		return "", errors.New("这一集没有 spade_a 密钥材料")
+	}
+	s = strings.ReplaceAll(s, "-", "+")
+	s = strings.ReplaceAll(s, "_", "/")
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "="))
+	}
+	if err != nil {
+		return "", fmt.Errorf("spade_a 不是合法的 base64: %w", err)
+	}
+	if len(raw) < 33 {
+		return "", errors.New("spade_a 太短，推不出密钥")
+	}
+	n := len(raw) - (int(raw[0]) ^ int(raw[1]) ^ int(raw[2])) + 47
+	if n > len(raw)-1 {
+		n = len(raw) - 1
+	}
+	if n < 33 {
+		return "", fmt.Errorf("spade_a 长度异常（n=%d）", n)
+	}
+	work := make([]byte, n)
+	copy(work, raw[1:1+n])
+	a, b := 85, 246
+	for i := 0; i < n; i++ {
+		old := int(work[i])
+		prev := b
+		if i&1 == 1 {
+			prev = a
+			a = old
+		} else {
+			b = old
+		}
+		work[i] = byte((-21 - bits.OnesCount(uint(i)) + (prev ^ old)) & 255)
+	}
+	hex := string(work[1:33])
+	if !isHex32(hex) {
+		return "", fmt.Errorf("推导出的密钥格式不对: %q", hex)
+	}
+	return strings.ToLower(hex), nil
+}
+
+func isHex32(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// PathOf 是某一集成品的落盘位置。
+func PathOf(dir, videoID string) string {
+	return filepath.Join(dir, videoID+".mp4")
+}
+
+// CachedPath 报某一集是否已经转好（顺手把过期文件删掉）。
+func CachedPath(dir, videoID string) (string, bool) {
+	p := PathOf(dir, videoID)
+	st, err := os.Stat(p)
+	if err != nil || st.Size() == 0 {
+		return "", false
+	}
+	if time.Since(st.ModTime()) > cacheTTL {
+		os.Remove(p)
+		return "", false
+	}
+	return p, true
+}
+
+// job 是一次正在进行的转码，同一集并发进来只做一份。
+type job struct {
+	done chan struct{}
+	path string
+	err  error
+}
+
+var (
+	mu       sync.Mutex
+	inflight = map[string]*job{}
+	// sem 限制同时转码的集数，别让 ffmpeg 把机器占满
+	sem = make(chan struct{}, 2)
+)
+
+// Prepare 确保某一集的 H.264 成品在本地，返回它的路径。
+// 首次调用要下载密文并转码，720p 一集（约 160 秒）大概十几秒。
+func Prepare(dir string, src Source, logf func(string, ...any)) (string, error) {
+	if !ValidID(src.VideoID) {
+		return "", errors.New("视频 id 不合法")
+	}
+	if p, ok := CachedPath(dir, src.VideoID); ok {
+		return p, nil
+	}
+	mu.Lock()
+	if j, ok := inflight[src.VideoID]; ok {
+		mu.Unlock()
+		<-j.done
+		return j.path, j.err
+	}
+	j := &job{done: make(chan struct{})}
+	inflight[src.VideoID] = j
+	mu.Unlock()
+
+	j.path, j.err = build(dir, src, logf)
+
+	mu.Lock()
+	delete(inflight, src.VideoID)
+	mu.Unlock()
+	close(j.done)
+	return j.path, j.err
+}
+
+func build(dir string, src Source, logf func(string, ...any)) (string, error) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	key, err := KeyHex(src.SpadeA)
+	if err != nil {
+		return "", err
+	}
+	ff, err := FindFFmpeg()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	sem <- struct{}{}
+	defer func() { <-sem }()
+
+	enc := filepath.Join(dir, src.VideoID+".enc.part")
+	start := time.Now()
+	logf("短剧 %s：开始下载密文", src.VideoID)
+	if err := download(src.URL, enc); err != nil {
+		os.Remove(enc)
+		return "", err
+	}
+	defer os.Remove(enc)
+
+	tmp := filepath.Join(dir, src.VideoID+".part.mp4")
+	logf("短剧 %s：下载完成，开始解密转码（%s）", src.VideoID, codecName(src.Codec))
+	if isVVC(src.Codec) {
+		// VVC 要先拆成裸流再喂给 ffmpeg，走不了单遍这条路。
+		if err := buildVVC(ff, key, enc, tmp, src, logf); err != nil {
+			os.Remove(tmp)
+			return "", err
+		}
+	} else {
+		args := []string{"-y", "-hide_banner", "-loglevel", "error", "-decryption_key", key, "-i", enc}
+		args = append(args, videoEncoderArgs(ff)...)
+		args = append(args, "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", tmp)
+		if err := runFF(ff, args); err != nil {
+			os.Remove(tmp)
+			return "", fmt.Errorf("转码失败：%w", err)
+		}
+	}
+	out := PathOf(dir, src.VideoID)
+	if err := os.Rename(tmp, out); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	logf("短剧 %s：转码完成，用时 %s", src.VideoID, time.Since(start).Round(time.Second))
+	return out, nil
+}
+
+// isVVC 判断这一集是不是 H.266/VVC。服务端把这档叫 bytevc2，mp4 里的样本标签是 bvc2，
+// ffmpeg 8 有原生 VVC 解码器，但它不认 mp4 里的 bvc2 样本条目，只认 annexb 裸流。
+func isVVC(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "bytevc2", "bvc2", "h266", "vvc":
+		return true
+	}
+	return false
+}
+
+// codecName 只用于日志。
+func codecName(codec string) string {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	switch {
+	case c == "":
+		return "未知编码"
+	case isVVC(c):
+		return "VVC/H.266"
+	case c == "bytevc1", c == "h265", c == "hevc":
+		return "HEVC"
+	default:
+		return c
+	}
+}
+
+// buildVVC 处理 H.266 的集：先把密文里的画面裸流拆出来（mov 存的是 4 字节长度前缀的
+// NAL 包），改写成 annexb，再让 ffmpeg 当原始流解。中间文件都放在成品旁边，跑完即删。
+//
+// 实测 720p 一集（125 秒）：拆流 86ms、抽音频 42ms、改起始码 ~200ms、重编码 5.7s。
+func buildVVC(ff, key, enc, tmp string, src Source, logf func(string, ...any)) error {
+	base := strings.TrimSuffix(tmp, ".part.mp4")
+	es := base + ".vvc.es"
+	adts := base + ".aac"
+	annexb := base + ".h266"
+	defer os.Remove(es)
+	defer os.Remove(adts)
+	defer os.Remove(annexb)
+
+	// ① 解密并抽出画面裸流。-c copy 不重编码，只是把 mdat 拆成 data 包。
+	if err := runFF(ff, []string{"-y", "-hide_banner", "-loglevel", "error",
+		"-decryption_key", key, "-i", enc, "-map", "0:v", "-c", "copy", "-f", "data", es}); err != nil {
+		return fmt.Errorf("拆视频流失败：%w", err)
+	}
+	// ② 音频单独抽成 ADTS。有的集本来就没音轨，这一步失败不算错。
+	hasAudio := runFF(ff, []string{"-y", "-hide_banner", "-loglevel", "error",
+		"-decryption_key", key, "-i", enc, "-map", "0:a", "-c", "copy", "-f", "adts", adts}) == nil
+	if hasAudio {
+		if st, err := os.Stat(adts); err != nil || st.Size() < 1024 {
+			hasAudio = false
+		}
+	}
+	// ③ 长度前缀 → 起始码，顺手数画面帧（VCL NAL，类型 0..11）。
+	frames, err := lengthPrefixedToAnnexB(es, annexb)
+	if err != nil {
+		return err
+	}
+	// ④ 裸流 demuxer 猜不出帧率，不给就按 25fps 算，时长会差一大截、音画不同步。
+	fps := guessFPS(frames, src.Duration)
+	logf("短剧 %s：VVC 裸流 %d 帧，按 %s fps 转码", src.VideoID, frames, fps)
+
+	args := []string{"-y", "-hide_banner", "-loglevel", "error", "-f", "vvc", "-framerate", fps, "-i", annexb}
+	if hasAudio {
+		args = append(args, "-i", adts)
+	}
+	args = append(args, "-map", "0:v")
+	if hasAudio {
+		args = append(args, "-map", "1:a")
+	}
+	args = append(args, videoEncoderArgs(ff)...)
+	if hasAudio {
+		args = append(args, "-c:a", "aac", "-b:a", "96k")
+	}
+	args = append(args, "-movflags", "+faststart", tmp)
+	if err := runFF(ff, args); err != nil {
+		return fmt.Errorf("VVC 转 H.264 失败：%w", err)
+	}
+	return nil
+}
+
+// lengthPrefixedToAnnexB 把 mov 里 4 字节长度前缀的 NAL 包改写成 annexb，返回画面帧数。
+func lengthPrefixedToAnnexB(in, out string) (int, error) {
+	src, err := os.Open(in)
+	if err != nil {
+		return 0, fmt.Errorf("打开裸流失败：%w", err)
+	}
+	defer src.Close()
+	dst, err := os.Create(out)
+	if err != nil {
+		return 0, fmt.Errorf("写裸流失败：%w", err)
+	}
+	defer dst.Close()
+	br := bufio.NewReaderSize(src, 1<<20)
+	bw := bufio.NewWriterSize(dst, 1<<20)
+	var head [4]byte
+	var buf []byte
+	vcl := 0
+	for {
+		if _, err := io.ReadFull(br, head[:]); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				break
+			}
+			return 0, err
+		}
+		n := int(head[0])<<24 | int(head[1])<<16 | int(head[2])<<8 | int(head[3])
+		if n <= 0 || n > 64<<20 {
+			return 0, fmt.Errorf("裸流里有异常 NAL 长度：%d", n)
+		}
+		if cap(buf) < n {
+			buf = make([]byte, n)
+		}
+		buf = buf[:n]
+		if _, err := io.ReadFull(br, buf); err != nil {
+			return 0, fmt.Errorf("裸流截断：%w", err)
+		}
+		// VVC 的 nal_unit_type 在第二个字节的高 5 位，0..11 是画面 VCL。
+		if n >= 2 && ((buf[1]>>3)&0x1f) <= 11 {
+			vcl++
+		}
+		if _, err := bw.Write([]byte{0, 0, 0, 1}); err != nil {
+			return 0, err
+		}
+		if _, err := bw.Write(buf); err != nil {
+			return 0, err
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		return 0, err
+	}
+	if vcl == 0 {
+		return 0, errors.New("裸流里没找到画面帧，片源可能不完整")
+	}
+	return vcl, nil
+}
+
+// guessFPS 用「画面帧数 / 时长」反算帧率。实测 3760 帧 / 125.341 秒 = 29.998，取整给 30；
+// 差得多的（比如可变帧率）就按原值给四位小数，宁可慢一点点也别整体取错。
+func guessFPS(frames int, duration float64) string {
+	if frames <= 0 || duration <= 0 {
+		return "30"
+	}
+	f := float64(frames) / duration
+	for _, c := range []float64{24, 25, 30, 50, 60} {
+		if math.Abs(f-c) < 0.05 {
+			return strconv.Itoa(int(c))
+		}
+	}
+	return strconv.FormatFloat(f, 'f', 4, 64)
+}
+
+// runFF 跑一次 ffmpeg。失败时把 stderr 尾部带出来——ffmpeg 的报错全在那里面。
+func runFF(ff string, args []string) error {
+	cmd := exec.Command(ff, args...)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		if msg := tail(errBuf.String(), 400); msg != "" {
+			return fmt.Errorf("%v：%s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+// 编码器：AMD 机器上 h264_amf 明显更省 CPU，成品也只有 x264 的三分之一（94 秒片 12MB vs 32MB）；
+// 探一帧就知道能不能用，用不了退回 libx264 ultrafast（同一片段 1.7 秒，够快）。
+var (
+	encoderOnce sync.Once
+	encoderArgs []string
+)
+
+func videoEncoderArgs(ff string) []string {
+	encoderOnce.Do(func() {
+		if probeEncoder(ff, "h264_amf") {
+			encoderArgs = []string{"-c:v", "h264_amf", "-rc", "cqp", "-qp_i", "24", "-qp_p", "26", "-pix_fmt", "yuv420p"}
+			return
+		}
+		encoderArgs = []string{"-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p"}
+	})
+	return encoderArgs
+}
+
+// probeEncoder 让 ffmpeg 编一帧黑图，成功就说明这台机器的硬件编码器可用。
+func probeEncoder(ff, name string) bool {
+	cmd := exec.Command(ff, "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.1", "-frames:v", "1",
+		"-c:v", name, "-f", "null", "-")
+	return cmd.Run() == nil
+}
+
+// 片源直链在 CDN 上，偶尔会回一个 403，或者 200 但正文是 tengine 的错误页。
+// 这两种都会让 ffmpeg 报「找不到解码器」，看着像编码不兼容，其实是没下到东西。
+// 所以这里校验状态码、Content-Type 和文件头，可疑失败按 1.5s / 3s 退避重试。
+func download(url, path string) error {
+	if strings.TrimSpace(url) == "" {
+		return errors.New("这一集没给片源地址")
+	}
+	var last error
+	for attempt := 1; attempt <= 3; attempt++ {
+		if attempt > 1 {
+			time.Sleep(time.Duration(attempt-1) * 1500 * time.Millisecond)
+		}
+		err := downloadOnce(url, path)
+		if err == nil {
+			return nil
+		}
+		last = err
+		os.Remove(path)
+		var retryable retriableError
+		if !errors.As(err, &retryable) {
+			return err
+		}
+	}
+	return fmt.Errorf("下载片源连续失败：%w", last)
+}
+
+// retriableError 标记「多半是 CDN 偶发」的失败，值得再来一次。
+type retriableError struct{ err error }
+
+func (e retriableError) Error() string { return e.err.Error() }
+func (e retriableError) Unwrap() error { return e.err }
+
+func downloadOnce(url, path string) error {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	// 只带普通 UA：实测加 Referer 反而稳定 403，Cookie 也没必要。
+	req.Header.Set("User-Agent", userAgent)
+	client := &http.Client{Timeout: 5 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return retriableError{fmt.Errorf("下载片源失败: %w", err)}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		e := fmt.Errorf("下载片源失败: HTTP %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return retriableError{e}
+		}
+		return e
+	}
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); ct != "" &&
+		!strings.Contains(ct, "video") && !strings.Contains(ct, "octet-stream") {
+		return retriableError{fmt.Errorf("下载到的不是视频（Content-Type: %s）", ct)}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(f, resp.Body)
+	cerr := f.Close()
+	if err != nil {
+		return retriableError{fmt.Errorf("写片源失败: %w", err)}
+	}
+	if cerr != nil {
+		return cerr
+	}
+	if n < 128*1024 {
+		return retriableError{fmt.Errorf("下载到的片源只有 %d 字节，判为失败", n)}
+	}
+	if err := checkMP4Head(path); err != nil {
+		return retriableError{err}
+	}
+	return nil
+}
+
+// checkMP4Head 用文件头的 ftyp 盒确认下到的真是 mp4，挡住「200 + 错误页正文」。
+func checkMP4Head(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var head [12]byte
+	if _, err := io.ReadFull(f, head[:]); err != nil {
+		return fmt.Errorf("片源文件读不完整: %w", err)
+	}
+	if string(head[4:8]) != "ftyp" {
+		return errors.New("下载到的不是 mp4（文件头缺少 ftyp），多半是 CDN 回的错误页")
+	}
+	return nil
+}
+
+// ffmpegCandidates 是找不到 PATH 时的兜底位置（本机装在 C:\ffmpeg-8.0.1-...）。
+func ffmpegCandidates() []string {
+	patterns := []string{
+		`C:\ffmpeg*\bin\ffmpeg.exe`,
+		`C:\ffmpeg\bin\ffmpeg.exe`,
+		`C:\Program Files\ffmpeg*\bin\ffmpeg.exe`,
+		`C:\ProgramData\chocolatey\bin\ffmpeg.exe`,
+	}
+	var out []string
+	for _, p := range patterns {
+		if m, err := filepath.Glob(p); err == nil {
+			out = append(out, m...)
+		}
+	}
+	return out
+}
+
+var (
+	ffOnce sync.Once
+	ffPath string
+	ffErr  error
+)
+
+// FindFFmpeg 找到可用的 ffmpeg。先看 FANQIE_FFMPEG，再看 PATH，最后几个常见安装位置。
+func FindFFmpeg() (string, error) {
+	ffOnce.Do(func() {
+		if env := strings.TrimSpace(os.Getenv("FANQIE_FFMPEG")); env != "" {
+			if st, err := os.Stat(env); err == nil && !st.IsDir() {
+				ffPath = env
+				return
+			}
+		}
+		if p, err := exec.LookPath("ffmpeg"); err == nil {
+			ffPath = p
+			return
+		}
+		for _, p := range ffmpegCandidates() {
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				ffPath = p
+				return
+			}
+		}
+		ffErr = errors.New("找不到 ffmpeg：装一个并加进 PATH，或设 FANQIE_FFMPEG 指向 ffmpeg.exe")
+	})
+	return ffPath, ffErr
+}
+
+func tail(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	return "…" + s[len(s)-n:]
+}

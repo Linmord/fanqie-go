@@ -8,6 +8,7 @@ package webapi
 //     会拿到完全不同的公共兜底榜，所以 cell 榜必须走这条。
 //   - 网页通道（fanqienovel.com + Cookie）：巅峰榜（官网首页综合得分）。
 //   - App 签名通道 + 随机：换一批（ranklist/random）。
+//   - App 签名通道 + 书城 tab 流：漫画推荐（bookmall/tab，见 comic.go）、短剧推荐（tab_type=8，见 drama.go）。
 //
 // App 的「排行榜」是一个 show_type=117 的 cell，一个 cell 下按 cell_sub_id 分多个榜；每榜固定 30 本，
 // offset/limit/cell_gender 对服务端都无效，榜内不翻页。但同一个榜每次重新请求都会给新的一批书，
@@ -41,6 +42,8 @@ type RankBoard struct {
 
 var rankBoards = []RankBoard{
 	{ID: "recommend", Name: "推荐榜", Desc: "根据实时阅读热度排行 | 实时更新", Group: "main", cell: rankCellID, sub: 0},
+	{ID: comicBoardID, Name: "漫画", Desc: "书城漫画推荐 | 每次换一批", Group: "main"},
+	{ID: dramaBoardID, Name: "短剧", Desc: "书城看剧推荐 | 每次换一批", Group: "main"},
 	{ID: "finish", Name: "完本榜", Desc: "根据实时阅读人气排行 | 实时更新", Group: "main", cell: rankCellID, sub: 1},
 	{ID: "tomato", Name: "番茄榜", Desc: "番茄小说官方权威榜单", Group: "main", cell: rankCellID, sub: 2},
 	{ID: "dark_horse", Name: "黑马榜", Desc: "根据昨日新增阅读人数排行", Group: "main", cell: rankCellID, sub: 3},
@@ -85,6 +88,12 @@ func GetRankBoard(api *appapi.AppApi, id string, limit int64, cookie string) (an
 	}
 	if api == nil {
 		return nil, fmt.Errorf("榜单 %s 需要 APP 通道，客户端未初始化", id)
+	}
+	if b.ID == comicBoardID {
+		return fetchComicBoard(api, b, cookie)
+	}
+	if b.ID == dramaBoardID {
+		return fetchDramaBoard(api, b, cookie)
 	}
 	return fetchRankCell(api, b, cookie)
 }

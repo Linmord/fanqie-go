@@ -1,0 +1,530 @@
+package webapi
+
+// 书城「短剧」推荐（看剧 tab，tab_type=8）。
+//
+// 结构比漫画多一层：外层 cell（show_type=506）是分类 chips，内层是 6 个 show_type=339 的小卡，
+// 每张小卡的 video_data[0] 才是一部短剧。这一页是无限流——offset>0 直接报 101116，
+// 换一批只能动 unlimited_short_series_next_offset，而且每次固定回 6 条，
+// 所以这里连拉几轮去重凑一屏，进程内记着用过多少轮，点「换一批」会接着往后走。
+//
+// 播放走 video_detail + video_model：主链是渐进式 mp4（mime_type=video_mp4），
+// 实测只带 UA 就能 200 / Range 206，前端 <video src> 直接播，不用经网关中转。
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"fanqie-go/internal/appapi"
+	"fanqie-go/internal/fcutil"
+)
+
+const (
+	dramaBoardID = "drama"
+	// dramaFeedRounds 一次点开拉几轮。每轮固定 6 张卡且互相大量重叠，单轮响应约 380KB、
+	// 本机网络下要 6~7 秒，连拉五轮能多凑两张却要等半分钟，所以只拉一轮，换一批靠 next_offset 往后走。
+	dramaFeedRounds = 1
+)
+
+var (
+	dramaIdxMu   sync.Mutex
+	dramaTabIdx  = -1 // 看剧 tab 在 tab_item 里的下标，-1 = 还没定位
+	dramaRoundMu sync.Mutex
+	dramaRound   int // 已经向后翻过多少轮，点「换一批」继续加
+)
+
+// fetchDramaBoard 拉短剧流，整形成前端统一的榜单形状（书单字段由 normalizeDrama 给）。
+func fetchDramaBoard(api *appapi.AppApi, b RankBoard, cookie string) (any, error) {
+	idx, err := resolveDramaTabIndex(api, cookie)
+	if err != nil {
+		return nil, err
+	}
+	base := nextDramaRound()
+	shows := make([]any, 0, dramaFeedRounds*6)
+	seen := make(map[string]bool, dramaFeedRounds*6)
+	var lastErr error
+	for i := 0; i < dramaFeedRounds; i++ {
+		raw, err := api.DramaFeed(idx, base+i, cookie)
+		if err != nil {
+			lastErr = err
+			forgetDramaTabIndex()
+			break
+		}
+		got, _, err := parseDramaTab(raw, idx)
+		if err != nil {
+			lastErr = err
+			forgetDramaTabIndex()
+			break
+		}
+		for _, it := range got {
+			m, _ := it.(map[string]any)
+			if m == nil {
+				continue
+			}
+			id := fcutil.StrOf(m["id"])
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			shows = append(shows, m)
+		}
+	}
+	if len(shows) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("短剧流这次没有下发内容，过一会儿再点换一批")
+	}
+	return map[string]any{
+		"id": b.ID, "name": b.Name, "desc": b.Desc,
+		"books": shows, "total": len(shows), "hasMore": true,
+	}, nil
+}
+
+// nextDramaRound 取下一轮的起点并往后推，保证每次换一批拿到的是新位置。
+func nextDramaRound() int {
+	dramaRoundMu.Lock()
+	defer dramaRoundMu.Unlock()
+	start := dramaRound
+	dramaRound += dramaFeedRounds
+	return start
+}
+
+// resolveDramaTabIndex 定位看剧 tab 的下标（进程内缓存）。
+func resolveDramaTabIndex(api *appapi.AppApi, cookie string) (int, error) {
+	dramaIdxMu.Lock()
+	defer dramaIdxMu.Unlock()
+	if dramaTabIdx >= 0 {
+		return dramaTabIdx, nil
+	}
+	raw, err := api.DramaFeed(0, 0, cookie)
+	if err != nil {
+		return 0, err
+	}
+	v, err := decodeStrict([]byte(raw))
+	if err != nil {
+		return 0, err
+	}
+	items, _ := at(at(v, "data"), "tab_item").([]any)
+	for i, it := range items {
+		if int(fcutil.Num(at(it, "tab_type"))) == appapi.BookstoreTabTypeDrama {
+			dramaTabIdx = i
+			return i, nil
+		}
+	}
+	return 0, fmt.Errorf("当前账号没有下发看剧 tab，书城里看不到这个入口")
+}
+
+func forgetDramaTabIndex() {
+	dramaIdxMu.Lock()
+	dramaTabIdx = -1
+	dramaIdxMu.Unlock()
+}
+
+// parseDramaTab 从 tab 流响应里取出第 idx 页（看剧页）的短剧。
+// idx 必须与服务端本次选中的 tab_index 一致，否则说明服务端回退了。
+func parseDramaTab(raw string, idx int) ([]any, string, error) {
+	payload, err := decodeStrict([]byte(raw))
+	if err != nil {
+		return nil, "", err
+	}
+	if code := fcutil.Num(at(payload, "code")); code != 0 {
+		return nil, "", fmt.Errorf("看剧 tab 接口返回 code=%d %s", int(code), fcutil.StrOf(at(payload, "message")))
+	}
+	if sel := int(fcutil.Num(at(at(payload, "data"), "tab_index"))); sel != idx {
+		return nil, "", fmt.Errorf("服务端把 tab_index 回退成了 %d（要的是 %d）", sel, idx)
+	}
+	items, _ := at(at(payload, "data"), "tab_item").([]any)
+	if idx < 0 || idx >= len(items) {
+		return nil, "", fmt.Errorf("下发列表里没有第 %d 页（共 %d 页）", idx, len(items))
+	}
+	item := items[idx]
+	if t := int(fcutil.Num(at(item, "tab_type"))); t != appapi.BookstoreTabTypeDrama {
+		return nil, "", fmt.Errorf("第 %d 页是 tab_type=%d，不是看剧", idx, t)
+	}
+
+	cells, _ := at(item, "cell_data").([]any)
+	shows := make([]any, 0, 8)
+	desc := ""
+	for _, c := range cells {
+		if desc == "" {
+			desc = fcutil.StrOf(at(c, "cell_abstract"))
+		}
+		// 外层 cell 的 cell_data 才是小卡；小卡里 video_data[0] 是一部短剧。
+		// 个别 tab 直接把 video_data 挂在 cell 上，所以两条路都试。
+		if subs, ok := at(c, "cell_data").([]any); ok && len(subs) > 0 {
+			for _, s := range subs {
+				shows = appendDramaShows(shows, s)
+			}
+			continue
+		}
+		shows = appendDramaShows(shows, c)
+	}
+	return shows, desc, nil
+}
+
+// appendDramaShows 从一张小卡里取短剧（video_data 数组，通常只有第一部）。
+func appendDramaShows(dst []any, cell any) []any {
+	arr, _ := at(cell, "video_data").([]any)
+	for _, raw := range arr {
+		if n, ok := normalizeDrama(raw); ok {
+			dst = append(dst, n)
+		}
+	}
+	return dst
+}
+
+// normalizeDrama 把短剧条目整形成前端 Book 形状（多带 drama / seriesId / vid / episodeCount）。
+// author 放出品方，readCount 放播放量，卡片就能照榜单那套渲染。
+func normalizeDrama(v any) (map[string]any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	seriesID := firstNonEmpty(fcutil.StrOf(at(v, "series_id")), fcutil.StrOf(at(v, "seriesId")))
+	if seriesID == "" {
+		return nil, false
+	}
+	status := "连载中"
+	if s := int(fcutil.Num(at(v, "series_status"))); s == 2 {
+		status = "已完结"
+	}
+	out := map[string]any{
+		"id":            seriesID,
+		"title":         firstNonEmpty(fcutil.StrOf(at(v, "title")), fcutil.StrOf(at(v, "series_title"))),
+		"author":        fcutil.StrOf(at(v, "copyright")),
+		"cover":         fcutil.StrOf(at(v, "cover")),
+		"description":   fcutil.StrOf(at(v, "video_desc")),
+		"category":      fcutil.StrOf(at(v, "category")),
+		"wordCount":     0,
+		"status":        status,
+		"latestChapter": "",
+		"drama":         true,
+		"seriesId":      seriesID,
+		"vid":           fcutil.StrOf(at(v, "vid")),
+		"episodeCount":  int(fcutil.Num(at(v, "episode_cnt"))),
+		"episodeMs":     fcutil.Num(at(v, "duration")),
+		"score":         fcutil.StrOf(at(v, "score")),
+		"vertical":      fcutil.Truthy(at(v, "vertical")),
+	}
+	if pc := fcutil.Num(at(v, "play_cnt")); pc > 0 {
+		out["readCount"] = fcutil.NumJSON(pc)
+	}
+	return out, true
+}
+
+// GetDramaPlay 取一部短剧的分集列表和某一集的播放地址。
+// videoID 为空时从第一集开始（跳过要解锁的集）；传进来时按它定位第几集。
+func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, fmt.Errorf("series_id 不能为空")
+	}
+	if api == nil {
+		return nil, fmt.Errorf("短剧需要 APP 通道，客户端未初始化")
+	}
+	videoID = strings.TrimSpace(videoID)
+	// 分集表、简介这些不会变：缓存起来，换集和回看同一部剧就不用再拉一次 520KB 的详情。
+	info, episodes, err := loadDramaDetail(api, seriesID, cookie)
+	if err != nil {
+		return nil, err
+	}
+
+	pick := ""
+	index := 0
+	for _, it := range episodes {
+		ep, _ := it.(map[string]any)
+		if ep == nil {
+			continue
+		}
+		vid, _ := ep["videoId"].(string)
+		idx, _ := ep["index"].(int)
+		locked, _ := ep["needUnlock"].(bool)
+		if videoID == "" {
+			if locked {
+				continue
+			}
+			pick, index = vid, idx
+			break
+		}
+		if vid == videoID {
+			pick, index = vid, idx
+			break
+		}
+	}
+	if pick == "" {
+		if len(episodes) == 0 {
+			return nil, fmt.Errorf("这部剧没有下发分集")
+		}
+		return nil, fmt.Errorf("这部剧没有可直接播放的分集（可能整季都要解锁）")
+	}
+	play, err := loadDramaModel(api, pick, cookie)
+	if err != nil {
+		return nil, err
+	}
+	// 源是 HEVC + CENC 加密，浏览器既解不了 DRM 也基本不支持 HEVC；
+	// 统一走网关同源流，由网关解密转成 H.264 再喂 <video>。
+	streamURL := "/drama-stream/" + pick
+	status := "连载中"
+	if s := int(fcutil.Num(at(info, "series_status"))); s == 2 {
+		status = "已完结"
+	}
+	out := map[string]any{
+		"seriesId":     seriesID,
+		"title":        fcutil.StrOf(at(info, "series_title")),
+		"intro":        fcutil.StrOf(at(info, "series_intro")),
+		"cover":        fcutil.StrOf(at(info, "series_cover")),
+		"status":       status,
+		"episodeCount": int(fcutil.Num(at(info, "episode_cnt"))),
+		"playCount":    fcutil.NumJSON(fcutil.Num(at(info, "series_play_cnt"))),
+		"followCount":  fcutil.NumJSON(fcutil.Num(at(info, "followed_cnt"))),
+		"rightText":    fcutil.StrOf(at(info, "episode_right_text")),
+		"episodes":     episodes,
+		"index":        index,
+		"videoId":      pick,
+		"playUrl":      streamURL,
+		"backupUrl":    "",
+		"expireAt":     play.expireAt,
+		"width":        play.width,
+		"height":       play.height,
+		"drm":          play.spadeA != "",
+		"codec":        play.codec,
+	}
+	return out, nil
+}
+
+// buildDramaEpisodes 拼分集：分集本体在 video_data.video_list，解锁标记在 dir_data.item_list。
+func buildDramaEpisodes(info, dir any) []any {
+	locked := make(map[string]bool)
+	if arr, ok := at(dir, "item_list").([]any); ok {
+		for _, it := range arr {
+			vid := fcutil.StrOf(at(it, "video_id"))
+			if vid == "" {
+				continue
+			}
+			locked[vid] = fcutil.Truthy(at(it, "need_unlock"))
+		}
+	}
+	list, _ := at(info, "video_list").([]any)
+	out := make([]any, 0, len(list))
+	for i, it := range list {
+		vid := firstNonEmpty(fcutil.StrOf(at(it, "vid")), fcutil.StrOf(at(it, "video_id")))
+		if vid == "" {
+			continue
+		}
+		idx := int(fcutil.Num(at(it, "vid_index")))
+		if idx <= 0 {
+			idx = i + 1
+		}
+		out = append(out, map[string]any{
+			"index":      idx,
+			"videoId":    vid,
+			"title":      fcutil.StrOf(at(it, "title")),
+			"duration":   fcutil.Num(at(it, "duration")), // 秒
+			"needUnlock": locked[vid],
+			"cover":      fcutil.StrOf(at(it, "cover")),
+		})
+	}
+	return out
+}
+
+type dramaURL struct {
+	url      string
+	backup   string
+	expireAt int64
+	width    int
+	height   int
+	// spadeA 是 CENC 密钥材料，kid 是密钥 id；codec 是服务端给的编码（现只给 bytevc1）
+	spadeA string
+	kid    string
+	codec  string
+	size   int64
+	// duration 是源片时长（秒）。VVC 那条转码路要用它反算帧率，缺了就按 30fps 猜。
+	duration float64
+}
+
+// fetchDramaURL 取一集的 mp4 直链。data.video_model 是 JSON 字符串，必须二次解析。
+func fetchDramaURL(api *appapi.AppApi, videoID, cookie string) (dramaURL, error) {
+	var out dramaURL
+	raw, err := api.VideoPlay(videoID, cookie)
+	if err != nil {
+		return out, err
+	}
+	v, err := decodeStrict([]byte(raw))
+	if err != nil {
+		return out, err
+	}
+	if code := fcutil.Num(at(v, "code")); code != 0 {
+		return out, fmt.Errorf("播放信息接口返回 code=%d %s", int(code), fcutil.StrOf(at(v, "message")))
+	}
+	data := at(v, "data")
+	model := at(data, "video_model")
+	if s, ok := model.(string); ok {
+		if strings.TrimSpace(s) == "" {
+			return out, fmt.Errorf("这一集没有播放地址")
+		}
+		inner, err := decodeStrict([]byte(s))
+		if err != nil {
+			return out, fmt.Errorf("播放地址解析失败: %w", err)
+		}
+		model = inner
+	}
+	first := atIdx(at(model, "video_list"), 0)
+	out.url = fcutil.StrOf(at(first, "main_url"))
+	enc := at(first, "encrypt_info")
+	if fcutil.Truthy(at(enc, "encrypt")) {
+		out.spadeA = fcutil.StrOf(at(enc, "spade_a"))
+		out.kid = fcutil.StrOf(at(enc, "kid"))
+	}
+	meta := at(first, "video_meta")
+	out.codec = fcutil.StrOf(at(meta, "codec_type"))
+	out.size = int64(fcutil.Num(at(meta, "size")))
+	out.backup = fcutil.StrOf(at(first, "backup_url"))
+	if out.url == "" {
+		return out, fmt.Errorf("这一集没给主链（可能要解锁）")
+	}
+	out.expireAt = int64(fcutil.Num(at(model, "url_expire")))
+	out.duration = fcutil.Num(at(model, "video_duration"))
+	out.width = int(fcutil.Num(at(data, "video_width")))
+	out.height = int(fcutil.Num(at(data, "video_height")))
+	return out, nil
+}
+
+// 详情（分集表 + 简介）和每集的播放地址都缓存一份：详情按 seriesID 存 30 分钟，
+// 地址按 videoID 存 5 分钟。直链本身有约 6 小时有效期，这里再留 2 分钟余量，
+// 快过期的不发出去。效果：换集只要一次请求，回看同一部剧一次都不用。
+const (
+	dramaDetailTTL    = 30 * time.Minute
+	dramaModelTTL     = 5 * time.Minute
+	dramaModelMinLife = 2 * time.Minute
+)
+
+type dramaDetailEntry struct {
+	info     any
+	episodes []any
+	at       time.Time
+}
+
+type dramaModelEntry struct {
+	url dramaURL
+	at  time.Time
+}
+
+var (
+	dramaDetailMu sync.Mutex
+	dramaDetails  = make(map[string]dramaDetailEntry)
+	dramaModelMu  sync.Mutex
+	dramaModels   = make(map[string]dramaModelEntry)
+)
+
+// loadDramaDetail 拿分集表和简介，命中缓存就不再发那 520KB 的详情请求。
+// 注意：缓存按 seriesID 存，请求里的 from_video_id 只是个推荐上下文提示，不影响分集本身。
+func loadDramaDetail(api *appapi.AppApi, seriesID, cookie string) (any, []any, error) {
+	dramaDetailMu.Lock()
+	if e, ok := dramaDetails[seriesID]; ok && time.Since(e.at) < dramaDetailTTL {
+		dramaDetailMu.Unlock()
+		return e.info, e.episodes, nil
+	}
+	dramaDetailMu.Unlock()
+
+	raw, err := api.VideoSeries(seriesID, "", cookie)
+	if err != nil {
+		return nil, nil, err
+	}
+	v, err := decodeStrict([]byte(raw))
+	if err != nil {
+		return nil, nil, err
+	}
+	if code := fcutil.Num(at(v, "code")); code != 0 {
+		return nil, nil, fmt.Errorf("短剧详情接口返回 code=%d %s", int(code), fcutil.StrOf(at(v, "message")))
+	}
+	data := at(v, "data")
+	info := at(data, "video_data")
+	episodes := buildDramaEpisodes(info, at(data, "dir_data"))
+
+	dramaDetailMu.Lock()
+	dramaDetails[seriesID] = dramaDetailEntry{info: info, episodes: episodes, at: time.Now()}
+	dropStaleDramaDetailsLocked()
+	dramaDetailMu.Unlock()
+	return info, episodes, nil
+}
+
+func dropStaleDramaDetailsLocked() {
+	for k, e := range dramaDetails {
+		if time.Since(e.at) > 2*dramaDetailTTL {
+			delete(dramaDetails, k)
+		}
+	}
+}
+
+// loadDramaModel 拿一集的直链（含解密材料），缓存期间换集/重播都不再请求播放接口。
+func loadDramaModel(api *appapi.AppApi, videoID, cookie string) (dramaURL, error) {
+	now := time.Now()
+	dramaModelMu.Lock()
+	if e, ok := dramaModels[videoID]; ok && now.Sub(e.at) < dramaModelTTL &&
+		e.url.url != "" && e.url.expireAt-now.Unix() > int64(dramaModelMinLife/time.Second) {
+		dramaModelMu.Unlock()
+		return e.url, nil
+	}
+	dramaModelMu.Unlock()
+
+	u, err := fetchDramaURL(api, videoID, cookie)
+	if err != nil {
+		return dramaURL{}, err
+	}
+	dramaModelMu.Lock()
+	dramaModels[videoID] = dramaModelEntry{url: u, at: time.Now()}
+	for k, e := range dramaModels {
+		if time.Since(e.at) > 2*dramaModelTTL {
+			delete(dramaModels, k)
+		}
+	}
+	dramaModelMu.Unlock()
+	return u, nil
+}
+
+// ForgetDramaModel 丢掉一集的地址缓存。直链提前失效时（比如 403）流处理器会用它。
+func ForgetDramaModel(videoID string) {
+	dramaModelMu.Lock()
+	delete(dramaModels, videoID)
+	dramaModelMu.Unlock()
+}
+
+// DramaSource 是一集的原始片源：直链 + 解密要的密钥材料。
+// 网关拿它去本地下载、解密、转码，前端从不接触这些字段。
+type DramaSource struct {
+	VideoID string
+	URL     string
+	SpadeA  string
+	Kid     string
+	Codec   string
+	Size    int64
+	Encrypt bool
+	// Duration 是源片时长（秒），VVC 转码靠它算帧率。
+	Duration float64
+}
+
+// GetDramaSource 取某一集的原始片源信息。
+func GetDramaSource(api *appapi.AppApi, videoID, cookie string) (DramaSource, error) {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return DramaSource{}, fmt.Errorf("video_id 不能为空")
+	}
+	if api == nil {
+		return DramaSource{}, fmt.Errorf("短剧需要 APP 通道，客户端未初始化")
+	}
+	play, err := loadDramaModel(api, videoID, cookie)
+	if err != nil {
+		return DramaSource{}, err
+	}
+	return DramaSource{
+		VideoID:  videoID,
+		URL:      play.url,
+		SpadeA:   play.spadeA,
+		Kid:      play.kid,
+		Codec:    play.codec,
+		Size:     play.size,
+		Encrypt:  play.spadeA != "",
+		Duration: play.duration,
+	}, nil
+}

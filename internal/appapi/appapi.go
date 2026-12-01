@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,10 +32,23 @@ const (
 	REGISTER_URL = "https://i.snssdk.com/service/2/device_register/?tt_data=a"
 
 	TIMEOUT     = 30 // 秒
-	INTERVAL    = 6 * time.Second
 	BATCH_SIZE  = 30
 	MAX_DEVICES = 3
 )
+
+// INTERVAL 两次 APP 请求之间的最小间隔（对应 Rust 的 throttle）。上游写死 6 秒：
+// 打开一部短剧要「取分集 + 取播放地址」两步，光排队就白等 12 秒。这里默认压到 1 秒，
+// 想回到保守值设 FANQIE_INTERVAL_MS=6000。
+var INTERVAL = intervalFromEnv()
+
+func intervalFromEnv() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("FANQIE_INTERVAL_MS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	}
+	return time.Second
+}
 
 // sharedKey 正文密钥交换用的共享密钥（与 Rust crypto::SHARED_KEY 同值；
 // fcrypto 里的同名变量未导出且边界禁止改动 fcrypto，故按原值在此复刻）

@@ -28,7 +28,7 @@ func TestRankBoardsCatalog(t *testing.T) {
 			}
 		}
 	}
-	for _, id := range []string{"recommend", "finish", "tomato", "dark_horse", "hot_search", "audio_hot", "top", "random"} {
+	for _, id := range []string{"recommend", "comic", "finish", "tomato", "dark_horse", "hot_search", "audio_hot", "top", "random"} {
 		if !seen[id] {
 			t.Fatalf("目录里缺 %s", id)
 		}
@@ -52,6 +52,10 @@ func TestRankBoardCells(t *testing.T) {
 		if b, ok := findRankBoard(id); !ok || b.cell != "" {
 			t.Fatalf("%s 不该带 cell: %+v", id, b)
 		}
+	}
+	// 漫画榜走书城 tab 流，不靠 cell 定位
+	if b, ok := findRankBoard(comicBoardID); !ok || b.cell != "" || b.sub != 0 {
+		t.Fatalf("漫画榜不该带 cell: %+v", b)
 	}
 	if _, ok := findRankBoard("nope"); ok {
 		t.Fatalf("未知 id 不该命中")
