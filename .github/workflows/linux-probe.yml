@@ -1,0 +1,152 @@
+name: Linux 桌面构建探测
+
+# 只用来量耗时：24.04 宿主 vs 24.04 容器，比较 apt 装依赖与 cgo 编译的真实开销。
+# 不参与发版，不挂 tag/push 触发，只能手动在 Actions 页面点 Run workflow。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: 构建前端
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出前端仓库
+        uses: actions/checkout@v4
+        with:
+          repository: Linmord/fanqie-desktop
+          ref: main
+          path: frontend
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装依赖
+        working-directory: frontend
+        run: npm ci --loglevel=error
+
+      - name: 构建前端
+        working-directory: frontend
+        run: npm run build:web > build.log 2>&1 || (tail -40 build.log; exit 1)
+
+      - name: 上传前端产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-web-dist
+          path: frontend/dist
+          if-no-files-found: error
+
+  probe-host:
+    name: 探测 · 24.04 宿主
+    needs: frontend
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 计时装依赖
+        run: |
+          set -eu
+          START=$SECONDS
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.1-dev
+          echo "APT_SECONDS=$((SECONDS-START))"
+          # webview_go 的 cgo 指令写死 webkit2gtk-4.0，24.04 只有 4.1，补一个 pc 别名
+          PC="$(ls /usr/lib/*/pkgconfig/webkit2gtk-4.1.pc | head -n 1)"
+          sudo ln -sf "$PC" "$(dirname "$PC")/webkit2gtk-4.0.pc"
+          pkg-config --modversion webkit2gtk-4.0
+
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 取回前端产物并放进 webdist
+        uses: actions/download-artifact@v4
+        with:
+          name: probe-web-dist
+          path: cmd/fanqie-server/webdist
+
+      - name: 计时编译
+        run: |
+          set -eu
+          mkdir -p cmd/fanqie-app/bin out
+          START=$SECONDS
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-mod=mod go build -trimpath -ldflags "-s -w" \
+            -o cmd/fanqie-app/bin/fanqie-server ./cmd/fanqie-server
+          SERVER_SECONDS=$((SECONDS-START))
+          START=$SECONDS
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 GOFLAGS=-mod=mod go build -trimpath -ldflags "-s -w" \
+            -o out/fanqie-desktop-dev-linux-amd64 ./cmd/fanqie-app
+          echo "SERVER_BUILD_SECONDS=$SERVER_SECONDS"
+          echo "CGO_BUILD_SECONDS=$((SECONDS-START))"
+          ls -lh out
+          file out/fanqie-desktop-dev-linux-amd64
+          ldd out/fanqie-desktop-dev-linux-amd64 | grep -Ei 'webkit|gtk' || true
+
+  probe-container:
+    name: 探测 · 24.04 容器
+    needs: frontend
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:24.04
+    steps:
+      - name: 计时装依赖
+        run: |
+          set -eu
+          START=$SECONDS
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.1-dev
+          echo "APT_SECONDS=$((SECONDS-START))"
+          PC="$(ls /usr/lib/*/pkgconfig/webkit2gtk-4.1.pc | head -n 1)"
+          ln -sf "$PC" "$(dirname "$PC")/webkit2gtk-4.0.pc"
+          pkg-config --modversion webkit2gtk-4.0
+
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 取回前端产物并放进 webdist
+        uses: actions/download-artifact@v4
+        with:
+          name: probe-web-dist
+          path: cmd/fanqie-server/webdist
+
+      - name: 计时编译
+        env:
+          # 容器里 checkout 出的仓库属主不同，git 会报 dubious ownership
+          GOFLAGS: -mod=mod -buildvcs=false
+        run: |
+          set -eu
+          mkdir -p cmd/fanqie-app/bin out
+          START=$SECONDS
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+            -o cmd/fanqie-app/bin/fanqie-server ./cmd/fanqie-server
+          SERVER_SECONDS=$((SECONDS-START))
+          START=$SECONDS
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+            -o out/fanqie-desktop-dev-linux-amd64 ./cmd/fanqie-app
+          echo "SERVER_BUILD_SECONDS=$SERVER_SECONDS"
+          echo "CGO_BUILD_SECONDS=$((SECONDS-START))"
+          ls -lh out
+          file out/fanqie-desktop-dev-linux-amd64
+          ldd out/fanqie-desktop-dev-linux-amd64 | grep -Ei 'webkit|gtk' || true
