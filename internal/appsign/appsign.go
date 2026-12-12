@@ -647,14 +647,17 @@ func mixRounds(s []uint32, r [11]uint32, di []uint32, tt []uint32, ivV1 uint32) 
 	for i := uint32(0); i < r[0]; i++ {
 		base := ivV1 + i
 		w := di[base&127]
-		n1 := (s[idx[3]] ^ s[idx[4]]&s[idx[1]]) ^ s[idx[3]]
+		n1 := ((s[idx[3]] ^ s[idx[4]]) & s[idx[1]]) ^ s[idx[3]]
 		n2 := bits.RotateLeft32(s[idx[1]], 26) ^ bits.RotateLeft32(s[idx[1]], 21) ^ bits.RotateLeft32(s[idx[1]], 7)
 		n4 := w + n1 + n2 + tt[base&63] + s[idx[5]]
 		n5 := bits.RotateLeft32(s[idx[2]], 30) ^ bits.RotateLeft32(s[idx[2]], 19) ^ bits.RotateLeft32(s[idx[2]], 10)
 		n6 := (s[idx[2]] & s[idx[6]]) | ((s[idx[2]] | s[idx[6]]) & s[idx[7]])
 		n7 := n5 + n6
 		old := s[idx[9]]
-		s = append(s[1:], s[0])
+		// Rust 的 s.rotate_right(1)：整段循环右移一位
+		last := s[len(s)-1]
+		copy(s[1:], s[:len(s)-1])
+		s[0] = last
 		s[idx[10]] = n7 + n4
 		s[idx[8]] = old + n4
 	}
@@ -715,7 +718,7 @@ func md5V3Step(kind byte, a, b, c, d, m uint32, shift, k uint32) uint32 {
 	default:
 		f = c ^ (b | ^d)
 	}
-	return b + (a+f+m+k)<<shift
+	return b + bits.RotateLeft32(a+f+m+k, int(shift))
 }
 
 func md5SumV3(message []byte, countV2 uint32, orders []byte, countV1 uint32) []byte {
@@ -774,7 +777,7 @@ func md5SumV3(message []byte, countV2 uint32, orders []byte, countV1 uint32) []b
 
 func branch2F13(iv uint32, querySM3, bodyMD5, ts []byte, khronos uint32) []byte {
 	v := (iv & 13) * 86
-	ivV0 := int(((v>>15)&255 + (v>>8)&255))
+	ivV0 := int(((v >> 15) & 255) + ((v >> 8) & 255))
 	n1s := [5]uint32{0x8980F29B, 0xEB549C7F, 0xB08726DB, 0xD40CB5E6, 0xE8F559E4}
 	n1 := n1s[minInt(ivV0, len(n1s)-1)]
 	countV1 := (n1 + khronos + 1) & 255

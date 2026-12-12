@@ -29,7 +29,7 @@ const (
 	COMMENT_HOST = "https://api5-normal-sinfonlinec.fqnovel.com"
 	COMMENT_BASE = COMMENT_HOST + "/novel/commentapi"
 	APP_UA       = "com.dragon.read"
-	REGISTER_URL = "https://i.snssdk.com/service/2/device_register/?tt_data=a"
+	REGISTER_URL = "https://log5-applog-lq.fqnovel.com/service/2/device_register/"
 
 	TIMEOUT     = 30 // 秒
 	BATCH_SIZE  = 30

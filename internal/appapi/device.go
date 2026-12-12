@@ -7,6 +7,7 @@ import (
 	"bytes"
 	crand "crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -274,17 +275,13 @@ func registerKey(st *appState) error {
 	if !ok || deviceID.Sign() < 0 {
 		return fmt.Errorf("设备号不是数字：%s", device.DeviceID)
 	}
-	iv := make([]byte, 16)
-	const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-	for i := range iv {
-		iv[i] = chars[rand.Intn(len(chars))]
-	}
+	// 上游 rand_hex(16)：iv 是 16 个十六进制字符，不是任意字母数字
+	iv := []byte(randHex(16))
 	plain := make([]byte, 0, 16)
-	le := deviceID.Bytes()
-	for len(le) < 8 {
-		le = append([]byte{0}, le...)
-	}
-	plain = append(plain, le...)
+	// 上游是 device_id.to_le_bytes()：小端，不是大端
+	var idLE [8]byte
+	binary.LittleEndian.PutUint64(idLE[:], deviceID.Uint64())
+	plain = append(plain, idLE[:]...)
 	plain = append(plain, make([]byte, 8)...) // user_id = 0
 	enc, err := fcrypto.AESCBCEncrypt(sharedKey[:], iv, plain)
 	if err != nil {

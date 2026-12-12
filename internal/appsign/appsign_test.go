@@ -55,10 +55,6 @@ func TestSignMatchesReferenceVectors(t *testing.T) {
 			if strings.Contains(ws, "{{SECRET_") {
 				continue
 			}
-			// x-medusa 全部脱敏（密钥在上游源码里是占位符），只留尾部可见，跳过断言。
-			if k == "x-medusa" {
-				continue
-			}
 			var got string
 			found := false
 			for _, h := range s.Headers {
