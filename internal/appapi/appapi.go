@@ -34,6 +34,9 @@ const (
 	TIMEOUT     = 30 // 秒
 	BATCH_SIZE  = 30
 	MAX_DEVICES = 3
+
+	// 2026-12 起正文接口只认新版签名（appsign），设备也要按新版画像注册，旧画像注册的设备拿到的是空包。
+	CONTENT_HOST = "https://api5-normal-sinfonlinea.fqnovel.com"
 )
 
 // INTERVAL 两次 APP 请求之间的最小间隔（对应 Rust 的 throttle）。上游写死 6 秒：
@@ -60,6 +63,8 @@ type Device struct {
 	InstallID   string `json:"install_id"`
 	DeviceType  string `json:"device_type"`
 	DeviceBrand string `json:"device_brand"`
+	CdID        string `json:"cdid"`
+	OpenUDID    string `json:"openudid"`
 }
 
 // Ready 就绪后的设备与正文密钥快照
@@ -201,23 +206,20 @@ func (a *AppApi) signedGet(rawURL string, timeout uint64) (*fcutil.Resp, error) 
 		Send()
 }
 
-// fetchBatch 单批取章并解密（对应 appapi.rs fetch_batch）
-func (a *AppApi) fetchBatch(itemIDs []string, bookID string) (map[string]string, error) {
-	rd, err := a.ready()
-	if err != nil {
-		return nil, err
-	}
+// fetchOne takes one chapter and decrypts it (matches upstream fetch_one).
+// Returns (nil, nil) for a chapter with no content, (nil, Err) for a fatal
+// device problem (empty response / device invalidated), and (Some(Err), nil)
+// when the key no longer decrypts this chapter.
+func (a *AppApi) fetchOne(rd Ready, itemID, bookID string) (any, error) {
 	a.throttle()
 	if bookID == "" {
 		bookID = "0"
 	}
-	u := fmt.Sprintf("%s/reader/batch_full/v?%s", APP_BASE, buildQuery(rd.Device, [][2]string{
-		{"item_ids", strings.Join(itemIDs, ",")},
+	extra := [][2]string{
 		{"book_id", bookID},
-		{"novel_text_type", "1"},
-		{"req_type", "1"},
-	}))
-	res, err := a.signedGet(u, TIMEOUT)
+		{"item_id", itemID},
+	}
+	res, err := v2Send(CONTENT_HOST+"/reading", "/reader/full/v", &rd.Device, extra, nil, TIMEOUT)
 	if err != nil {
 		return nil, err
 	}
@@ -234,60 +236,56 @@ func (a *AppApi) fetchBatch(itemIDs []string, bookID string) (map[string]string,
 	if err != nil {
 		return nil, err
 	}
-	data, _ := at(payload, "data").(map[string]any)
-	if len(data) == 0 {
-		return nil, errors.New("章节接口返回空响应（设备可能被作废）")
+	switch code := fcutil.Num(at(payload, "code")); code {
+	case 0:
+	case 110:
+		return nil, errors.New("章节接口拒绝了这台设备（code 110，设备可能被作废）")
+	default:
+		return nil, nil
 	}
-
-	result := map[string]string{}
-	invalid := 0
-	for itemID, item := range data {
-		content := fcutil.StrOf(at(item, "content"))
-		if content == "" || content == "Invalid" {
-			if content == "Invalid" {
-				invalid++
-			}
-			continue
+	item := at(payload, "data")
+	content := fcutil.StrOf(at(item, "content"))
+	if content == "" {
+		return nil, nil
+	}
+	if content == "Invalid" {
+		return invalidKeyResult, nil
+	}
+	raw, err := fcrypto.Base64Decode(content)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < 16 {
+		return nil, nil
+	}
+	plain, err := fcrypto.AESCBCDecrypt(rd.Key, raw[:16], raw[16:])
+	if err != nil {
+		return invalidKeyResult, nil
+	}
+	if v, ok := asI64(at(item, "compress_status")); ok && v == 1 {
+		gz, gzErr := gzip.NewReader(bytes.NewReader(plain))
+		if gzErr != nil {
+			return invalidKeyResult, nil
 		}
-		raw, err := fcrypto.Base64Decode(content)
+		out, err := io.ReadAll(gz)
 		if err != nil {
-			return nil, err
+			return invalidKeyResult, nil
 		}
-		if len(raw) < 16 {
-			continue
-		}
-		plain, err := fcrypto.AESCBCDecrypt(rd.Key, raw[:16], raw[16:])
-		if err != nil {
-			return nil, err
-		}
-		// 密钥过期时服务端照常返回，只是 AES 解出来是乱码：按密钥失效处理，让上层重新注册
-		if v, ok := asI64(at(item, "compress_status")); ok && v == 1 {
-			gz, gzErr := gzip.NewReader(bytes.NewReader(plain))
-			if gzErr != nil {
-				invalid++
-				continue
-			}
-			out, err := io.ReadAll(gz)
-			if err != nil {
-				invalid++
-				continue
-			}
-			plain = out
-		}
-		if !utf8.Valid(plain) {
-			invalid++
-			continue
-		}
-		result[itemID] = string(plain)
+		plain = out
 	}
-	if len(result) == 0 && invalid > 0 {
-		return nil, errors.New("正文密钥失效，需要重新注册")
+	if !utf8.Valid(plain) {
+		return invalidKeyResult, nil
 	}
-	return result, nil
+	if LooksTruncated(string(plain)) {
+		return invalidKeyResult, nil
+	}
+	return string(plain), nil
 }
 
-// FetchChapters 批量取章节正文 xhtml：{ 章节 id → xhtml }，拿不到的章节不在结果里。
-// 空响应重试前先换设备，密钥失效重试前先重注册密钥（对应 appapi.rs fetch_chapters）
+var invalidKeyResult = any(errors.New("正文密钥失效"))
+
+// FetchChapters 章取章节正文 xhtml：{ 章节 id → xhtml }，拿不到的章节不在结果里。
+// 空响应换设备重试，密钥失效重注册密钥（对应 appapi.rs fetch_chapters）。
 func (a *AppApi) FetchChapters(itemIDs []string, bookID string, maxRounds int) (map[string]string, error) {
 	pending := make([]string, 0, len(itemIDs))
 	for _, s := range itemIDs {
@@ -311,37 +309,59 @@ func (a *AppApi) FetchChapters(itemIDs []string, bookID string, maxRounds int) (
 			time.Sleep(maxDuration(INTERVAL, 8*time.Second))
 		}
 		var stillMissing []string
-		for n := 0; n*BATCH_SIZE < len(pending); n++ {
-			batch := pending[n*BATCH_SIZE : min((n+1)*BATCH_SIZE, len(pending))]
-			if n > 0 {
-				a.throttle()
-			}
-			got, err := a.fetchBatch(batch, bookID)
+		for _, itemID := range pending {
+			rd, err := a.ready()
 			if err != nil {
-				if strings.Contains(err.Error(), "空响应") {
+				return nil, err
+			}
+			got, err := a.fetchOne(rd, itemID, bookID)
+			if err != nil {
+				if strings.Contains(err.Error(), "作废") {
+					// 设备被作废：已经拿到的先带回去，没拿到的下一轮再取
+					if len(result) > 0 {
+						break
+					}
 					time.Sleep(15 * time.Second)
 					if err2 := a.recoverDevice(); err2 != nil {
 						return nil, err2
 					}
-					got, err = a.fetchBatch(batch, bookID)
-				} else if strings.Contains(err.Error(), "密钥失效") {
-					if err2 := a.resetKey(); err2 != nil {
-						return nil, err2
+					rd, err = a.ready()
+					if err != nil {
+						return nil, err
 					}
-					got, err = a.fetchBatch(batch, bookID)
+					got, err = a.fetchOne(rd, itemID, bookID)
 				}
 				if err != nil {
 					return nil, err
 				}
 			}
-			for _, id := range batch {
-				if _, ok := got[id]; !ok {
-					stillMissing = append(stillMissing, id)
+			if got == nil {
+				stillMissing = append(stillMissing, itemID)
+				continue
+			}
+			if _, isErr := got.(error); isErr {
+				// 密钥失效：重注册密钥后继续
+				if err2 := a.resetKey(); err2 != nil {
+					return nil, err2
+				}
+				rd, err = a.ready()
+				if err != nil {
+					return nil, err
+				}
+				got, err = a.fetchOne(rd, itemID, bookID)
+				if err != nil {
+					return nil, err
+				}
+				if got == nil {
+					stillMissing = append(stillMissing, itemID)
+					continue
+				}
+				if _, isErr := got.(error); isErr {
+					stillMissing = append(stillMissing, itemID)
+					continue
 				}
 			}
-			for k, v := range got {
-				result[k] = v
-			}
+			result[itemID] = got.(string)
 		}
 		pending = stillMissing
 	}
@@ -704,18 +724,35 @@ func (a *AppApi) audioCall(path string, extra [][2]string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := fmt.Sprintf("%s%s?%s", APP_BASE, path, buildQuery(rd.Device, extra))
-	res, err := a.signedGet(u, 15)
-	if err != nil {
-		return nil, err
-	}
-	text := reBig.ReplaceAllString(string(res.Body), `"$1":"$2"$3`)
-	if strings.TrimSpace(text) == "" {
-		return nil, errors.New("听书接口返回空响应")
-	}
-	payload, err := fcutil.DecodeJSON([]byte(text))
-	if err != nil {
-		return nil, fmt.Errorf("听书接口响应无效：%v", err)
+	var payload any
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			// 空响应多为设备被服务端作废：sleep 后再换设备重试一次，与正文兜底一致
+			time.Sleep(15 * time.Second)
+			if err2 := a.recoverDevice(); err2 != nil {
+				return nil, err2
+			}
+			rd, err = a.ready()
+			if err != nil {
+				return nil, err
+			}
+		}
+		res, err := v2Send(APP_BASE, path, &rd.Device, extra, nil, 15)
+		if err != nil {
+			return nil, err
+		}
+		text := reBig.ReplaceAllString(string(res.Body), `"$1":"$2"$3`)
+		if strings.TrimSpace(text) == "" {
+			if attempt == 0 {
+				continue
+			}
+			return nil, errors.New("听书接口返回空响应")
+		}
+		payload, err = fcutil.DecodeJSON([]byte(text))
+		if err != nil {
+			return nil, fmt.Errorf("听书接口响应无效：%v", err)
+		}
+		break
 	}
 	code := fcutil.Num(at(payload, "code"))
 	if code == 101019 {

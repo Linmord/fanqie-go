@@ -1,6 +1,7 @@
 package appapi
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -49,5 +50,34 @@ func TestParaBusinessUTF16WordPos(t *testing.T) {
 	pos := pb["pos_v1"].(map[string]any)
 	if got := pos["end_word_pos"].(int); got != 5 { // a(1)+你(1)+😀(2)+b(1)
 		t.Fatalf("end_word_pos 应按 UTF-16 码元计：got=%d want=5", got)
+	}
+}
+
+func TestLooksTruncated(t *testing.T) {
+	body := func(closed bool) string {
+		p := ""
+		for i := 0; i < 20; i++ {
+			p += fmt.Sprintf(`<p idx="%d">para%d</p>`, i, i)
+		}
+		if closed {
+			return `<html><body><h1>ch1</h1><p idx="0">first</p>` + p + `</body></html>`
+		}
+		return `<html><body><h1>ch1</h1><p idx="0">first</p>` + p + `<p idx="21">half-end`
+	}
+	if LooksTruncated(body(true)) {
+		t.Fatalf("complete XHTML must not be flagged as truncated")
+	}
+	if !LooksTruncated(body(false)) {
+		t.Fatalf("body missing closing tags must be flagged as truncated")
+	}
+	if LooksTruncated(`<html><body><p>short</p></body></html>`) {
+		t.Fatalf("short chapter must not be flagged as truncated")
+	}
+	// 截图里的形态：5 段、每段都不短，但整章缺 </html> 收尾 → 仍应判截断
+	if !LooksTruncated(`<html><body><h1>ch</h1><p>a</p><p>b</p><p>c</p><p>d</p><p>e</p>`) {
+		t.Fatalf("content missing </html> closing must be flagged as truncated")
+	}
+	if LooksTruncated("") || LooksTruncated(`{"picInfos":[]}`) {
+		t.Fatalf("empty and comic JSON must not be flagged as truncated")
 	}
 }

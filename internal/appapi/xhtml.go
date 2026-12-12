@@ -13,6 +13,34 @@ import (
 	"strings"
 )
 
+// LooksTruncated 判断章节正文是否明显不完整：番茄正文是完整 XHTML，
+// 网络或服务端截断时会留下未闭合结构或缺失 </body></html> 收尾。
+// 判定只用于「正文疑似被截断」的提醒与重试，不影响正常正文解析。
+func LooksTruncated(xhtml string) bool {
+	x := strings.TrimSpace(xhtml)
+	if x == "" {
+		return false
+	}
+	if strings.HasPrefix(x, "{") {
+		return false // 漫画 JSON 形态不按 XHTML 结构判
+	}
+	openP := strings.Count(x, "<p")
+	if openP == 0 {
+		// 无段落标签（blk 回退等）不据此判断
+		return false
+	}
+	// 有 <p 就必须有同数 </p> 并以 </html> 收尾；哪怕只有 1 段，
+	// 被截断的响应也缺收尾标记，短中章同样要能判出来
+	closeP := strings.Count(x, "</p>")
+	if closeP != openP {
+		return true
+	}
+	if !strings.Contains(x, "</html>") {
+		return true
+	}
+	return false
+}
+
 // Chapter 解析结果：段落文本、段评定位 idx（没有时 -1），以及漫画图片
 type Chapter struct {
 	Paragraphs []string
