@@ -1,4 +1,4 @@
-package appapi
+﻿package appapi
 
 // Device registration and key exchange, persisted to device.json.
 // Ported from fanqie-desktop appapi.rs (Rust) device section.
@@ -371,12 +371,54 @@ func contentPairs(device *Device, extra [][2]string) [][2]string {
 }
 
 // v2Send new-signature request; body nil means GET
+// v2Ver 是"冒充的客户端版本"：签名的版本参数、UA 与查询参数必须一致，
+// 服务端按它决定下发什么能力（例如 7.x 才给新版多角色音色）。
+type v2Ver struct {
+	Name string
+	Code string
+}
+
+// v2Default 正文/搜索/榜单用的画像（与上游一致）
+var v2Default = v2Ver{Name: V2VersionName, Code: strconv.Itoa(V2VersionCode)}
+
+// v2Audio 听书接口用的画像：6.1.7 拿不到升级版多角色音色，7.0.1 起才下发
+var v2Audio = v2Ver{Name: "7.0.1.32", Code: "70132"}
+
+func uaFor(code string) string {
+	if code == strconv.Itoa(V2VersionCode) {
+		return V2UA
+	}
+	return "com.dragon.read/" + code + " (Linux; U; Android 14; zh_CN; " + V2Model +
+		"; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
+}
+
+// patchVersion 把版本号相关的查询参数改成目标画像
+func patchVersion(pairs [][2]string, ver v2Ver) [][2]string {
+	out := make([][2]string, len(pairs))
+	copy(out, pairs)
+	for i := range out {
+		switch out[i][0] {
+		case "version_name", "app_version_minor":
+			out[i][1] = ver.Name
+		case "version_code", "manifest_version_code", "update_version_code", "pv_player":
+			out[i][1] = ver.Code
+		}
+	}
+	return out
+}
+
 func v2Send(base, path string, device *Device, extra [][2]string, body []byte, timeout uint64) (*fcutil.Resp, error) {
-	signed := appsign.Sign(contentPairs(device, extra), device.DeviceID, V2VersionName, body)
+	return v2SendAs(base, path, device, extra, body, timeout, v2Default)
+}
+
+// v2SendAs 同 v2Send，但可以指定客户端画像（默认 v2Default）
+func v2SendAs(base, path string, device *Device, extra [][2]string, body []byte, timeout uint64, ver v2Ver) (*fcutil.Resp, error) {
+	pairs := patchVersion(contentPairs(device, extra), ver)
+	signed := appsign.Sign(pairs, device.DeviceID, ver.Name, body)
 	url := base + path + "?" + signed.Query
 	now := nowMs()
 	req := fcutil.Get(url).
-		Header("User-Agent", V2UA).
+		Header("User-Agent", uaFor(ver.Code)).
 		Header("x-ss-dp", AID).
 		Header("lc", "101").
 		Header("Cookie", "store-region=; store-region-src=; install_id="+device.InstallID+"; ttreq=").

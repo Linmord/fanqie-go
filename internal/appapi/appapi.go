@@ -737,7 +737,8 @@ func (a *AppApi) audioCall(path string, extra [][2]string) (any, error) {
 				return nil, err
 			}
 		}
-		res, err := v2Send(APP_BASE, path, &rd.Device, extra, nil, 15)
+		// 听书接口用 7.0.1 画像：6.1.7 拿不到升级版多角色音色
+		res, err := v2SendAs(APP_BASE, path, &rd.Device, extra, nil, 15, v2Audio)
 		if err != nil {
 			return nil, err
 		}
