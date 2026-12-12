@@ -6,6 +6,9 @@
 // 因此复用 dramavid.KeyHex；解密交给 ffmpeg 的 -decryption_key。
 //
 // 浏览器对「MP4 里的 Opus」支持不稳定，所以统一转成 AAC/M4A 再喂 <audio>。
+//
+// 下载这步交给 ffmpeg：CDN 按 TLS 指纹挑客户端，Go 的 net/http 在部分节点
+// （v6-fq-tts）直接 403，而 ffmpeg 链接的 TLS 后端能过。Go 下载只作兜底。
 package audiodrm
 
 import (
@@ -27,6 +30,9 @@ import (
 // Dir 成品（解密 + 转码后的 m4a）落盘目录。
 func Dir() string { return filepath.Join(fcutil.DataDir(), "audio") }
 
+// audioUA 是 CDN 认的客户端 UA，下载和 ffmpeg 拉流都用它。
+const audioUA = "com.dragon.read/70132 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001)"
+
 var safe = regexp.MustCompile(`^[0-9A-Za-z_-]{1,40}$`)
 
 // ValidID 章节 id / 音色 id 只允许这些字符，防止拼路径时被塞东西。
@@ -36,6 +42,9 @@ func ValidID(id string) bool { return safe.MatchString(strings.TrimSpace(id)) }
 func PathOf(itemID, toneID string) string {
 	return filepath.Join(Dir(), itemID+"-"+toneID+".m4a")
 }
+
+// audioMinBytes 缓存有效性下限：截断的半章也比这大，真正的空文件不会。
+const audioMinBytes = 1 << 20
 
 // Cached 报成品是否已在本地。文件必须存在且够大——ffmpeg 对截断的输入
 // 不报错照样出半个文件，只查存在性会把坏缓存当好的。
@@ -64,7 +73,7 @@ var (
 	calls = map[string]*call{}
 )
 
-// audioClient 只走 HTTP/1.1：CDN 在 h2 上会直接断连。
+// audioClient 只走 HTTP/1.1：CDN 在 h2 上会直接断连。兜底下载用。
 var audioClient = &http.Client{
 	Transport: &http.Transport{
 		ForceAttemptHTTP2:     false,
@@ -74,15 +83,9 @@ var audioClient = &http.Client{
 	},
 }
 
-// audioMinBytes 缓存有效性下限：截断的半章也比这大，真正的空文件不会。
-// Cached 用它挡「上次下载失败留下的半个文件」。
-const audioMinBytes = 1 << 20
-
-// 日志文件与写锁：音频预热/转码在后台并发跑，都往同一个文件追加。
-var (
-	logMu    sync.Mutex
-	audioLog = filepath.Join(fcutil.DataDir(), "audio.log")
-)
+// 日志写锁。audio.log 路径在 appendLog 里惰性算——包级变量会在
+// fcutil.InitRoot 之前求值，算成临时目录，桌面壳里就找不到日志了。
+var logMu sync.Mutex
 
 // Log 追加一行到 audio.log，供各层在音频准备失败时落盘，
 // 桌面壳看不到 stderr，落盘才能事后定位。
@@ -90,13 +93,13 @@ func Log(format string, args ...any) {
 	appendLog(format, args...)
 }
 
-// appendLog 把一行日志追加到 audio.log，同时保留给调用方的 logf。
-// 桌面壳是 windowsgui，stderr 看不到，落盘才能事后定位失败原因。
+// appendLog 把一行日志追加到 <数据目录>/audio.log。
 func appendLog(format string, args ...any) {
 	line := fmt.Sprintf(format, args...)
 	logMu.Lock()
 	defer logMu.Unlock()
-	f, err := os.OpenFile(audioLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	path := filepath.Join(fcutil.DataDir(), "audio.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return
 	}
@@ -152,19 +155,88 @@ func doPrepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, .
 	if err := os.MkdirAll(Dir(), 0o755); err != nil {
 		return "", err
 	}
-	encPath := filepath.Join(Dir(), itemID+"-"+toneID+".enc.mp4")
-	// ffmpeg 靠扩展名认容器，临时文件也必须以 .m4a 结尾
+	// ffmpeg 靠扩展名认容器，临时文件必须以 .m4a 结尾
 	tmp := filepath.Join(Dir(), itemID+"-"+toneID+".tmp.m4a")
 	start := time.Now()
-	// CDN 偶发中途断流；io.Copy 不报错只说明连接关了，长度对不上才算数。
-	// 先拿 moov 里的真实大小，下载完校验，失败重试，最多 3 次。
+	// 源时长从 moov 明文读，用来判断流式拉取有没有被截断；读不到就跳过该校验。
+	srcDur := probeDuration(srcURL)
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		out, ferr := runFFmpegDecrypt(ff, key, srcURL, tmp)
+		if ferr != nil {
+			lastErr = fmt.Errorf("ffmpeg 拉流转码失败：%v：%s", ferr, tail(out, 200))
+			logf("音频 %s/%s %s(第 %d 次)", itemID, toneID, lastErr.Error(), attempt)
+			os.Remove(tmp)
+			// ffmpeg 不支持该 https 协议时退回 Go 下载 + 本地解密（部分节点放行）
+			if strings.Contains(out, "Protocol not found") || strings.Contains(out, "https: Protocol") {
+				if perr := prepareViaDownload(itemID, toneID, srcURL, key, tmp, logf); perr == nil {
+					lastErr = nil
+					break
+				} else {
+					lastErr = perr
+					logf("音频 %s/%s 兜底下载也失败：%v", itemID, toneID, perr)
+				}
+			}
+			if attempt < 3 {
+				time.Sleep(time.Duration(attempt) * 2 * time.Second)
+			}
+			continue
+		}
+		// 完整性：成品时长不能明显短于源（流被截断时 ffmpeg 偶尔也 exit 0）
+		if got := probeDuration(tmp); srcDur > 0 && got > 0 && got < srcDur*0.9 {
+			lastErr = fmt.Errorf("转码不完整 %.1f/%.1f 秒", got, srcDur)
+			logf("音频 %s/%s %s(第 %d 次)", itemID, toneID, lastErr.Error(), attempt)
+			os.Remove(tmp)
+			if attempt < 3 {
+				time.Sleep(time.Duration(attempt) * 2 * time.Second)
+			}
+			continue
+		}
+		lastErr = nil
+		break
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	if err := os.Rename(tmp, PathOf(itemID, toneID)); err != nil {
+		return "", err
+	}
+	logf("音频 %s/%s 解密转码完成，用时 %s", itemID, toneID, time.Since(start).Round(time.Millisecond))
+	return PathOf(itemID, toneID), nil
+}
+
+// runFFmpegDecrypt 让 ffmpeg 直接从 URL 拉流、解密、转 AAC 写到 out。
+// ffmpeg 的 TLS 后端能过 CDN 的指纹检查，这是绕开 Go 403 的关键。
+func runFFmpegDecrypt(ff, key, url, out string) (string, error) {
+	args := []string{
+		"-y", "-v", "error",
+		"-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+		"-user_agent", audioUA,
+		"-decryption_key", key,
+		"-i", url,
+		"-vn", "-c:a", "aac", "-b:a", "128k",
+		"-movflags", "+faststart",
+		out,
+	}
+	o, err := exec.Command(ff, args...).CombinedOutput()
+	return string(o), err
+}
+
+// prepareViaDownload 是兜底：Go http.Client 下载密文到本地，再 ffmpeg 解密转码。
+// 只在 ffmpeg 拉流明确不支持该协议时才用（Go 下载对 v6 节点会被 403）。
+func prepareViaDownload(itemID, toneID, srcURL, key, tmp string, logf func(string, ...any)) error {
+	ff, err := dramavid.FindFFmpeg()
+	if err != nil {
+		return err
+	}
+	encPath := filepath.Join(Dir(), itemID+"-"+toneID+".enc.mp4")
 	var expected int64
 	for attempt := 1; attempt <= 3; attempt++ {
-		err := download(srcURL, encPath)
-		if err != nil {
-			logf("音频 %s/%s 下载失败(第 %d 次)：%v", itemID, toneID, attempt, err)
+		if derr := download(srcURL, encPath); derr != nil {
+			logf("音频 %s/%s 兜底下载失败(第 %d 次)：%v", itemID, toneID, attempt, derr)
 			if attempt == 3 {
-				return "", fmt.Errorf("下载音频失败(重试 3 次)：%w", err)
+				os.Remove(encPath)
+				return fmt.Errorf("下载音频失败(重试 3 次)：%w", derr)
 			}
 			time.Sleep(time.Duration(attempt) * 2 * time.Second)
 			continue
@@ -174,9 +246,10 @@ func doPrepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, .
 			expected = probeSize(encPath)
 		}
 		if expected > 0 && st.Size() < expected {
-			logf("音频 %s/%s 下载不完整 %d/%d 字节(第 %d 次)", itemID, toneID, st.Size(), expected, attempt)
+			logf("音频 %s/%s 兜底下载不完整 %d/%d 字节(第 %d 次)", itemID, toneID, st.Size(), expected, attempt)
 			if attempt == 3 {
-				return "", fmt.Errorf("下载音频不完整(重试 3 次)：%d/%d 字节", st.Size(), expected)
+				os.Remove(encPath)
+				return fmt.Errorf("下载音频不完整(重试 3 次)：%d/%d 字节", st.Size(), expected)
 			}
 			time.Sleep(time.Duration(attempt) * 2 * time.Second)
 			continue
@@ -191,17 +264,13 @@ func doPrepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, .
 		"-movflags", "+faststart",
 		tmp,
 	}
-	if out, err := exec.Command(ff, args...).CombinedOutput(); err != nil {
-		os.Remove(tmp)
-		os.Remove(encPath)
-		return "", fmt.Errorf("解密转码失败: %v：%s", err, tail(string(out), 300))
-	}
+	out, err := exec.Command(ff, args...).CombinedOutput()
 	os.Remove(encPath)
-	if err := os.Rename(tmp, PathOf(itemID, toneID)); err != nil {
-		return "", err
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("解密转码失败: %v：%s", err, tail(string(out), 300))
 	}
-	logf("音频 %s/%s 解密转码完成，用时 %s", itemID, toneID, time.Since(start).Round(time.Millisecond))
-	return PathOf(itemID, toneID), nil
+	return nil
 }
 
 func download(url, path string) error {
@@ -210,7 +279,7 @@ func download(url, path string) error {
 		return err
 	}
 	// CDN 会看 UA；App 的 UA 最稳
-	req.Header.Set("User-Agent", "com.dragon.read/70132 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001)")
+	req.Header.Set("User-Agent", audioUA)
 	res, err := audioClient.Do(req)
 	if err != nil {
 		return err
@@ -238,14 +307,13 @@ func tail(s string, n int) string {
 	return "…" + s[len(s)-n:]
 }
 
-// probeSize 从密文 MP4 的 moov 里读真实大小（stbl/co64 之后通常还有 mdat 声明，
-// 但最稳的是 ffprobe format=size；没有 ffprobe 就返回 0，表示不做长度校验）。
+// probeSize 读本地密文 MP4 的真实大小（兜底下载校验用）；没有 ffprobe 返回 0。
 func probeSize(path string) int64 {
-	ff, err := dramavid.FindFFprobe()
+	fp, err := dramavid.FindFFprobe()
 	if err != nil {
 		return 0
 	}
-	out, err := exec.Command(ff, "-v", "error", "-show_entries", "format=size",
+	out, err := exec.Command(fp, "-v", "error", "-show_entries", "format=size",
 		"-of", "default=noprint_wrappers=1:nokey=1", path).Output()
 	if err != nil {
 		return 0
@@ -255,4 +323,24 @@ func probeSize(path string) int64 {
 		return 0
 	}
 	return n
+}
+
+// probeDuration 读文件或 URL 的时长（秒）；读不到返回 0，表示不做截断校验。
+func probeDuration(target string) float64 {
+	fp, err := dramavid.FindFFprobe()
+	if err != nil {
+		return 0
+	}
+	out, err := exec.Command(fp, "-v", "error",
+		"-user_agent", audioUA,
+		"-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1", target).Output()
+	if err != nil {
+		return 0
+	}
+	var f float64
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "%f", &f); err != nil {
+		return 0
+	}
+	return f
 }
