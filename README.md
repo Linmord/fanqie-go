@@ -44,11 +44,14 @@ pwsh -File scripts\build-app.ps1          # 产物 dist\fanqie-desktop.exe
 ```
 internal/fcrypto    签名与加密（SM3 / Simon-4-72 / SPECK-64 / AES-CBC / TTEncrypt）
 internal/fcutil     HTTP 链式请求、JS 松散 JSON 语义、路径管理
+internal/appsign    App 新版签名（x-gorgon / x-helios / x-medusa），2026-12 起正文接口只认它
 internal/appapi     App 接口：设备注册 → 密钥交换 → 签名请求 → 正文解密
 internal/webapi     网页端接口：分类、排行、字体混淆解码（详情与目录已移到 appapi）
 internal/chapters   章节内存 + 磁盘缓存与预取
 internal/account    扫码登录、云端书架
-internal/store      书架 / 设置 / 书签的本地 JSON 存储
+internal/store      书架 / 设置 / 书签 / 书架分组的本地 JSON 存储
+internal/fonts      导入字体的清单、落盘与按 id 读取
+internal/dramavid   短剧视频信息解析与本地转码
 internal/service    业务门面：MCP 与 WebSocket 两条适配层共用
 internal/mcpclient  最小 MCP 客户端封装（把 server 当子进程拉起）
 cmd/fanqie-mcp      MCP server（stdio）
@@ -183,7 +186,7 @@ FANQIE_LIVE=1 go test ./cmd/fanqie-server/ -run TestLiveSearch -v   # 真网络�
 {"event":"hello","data":{"version":"0.1.0","methods":["ping","search",...]}}
 ```
 
-方法共 21 个，覆盖原 Rust 前端的全部能力：
+方法覆盖原 Rust 前端的全部能力（`/healthz` 的 `methods` 是当前总数，现为 61）：
 
 | 组 | 方法 |
 |---|---|
@@ -198,7 +201,7 @@ FANQIE_LIVE=1 go test ./cmd/fanqie-server/ -run TestLiveSearch -v   # 真网络�
 
 ### 平替 fanqie-desktop 前端
 
-除了上面这套 snake_case 方法，网关还额外注册了 40 个 camelCase 方法（`cmd/fanqie-server/native.go`），
+除了上面这套 snake_case 方法，网关还额外注册了一批 camelCase 方法（`cmd/fanqie-server/native.go`），
 名字和参数与 `fanqie-desktop/src/services/native.ts` 的 Tauri 命令一一对应，
 返回形状也按前端需要的整形（`chapters` 回裸数组、`chapterContent` 回 `{content,fontCss,paraIdx}`、
 `search` 回 `{books,total,hasMore}`、`getCloudShelf` 回按最近阅读倒序的 `BookshelfItem[]` 并补全作者）。
@@ -324,6 +327,26 @@ GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=196
 `history()` = `read_history`（全量，含书封页）∪ 云书架（没打开过的）∪ progress（只补章节）。
 条目额外带 `readAt`（最近阅读时间）与 `readSource`（从哪儿点进去的）。
 实测一个 500+ 本的账号：507 本历史、其中 325 本只有「书封页」。
+
+## App 新版签名（2026-12 起）
+
+正文接口从 2026-12-11 起只认新版签名 `x-gorgon` / `x-helios` / `x-medusa`（`x-argus`、`x-ladon` 退化成时间戳），
+旧签名（`fcrypto.SignRequest`）请求 `reader/full/v` 只拿到 200 空包；设备也要按新画像在
+`log5-applog-lq.fqnovel.com` 注册，旧画像注册的设备同样是空包。实现见 `internal/appsign`，
+逐字节移植自[上游 Rust 实现](https://github.com/MoYiC6/fanqie-desktop/pull/16)，8 组向量单测覆盖 branch 0 / 2。
+
+移植时踩的三个 Go 与 Rust 语义差，改之前先看：
+
+- `rotate_left(x, n)` 不是 `x << n`：少了右移那半，`md5_v3_step` 整章签名都会错
+- Go 的 `&` 优先级高于 `^`：`(a ^ b) & c ^ d` 照抄 Rust 会变成 `(a ^ (b & c)) ^ d`
+- Rust 的 `Vec::rotate_right(1)` 被译成左移，`mix_rounds` 的结果全偏
+
+正文现在走单章接口 `/reader/full/v`（`batch_full` 对所有设备返回 code 110），间隔 1 秒；
+`compress_status=1` 的响应要先解 gzip 再解 AES。
+
+判断正文是否被截断只看 `<p>` 与 `</p>` 是否配对——一部分书的 App 正文是
+`<header></header><article>…</article><footer></footer>` 的片段形态，拿 `</html>` 当判据会把好章节整章作废，
+退回网页只剩约 150 字预览，表现就是「某章只有开头、点重新加载也没用」。
 
 ## 详情与目录：走 App 签名通道
 
