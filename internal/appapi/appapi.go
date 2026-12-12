@@ -798,10 +798,16 @@ func (a *AppApi) AudioTones(bookID string) (any, error) {
 		if !fcutil.Truthy(at(t, "id")) {
 			continue
 		}
-		// 多角色音色官方只叫"升级版"之类，单独看不出是什么，补上说明
+		// 多角色音色官方只叫"升级版"之类，单独看不出是什么，按 App 的写法拼全：
+		// badge=多角色、title=升级版、description=自然流畅 → 「升级版（自然流畅）多角色」
 		var title string
 		if fcutil.Truthy(at(t, "is_multi_tone")) {
-			title = fcutil.StrOf(at(t, "title")) + "（多角色）"
+			base := fcutil.StrOf(at(t, "title"))
+			if desc := fcutil.StrOf(at(t, "description")); desc != "" {
+				title = fmt.Sprintf("%s（%s）多角色", base, desc)
+			} else {
+				title = base + "（多角色）"
+			}
 		} else if fcutil.Truthy(at(t, "title")) {
 			title = fcutil.StrOf(at(t, "title"))
 		} else {
