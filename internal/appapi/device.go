@@ -29,14 +29,14 @@ import (
 // New-profile device constants; the signature embeds the version, so changing
 // them requires updating both sides together (matches upstream appsign/device).
 const (
-	V2VersionName  = "6.1.7.32"
-	V2VersionCode  = 61732
-	V2Channel      = "xiaomi_1967_64"
-	V2Brand        = "Xiaomi"
-	V2Model        = "23127PN0CC"
-	V2OSVersion    = "14"
-	V2OSAPI        = 34
-	V2UA           = "com.dragon.read/61732 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
+	V2VersionName = "6.1.7.32"
+	V2VersionCode = 61732
+	V2Channel     = "xiaomi_1967_64"
+	V2Brand       = "Xiaomi"
+	V2Model       = "23127PN0CC"
+	V2OSVersion   = "14"
+	V2OSAPI       = 34
+	V2UA          = "com.dragon.read/61732 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
 )
 
 // randHex k random lowercase hex chars (matches appapi.rs rand_hex)
@@ -62,51 +62,51 @@ func uuid() string {
 func nowMs() uint64 { return uint64(time.Now().UnixMilli()) }
 
 type registerOaid struct {
-	ReqID         string `json:"req_id"`
-	HwIDVersion   string `json:"hw_id_version_code"`
-	TakeMs        string `json:"take_ms"`
+	ReqID          string `json:"req_id"`
+	HwIDVersion    string `json:"hw_id_version_code"`
+	TakeMs         string `json:"take_ms"`
 	IsTrackLimited string `json:"is_track_limited"`
-	QueryTimes    string `json:"query_times"`
-	ID            string `json:"id"`
-	Time          string `json:"time"`
+	QueryTimes     string `json:"query_times"`
+	ID             string `json:"id"`
+	Time           string `json:"time"`
 }
 
 type registerHeader struct {
-	DisplayName          string        `json:"display_name"`
-	Aid                 int           `json:"aid"`
-	Channel             string        `json:"channel"`
-	Package             string        `json:"package"`
-	AppVersion          string        `json:"app_version"`
-	VersionCode         int           `json:"version_code"`
-	UpdateVersionCode   int           `json:"update_version_code"`
-	ManifestVersionCode int           `json:"manifest_version_code"`
-	Os                  string        `json:"os"`
-	OsVersion           string        `json:"os_version"`
-	OsAPI               int           `json:"os_api"`
-	DeviceModel         string        `json:"device_model"`
-	DeviceBrand         string        `json:"device_brand"`
-	DeviceManufacturer  string        `json:"device_manufacturer"`
-	CpuAbi              string        `json:"cpu_abi"`
-	Language            string        `json:"language"`
-	Timezone            int           `json:"timezone"`
-	Access              string        `json:"access"`
-	Region              string        `json:"region"`
-	TzName              string        `json:"tz_name"`
-	TzOffset            int           `json:"tz_offset"`
-	Cdid                string        `json:"cdid"`
-	Openudid            string        `json:"openudid"`
-	Clientudid          string        `json:"clientudid"`
-	Ipv6List            []any         `json:"ipv6_list"`
-	SimSerialNumber     []any         `json:"sim_serial_number"`
-	Oaid                registerOaid  `json:"oaid"`
-	OaidMaySupport      bool          `json:"oaid_may_support"`
-	ReqID               string        `json:"req_id"`
-	DevicePlatform      string        `json:"device_platform"`
-	GuestMode           int           `json:"guest_mode"`
-	IsSystemApp         int           `json:"is_system_app"`
-	SdkFlavor           string        `json:"sdk_flavor"`
-	DeviceID            string        `json:"device_id"`
-	InstallID           string        `json:"install_id"`
+	DisplayName         string       `json:"display_name"`
+	Aid                 int          `json:"aid"`
+	Channel             string       `json:"channel"`
+	Package             string       `json:"package"`
+	AppVersion          string       `json:"app_version"`
+	VersionCode         int          `json:"version_code"`
+	UpdateVersionCode   int          `json:"update_version_code"`
+	ManifestVersionCode int          `json:"manifest_version_code"`
+	Os                  string       `json:"os"`
+	OsVersion           string       `json:"os_version"`
+	OsAPI               int          `json:"os_api"`
+	DeviceModel         string       `json:"device_model"`
+	DeviceBrand         string       `json:"device_brand"`
+	DeviceManufacturer  string       `json:"device_manufacturer"`
+	CpuAbi              string       `json:"cpu_abi"`
+	Language            string       `json:"language"`
+	Timezone            int          `json:"timezone"`
+	Access              string       `json:"access"`
+	Region              string       `json:"region"`
+	TzName              string       `json:"tz_name"`
+	TzOffset            int          `json:"tz_offset"`
+	Cdid                string       `json:"cdid"`
+	Openudid            string       `json:"openudid"`
+	Clientudid          string       `json:"clientudid"`
+	Ipv6List            []any        `json:"ipv6_list"`
+	SimSerialNumber     []any        `json:"sim_serial_number"`
+	Oaid                registerOaid `json:"oaid"`
+	OaidMaySupport      bool         `json:"oaid_may_support"`
+	ReqID               string       `json:"req_id"`
+	DevicePlatform      string       `json:"device_platform"`
+	GuestMode           int          `json:"guest_mode"`
+	IsSystemApp         int          `json:"is_system_app"`
+	SdkFlavor           string       `json:"sdk_flavor"`
+	DeviceID            string       `json:"device_id"`
+	InstallID           string       `json:"install_id"`
 }
 
 type registerBody struct {
@@ -319,6 +319,7 @@ func registerKey(st *appState) error {
 	st.keyVersion = at(dataObj, "keyver")
 	return nil
 }
+
 // contentPairs new-signature common query params; order participates in the signature
 func contentPairs(device *Device, extra [][2]string) [][2]string {
 	pairs := [][2]string{
@@ -387,6 +388,7 @@ func v2Send(base, path string, device *Device, extra [][2]string, body []byte, t
 	}
 	return req.Send()
 }
+
 // buildQuery common query params; extra overrides same-named keys in place
 func buildQuery(device Device, extra [][2]string) string {
 	deviceType := device.DeviceType
