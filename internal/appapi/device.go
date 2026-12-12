@@ -1,4 +1,4 @@
-﻿package appapi
+package appapi
 
 // Device registration and key exchange, persisted to device.json.
 // Ported from fanqie-desktop appapi.rs (Rust) device section.
