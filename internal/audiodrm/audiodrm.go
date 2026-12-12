@@ -1,0 +1,173 @@
+// Package audiodrm 处理听书音频的下载与解密。
+//
+// 番茄 TTS 的音频是 MP4 容器 + Opus 音轨 + CENC-AES-CTR 加密：moov 是明文
+// （所以 ffprobe 能读出 codec 和时长），mdat 里的样本是密文，直接播就是满幅噪声。
+// 密钥材料在接口的 encryption_key 里，推导算法与短剧的 spade_a 完全相同，
+// 因此复用 dramavid.KeyHex；解密交给 ffmpeg 的 -decryption_key。
+//
+// 浏览器对「MP4 里的 Opus」支持不稳定，所以统一转成 AAC/M4A 再喂 <audio>。
+package audiodrm
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"fanqie-go/internal/dramavid"
+	"fanqie-go/internal/fcutil"
+)
+
+// Dir 成品（解密 + 转码后的 m4a）落盘目录。
+func Dir() string { return filepath.Join(fcutil.DataDir(), "audio") }
+
+var safe = regexp.MustCompile(`^[0-9A-Za-z_-]{1,40}$`)
+
+// ValidID 章节 id / 音色 id 只允许这些字符，防止拼路径时被塞东西。
+func ValidID(id string) bool { return safe.MatchString(strings.TrimSpace(id)) }
+
+// PathOf 某一章某一音色的成品路径。
+func PathOf(itemID, toneID string) string {
+	return filepath.Join(Dir(), itemID+"-"+toneID+".m4a")
+}
+
+// Cached 报成品是否已在本地。
+func Cached(itemID, toneID string) (string, bool) {
+	p := PathOf(itemID, toneID)
+	st, err := os.Stat(p)
+	if err != nil || st.Size() < 1024 {
+		return "", false
+	}
+	return p, true
+}
+
+// 同一章并发请求只转一份。
+type call struct {
+	wg   sync.WaitGroup
+	path string
+	err  error
+}
+
+var (
+	mu    sync.Mutex
+	calls = map[string]*call{}
+)
+
+// audioClient 只走 HTTP/1.1：CDN 在 h2 上会直接断连。
+var audioClient = &http.Client{
+	Transport: &http.Transport{
+		ForceAttemptHTTP2:     false,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+	},
+}
+
+// Prepare 确保成品在本地，返回路径。首次要下载 + 转码，9 分钟音频实测十几秒。
+func Prepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, ...any)) (string, error) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	if p, ok := Cached(itemID, toneID); ok {
+		return p, nil
+	}
+	mu.Lock()
+	if c, ok := calls[itemID+"/"+toneID]; ok {
+		mu.Unlock()
+		c.wg.Wait()
+		return c.path, c.err
+	}
+	c := &call{}
+	c.wg.Add(1)
+	calls[itemID+"/"+toneID] = c
+	mu.Unlock()
+
+	c.path, c.err = doPrepare(itemID, toneID, srcURL, encryptionKey, logf)
+
+	mu.Lock()
+	delete(calls, itemID+"/"+toneID)
+	mu.Unlock()
+	c.wg.Done()
+	return c.path, c.err
+}
+
+func doPrepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, ...any)) (string, error) {
+	key, err := dramavid.KeyHex(encryptionKey)
+	if err != nil {
+		return "", fmt.Errorf("推导音频密钥失败: %w", err)
+	}
+	ff, err := dramavid.FindFFmpeg()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(Dir(), 0o755); err != nil {
+		return "", err
+	}
+	enc := filepath.Join(Dir(), itemID+"-"+toneID+".enc.mp4")
+	// ffmpeg 靠扩展名认容器，临时文件也必须以 .m4a 结尾
+	tmp := filepath.Join(Dir(), itemID+"-"+toneID+".tmp.m4a")
+	start := time.Now()
+	if err := download(srcURL, enc); err != nil {
+		os.Remove(enc)
+		return "", fmt.Errorf("下载音频失败: %w", err)
+	}
+	args := []string{
+		"-y", "-v", "error",
+		"-decryption_key", key,
+		"-i", enc,
+		"-vn", "-c:a", "aac", "-b:a", "128k",
+		"-movflags", "+faststart",
+		tmp,
+	}
+	if out, err := exec.Command(ff, args...).CombinedOutput(); err != nil {
+		os.Remove(tmp)
+		os.Remove(enc)
+		return "", fmt.Errorf("解密转码失败: %v：%s", err, tail(string(out), 300))
+	}
+	os.Remove(enc)
+	if err := os.Rename(tmp, PathOf(itemID, toneID)); err != nil {
+		return "", err
+	}
+	logf("音频 %s/%s 解密转码完成，用时 %s", itemID, toneID, time.Since(start).Round(time.Millisecond))
+	return PathOf(itemID, toneID), nil
+}
+
+func download(url, path string) error {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return err
+	}
+	// CDN 会看 UA；App 的 UA 最稳
+	req.Header.Set("User-Agent", "com.dragon.read/70132 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001)")
+	res, err := audioClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 && res.StatusCode != 206 {
+		return fmt.Errorf("源站返回 HTTP %d", res.StatusCode)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := io.Copy(f, res.Body); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func tail(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	return "…" + s[len(s)-n:]
+}

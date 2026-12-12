@@ -14,6 +14,7 @@ import (
 
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/appapi"
+	"fanqie-go/internal/audiodrm"
 	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/store"
@@ -578,11 +579,47 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("取音频地址失败: %w", err)
 	}
-	// 前端直接播 CDN 会被 TLS 指纹挡掉（实测 Chromium 也连不上），统一走网关代理
-	if m, ok := v.(map[string]any); ok {
+	m, _ := v.(map[string]any)
+	if m != nil {
+		// 音频 CDN 挑 TLS 指纹，而且 mdat 是 CENC 密文，浏览器拿到也播不了。
+		// 统一走网关的 /audio/ 代理：那边负责下载、解密、转 AAC。
 		m["proxyUrl"] = "/audio/" + strings.TrimSpace(itemID) + "?tone=" + strings.TrimSpace(toneID)
+		key, _ := m["encryptionKey"].(string)
+		delete(m, "encryptionKey")
+		// 前端拿到地址马上就要播，先转好，请求过来时多半直接命中成品
+		if src, _ := m["url"].(string); src != "" && key != "" {
+			go func(id, tone, u, k string) {
+				if _, perr := audiodrm.Prepare(id, tone, u, k, log.Printf); perr != nil {
+					log.Printf("音频预热 %s/%s 失败：%v", id, tone, perr)
+				}
+			}(strings.TrimSpace(itemID), strings.TrimSpace(toneID), src, key)
+		}
 	}
 	return v, nil
+}
+
+// PrepareAudio 确保某一章某一音色的成品（解密 + 转 AAC）在本地，返回文件路径。
+// 供网关 /audio/ 代理调用；首次要等下载 + 转码，之后直接命中缓存。
+func (s *Service) PrepareAudio(itemID, toneID string) (string, error) {
+	id := strings.TrimSpace(itemID)
+	tone := strings.TrimSpace(toneID)
+	if id == "" || tone == "" {
+		return "", errors.New("item_id 与 tone_id 都不能为空")
+	}
+	if p, ok := audiodrm.Cached(id, tone); ok {
+		return p, nil
+	}
+	v, err := s.api.AudioPlayInfo(id, tone)
+	if err != nil {
+		return "", fmt.Errorf("取音频地址失败: %w", err)
+	}
+	m, _ := v.(map[string]any)
+	src, _ := m["url"].(string)
+	key, _ := m["encryptionKey"].(string)
+	if src == "" {
+		return "", errors.New("这一章没有音频地址")
+	}
+	return audiodrm.Prepare(id, tone, src, key, log.Printf)
 }
 
 // AudioTimeline 取逐段朗读时间轴：[{start, end, para}]，单位毫秒，para 对应段落的 idx。

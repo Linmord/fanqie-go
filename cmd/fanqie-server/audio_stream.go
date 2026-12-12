@@ -1,84 +1,65 @@
 package main
 
-// audio_stream.go 代理番茄 TTS 音频。
+// audio_stream.go 把听书音频转给前端。
 //
-// 直接让 <audio> 去拉 CDN 是不行的：那个域名对 TLS 指纹挑得很严，
-// 实测 Go 默认的 HTTP/2、Windows curl、Edge 的 Chromium 全被断连，
-// 只有 openssl 那样的 ClientHello 能过。所以由网关下载、再喂给前端。
+// 两件事必须网关来做：
+//  1. CDN 挑 TLS 指纹——Go 默认的 HTTP/2、Windows curl、Edge 的 Chromium 都会被断连，
+//     只有 HTTP/1.1 加特定 ClientHello 能过；
+//  2. 音频本身是 CENC-AES-CTR 密文（moov 明文、mdat 密文），直接播是满幅噪声，
+//     而且「MP4 里的 Opus」浏览器支持也不稳，所以统一解密后转成 AAC/M4A。
 //
-// 下载本身是普通 HTTP 响应：body 就是标准 MP4（ftypisom / moov / mvhd），
-// 接口上的 is_encrypt 只是标记，没有逐样本加密。
+// 成品落在 <数据目录>/audio/ 下，第二次起直接发文件（ServeContent 自带 Range）。
 
 import (
-	"io"
 	"log"
 	"net/http"
+	"os"
 	"strings"
-	"time"
 )
-
-// audioClient 只走 HTTP/1.1：CDN 在 h2 上会直接断，Range 需要原样透传。
-var audioClient = &http.Client{
-	Transport: &http.Transport{
-		ForceAttemptHTTP2:     false,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 25 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
-	},
-}
 
 func (g *gateway) handleAudioStream() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		itemID := strings.TrimPrefix(r.URL.Path, "/audio/")
+		itemID = strings.TrimSuffix(strings.TrimSpace(itemID), ".m4a")
 		itemID = strings.TrimSuffix(strings.TrimSpace(itemID), ".mp4")
-		tone := r.URL.Query().Get("tone")
-		if itemID == "" || tone == "" {
-			http.Error(w, "缺少 item 或 tone", http.StatusBadRequest)
+		tone := strings.TrimSpace(r.URL.Query().Get("tone"))
+		if !audioIDValid(itemID) || !audioIDValid(tone) {
+			http.Error(w, "章节或音色 id 不合法", http.StatusBadRequest)
 			return
 		}
-		v, err := g.svc.AudioPlay(itemID, tone)
+		path, err := g.svc.PrepareAudio(itemID, tone)
 		if err != nil {
-			log.Printf("音频 %s/%s 取地址失败: %v", itemID, tone, err)
-			http.Error(w, "取音频地址失败："+err.Error(), http.StatusBadGateway)
+			log.Printf("音频 %s/%s 准备失败: %v", itemID, tone, err)
+			http.Error(w, "音频取不到："+err.Error(), http.StatusBadGateway)
 			return
 		}
-		m, _ := v.(map[string]any)
-		src, _ := m["url"].(string)
-		if src == "" {
-			http.Error(w, "这一章没有音频地址", http.StatusBadGateway)
-			return
-		}
-		req, err := http.NewRequestWithContext(r.Context(), "GET", src, nil)
+		f, err := os.Open(path)
 		if err != nil {
-			http.Error(w, "音频地址不合法", http.StatusBadGateway)
+			http.Error(w, "音频文件打不开", http.StatusInternalServerError)
 			return
 		}
-		if hv := r.Header.Get("Range"); hv != "" {
-			req.Header.Set("Range", hv)
-		}
-		if hv := r.Header.Get("If-Range"); hv != "" {
-			req.Header.Set("If-Range", hv)
-		}
-		req.Header.Set("User-Agent", "com.dragon.read/70132 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001)")
-		res, err := audioClient.Do(req)
+		defer f.Close()
+		st, err := f.Stat()
 		if err != nil {
-			log.Printf("音频 %s/%s 源站连接失败: %v", itemID, tone, err)
-			http.Error(w, "音频源连接失败："+err.Error(), http.StatusBadGateway)
+			http.Error(w, "音频文件读不了", http.StatusInternalServerError)
 			return
 		}
-		defer res.Body.Close()
-		for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Content-MD5", "Last-Modified"} {
-			if hv := res.Header.Get(h); hv != "" {
-				w.Header().Set(h, hv)
-			}
-		}
-		if w.Header().Get("Content-Type") == "" {
-			w.Header().Set("Content-Type", "audio/mp4")
-		}
-		w.Header().Set("Cache-Control", "private, max-age=3600")
-		w.WriteHeader(res.StatusCode)
-		if _, err := io.Copy(w, res.Body); err != nil {
-			log.Printf("音频 %s/%s 转发中断: %v", itemID, tone, err)
-		}
+		w.Header().Set("Content-Type", "audio/mp4")
+		w.Header().Set("Cache-Control", "private, max-age=86400")
+		http.ServeContent(w, r, st.Name(), st.ModTime(), f)
 	}
+}
+
+// audioIDValid 章节 id 与音色 id 都是数字/短横线，挡掉路径穿越
+func audioIDValid(s string) bool {
+	if s == "" || len(s) > 40 {
+		return false
+	}
+	for _, c := range s {
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }

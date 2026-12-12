@@ -841,6 +841,8 @@ func (a *AppApi) AudioPlayInfo(itemID, toneID string) (any, error) {
 		"url":       fcutil.StrOf(at(info, "main_url")),
 		"backupUrl": fcutil.StrOf(at(info, "backup_url")),
 		"encrypted": fcutil.Truthy(at(info, "is_encrypt")),
+		// CENC 密钥材料，只在网关内部用于解密；service 层返回给前端前会剥掉
+		"encryptionKey": fcutil.StrOf(at(info, "encryption_key")),
 	}, nil
 }
 
