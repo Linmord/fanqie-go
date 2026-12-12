@@ -37,11 +37,16 @@ func PathOf(itemID, toneID string) string {
 	return filepath.Join(Dir(), itemID+"-"+toneID+".m4a")
 }
 
-// Cached 报成品是否已在本地。
+// Cached 报成品是否已在本地。文件必须存在且够大——ffmpeg 对截断的输入
+// 不报错照样出半个文件，只查存在性会把坏缓存当好的。
 func Cached(itemID, toneID string) (string, bool) {
 	p := PathOf(itemID, toneID)
 	st, err := os.Stat(p)
-	if err != nil || st.Size() < 1024 {
+	if err != nil || st.Size() < audioMinBytes {
+		// 不够大的多半是上次下载中断的残骸，清掉让这次重下
+		if err == nil {
+			_ = os.Remove(p)
+		}
 		return "", false
 	}
 	return p, true
@@ -68,6 +73,10 @@ var audioClient = &http.Client{
 		IdleConnTimeout:       90 * time.Second,
 	},
 }
+
+// audioMinBytes 缓存有效性下限：截断的半章也比这大，真正的空文件不会。
+// Cached 用它挡「上次下载失败留下的半个文件」。
+const audioMinBytes = 1 << 20
 
 // Prepare 确保成品在本地，返回路径。首次要下载 + 转码，9 分钟音频实测十几秒。
 func Prepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, ...any)) (string, error) {
@@ -109,28 +118,51 @@ func doPrepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, .
 	if err := os.MkdirAll(Dir(), 0o755); err != nil {
 		return "", err
 	}
-	enc := filepath.Join(Dir(), itemID+"-"+toneID+".enc.mp4")
+	encPath := filepath.Join(Dir(), itemID+"-"+toneID+".enc.mp4")
 	// ffmpeg 靠扩展名认容器，临时文件也必须以 .m4a 结尾
 	tmp := filepath.Join(Dir(), itemID+"-"+toneID+".tmp.m4a")
 	start := time.Now()
-	if err := download(srcURL, enc); err != nil {
-		os.Remove(enc)
-		return "", fmt.Errorf("下载音频失败: %w", err)
+	// CDN 偶发中途断流；io.Copy 不报错只说明连接关了，长度对不上才算数。
+	// 先拿 moov 里的真实大小，下载完校验，失败重试，最多 3 次。
+	var expected int64
+	for attempt := 1; attempt <= 3; attempt++ {
+		err := download(srcURL, encPath)
+		if err != nil {
+			logf("音频 %s/%s 下载失败(第 %d 次)：%v", itemID, toneID, attempt, err)
+			if attempt == 3 {
+				return "", fmt.Errorf("下载音频失败(重试 3 次)：%w", err)
+			}
+			time.Sleep(time.Duration(attempt) * 2 * time.Second)
+			continue
+		}
+		st, _ := os.Stat(encPath)
+		if expected == 0 {
+			expected = probeSize(encPath)
+		}
+		if expected > 0 && st.Size() < expected {
+			logf("音频 %s/%s 下载不完整 %d/%d 字节(第 %d 次)", itemID, toneID, st.Size(), expected, attempt)
+			if attempt == 3 {
+				return "", fmt.Errorf("下载音频不完整(重试 3 次)：%d/%d 字节", st.Size(), expected)
+			}
+			time.Sleep(time.Duration(attempt) * 2 * time.Second)
+			continue
+		}
+		break
 	}
 	args := []string{
 		"-y", "-v", "error",
 		"-decryption_key", key,
-		"-i", enc,
+		"-i", encPath,
 		"-vn", "-c:a", "aac", "-b:a", "128k",
 		"-movflags", "+faststart",
 		tmp,
 	}
 	if out, err := exec.Command(ff, args...).CombinedOutput(); err != nil {
 		os.Remove(tmp)
-		os.Remove(enc)
+		os.Remove(encPath)
 		return "", fmt.Errorf("解密转码失败: %v：%s", err, tail(string(out), 300))
 	}
-	os.Remove(enc)
+	os.Remove(encPath)
 	if err := os.Rename(tmp, PathOf(itemID, toneID)); err != nil {
 		return "", err
 	}
@@ -170,4 +202,23 @@ func tail(s string, n int) string {
 		return s
 	}
 	return "…" + s[len(s)-n:]
+}
+
+// probeSize 从密文 MP4 的 moov 里读真实大小（stbl/co64 之后通常还有 mdat 声明，
+// 但最稳的是 ffprobe format=size；没有 ffprobe 就返回 0，表示不做长度校验）。
+func probeSize(path string) int64 {
+	ff, err := dramavid.FindFFprobe()
+	if err != nil {
+		return 0
+	}
+	out, err := exec.Command(ff, "-v", "error", "-show_entries", "format=size",
+		"-of", "default=noprint_wrappers=1:nokey=1", path).Output()
+	if err != nil {
+		return 0
+	}
+	var n int64
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &n); err != nil {
+		return 0
+	}
+	return n
 }

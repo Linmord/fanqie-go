@@ -569,6 +569,41 @@ func FindFFmpeg() (string, error) {
 	return ffPath, ffErr
 }
 
+// FindFFprobe 找 ffprobe，规则同 FindFFmpeg：同目录优先（ffmpeg 旁边基本都有）。
+func FindFFprobe() (string, error) {
+	if ff, err := FindFFmpeg(); err == nil {
+		dir := filepath.Dir(ff)
+		for _, name := range []string{"ffprobe.exe", "ffprobe"} {
+			p := filepath.Join(dir, name)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p, nil
+			}
+		}
+	}
+	if env := strings.TrimSpace(os.Getenv("FANQIE_FFMPEG")); env != "" {
+		dir := filepath.Dir(env)
+		for _, name := range []string{"ffprobe.exe", "ffprobe"} {
+			p := filepath.Join(dir, name)
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p, nil
+			}
+		}
+	}
+	if p, err := exec.LookPath("ffprobe"); err == nil {
+		return p, nil
+	}
+	for _, p := range ffmpegCandidates() {
+		dir := filepath.Dir(p)
+		for _, name := range []string{"ffprobe.exe", "ffprobe"} {
+			q := filepath.Join(dir, name)
+			if st, err := os.Stat(q); err == nil && !st.IsDir() {
+				return q, nil
+			}
+		}
+	}
+	return "", errors.New("找不到 ffprobe（通常和 ffmpeg 在同一目录）")
+}
+
 func tail(s string, n int) string {
 	s = strings.TrimSpace(s)
 	if len(s) <= n {
