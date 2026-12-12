@@ -44,7 +44,13 @@ import (
 	"fanqie-go/internal/service"
 )
 
-const serverVersion = "1.4.0"
+// serverVersion 版本号由构建时注入，源码里不留版本：
+//
+//	go build -ldflags "-X main.serverVersion=1.4.1" ./cmd/fanqie-server
+//
+// CI 用 tag 名注入（v1.4.1 → 1.4.1），本机构建不给就是 dev。
+// 这样发版只需要打 tag，不用再改动代码重新提交。
+var serverVersion = "dev"
 
 // methodFunc 是一个 WS 方法：入参为解好的 params，返回可直接 JSON 化的结果。
 type methodFunc func(map[string]any) (any, error)

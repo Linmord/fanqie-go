@@ -105,7 +105,7 @@ jobs:
             if [ -z "$VERSION" ]; then VERSION="dev"; fi
           fi
           NAME="fanqie-server-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
-          go build -trimpath -ldflags "-s -w" -o "out/${NAME}" ./cmd/fanqie-server
+          go build -trimpath -ldflags "-s -w -X main.serverVersion=${VERSION}" -o "out/${NAME}" ./cmd/fanqie-server
           ls -lh out
 
       - name: 上传产物
@@ -166,7 +166,7 @@ jobs:
             if [ -z "$VERSION" ]; then VERSION="dev"; fi
           fi
           mkdir -p cmd/fanqie-app/bin out
-          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.serverVersion=${VERSION}" \
             -o "cmd/fanqie-app/bin/fanqie-server${{ matrix.ext }}" ./cmd/fanqie-server
           LDFLAGS="-s -w"
           if [ "${{ matrix.goos }}" = "windows" ]; then LDFLAGS="-H windowsgui -s -w"; fi
@@ -243,7 +243,7 @@ jobs:
             if [ -z "$VERSION" ]; then VERSION="dev"; fi
           fi
           mkdir -p cmd/fanqie-app/bin out
-          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.serverVersion=${VERSION}" \
             -o cmd/fanqie-app/bin/fanqie-server ./cmd/fanqie-server
           CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" \
             -o "out/fanqie-desktop-${VERSION}-linux-amd64" ./cmd/fanqie-app
@@ -308,3 +308,25 @@ jobs:
           body_path: .github/public-release-notes.md
           files: artifacts/*
           fail_on_unmatched_files: true
+
+      # version.json 是「检查更新」用的数据文件，里面只有版本号和一句说明。
+      # 发版时自动写回公开仓，免得每次手改一行再提交一次。
+      - name: 同步 version.json 到公开仓库
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          NOTES="$(grep -v '^[[:space:]]*$' .github/public-release-notes.md | sed -n '3,6p' | tr '\n' ' ' | cut -c1-200)"
+          BODY="$(jq -nc --arg v "$VERSION" --arg n "$NOTES" '{version:$v,notes:$n}')"
+          CONTENT="$(printf '%s' "$BODY" | base64 -w0)"
+          SHA="$(gh api "repos/${FRONTEND_REPO}/contents/version.json" --jq .sha 2>/dev/null || true)"
+          if [ -z "$SHA" ]; then
+            echo "公开仓库里没有 version.json，跳过"
+            exit 0
+          fi
+          gh api -X PUT "repos/${FRONTEND_REPO}/contents/version.json" \
+            -f message="chore: version.json 同步到 ${VERSION}" \
+            -f content="$CONTENT" -f sha="$SHA" -f branch=main
+          echo "已同步到 ${VERSION}"

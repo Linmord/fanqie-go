@@ -18,7 +18,7 @@ New-Item -ItemType Directory -Force -Path "cmd\fanqie-app\bin", "dist" | Out-Nul
 
 Write-Host "1/2 编译服务端..."
 $env:CGO_ENABLED = "0"
-go build -trimpath -ldflags "-s -w" -o "cmd\fanqie-app\bin\fanqie-server.exe" .\cmd\fanqie-server
+go build -trimpath -ldflags "-s -w -X main.serverVersion=$Version" -o "cmd\fanqie-app\bin\fanqie-server.exe" .\cmd\fanqie-server
 if ($LASTEXITCODE -ne 0) { throw "服务端编译失败" }
 
 Write-Host "2/2 编译桌面壳..."
