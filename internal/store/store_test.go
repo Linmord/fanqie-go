@@ -85,6 +85,41 @@ func TestStore(t *testing.T) {
 		}
 	})
 
+	t.Run("ShelfGroups", func(t *testing.T) {
+		// 没有文件时：固定形状 { groups: [], books: {} }
+		empty := GetShelfGroups().(map[string]any)
+		if g, ok := empty["groups"].([]any); !ok || len(g) != 0 {
+			t.Fatalf("默认 groups 应为空数组, got %v", empty["groups"])
+		}
+		if b, ok := empty["books"].(map[string]any); !ok || len(b) != 0 {
+			t.Fatalf("默认 books 应为空对象, got %v", empty["books"])
+		}
+		// 保存后原样读回
+		groups := map[string]any{
+			"groups": []any{map[string]any{"id": "g1", "name": "追更"}},
+			"books":  map[string]any{"42": "g1"},
+		}
+		SaveShelfGroups(groups)
+		got := GetShelfGroups().(map[string]any)
+		if len(got["groups"].([]any)) != 1 || fcutil.StrOf(at(got["groups"].([]any)[0], "name")) != "追更" {
+			t.Fatalf("分组读回不符: %v", got)
+		}
+		if got["books"].(map[string]any)["42"] != "g1" {
+			t.Fatalf("分组成员读回不符: %v", got)
+		}
+		// 形状不对的文件要回退成空
+		_ = os.WriteFile(filepath.Join(fcutil.DataDir(), "shelf_groups.json"), []byte(`"weird"`), 0o644)
+		if got := GetShelfGroups().(map[string]any); len(got["groups"].([]any)) != 0 || len(got["books"].(map[string]any)) != 0 {
+			t.Fatalf("非法文件应回退为空, got %v", got)
+		}
+		// groups 不是数组、books 不是对象时同样回退
+		_ = os.WriteFile(filepath.Join(fcutil.DataDir(), "shelf_groups.json"),
+			[]byte(`{"groups": "x", "books": [1,2]}`), 0o644)
+		if got := GetShelfGroups().(map[string]any); len(got["groups"].([]any)) != 0 || len(got["books"].(map[string]any)) != 0 {
+			t.Fatalf("形状不对应回退为空, got %v", got)
+		}
+	})
+
 	t.Run("Settings", func(t *testing.T) {
 		s := GetSettings().(map[string]any)
 		defaults := map[string]string{

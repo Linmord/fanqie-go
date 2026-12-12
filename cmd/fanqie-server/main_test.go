@@ -111,6 +111,44 @@ func TestHandshakeAndMethods(t *testing.T) {
 	}
 }
 
+// TestShelfGroupsRoundTrip 书架分组走 WS 的完整往返：空文件回退空形状，保存后原样读回。
+func TestShelfGroupsRoundTrip(t *testing.T) {
+	srv := newTestServer(t, "tk")
+	c := dial(t, wsURL(srv, "tk"))
+	readMsg(t, c) // hello
+
+	send(t, c, map[string]any{"id": "1", "method": "getShelfGroups"})
+	resp := readMsg(t, c)
+	if resp["ok"] != true {
+		t.Fatalf("getShelfGroups 应成功，得到 %v", resp)
+	}
+	got, _ := resp["result"].(map[string]any)
+	if groups, ok := got["groups"].([]any); !ok || len(groups) != 0 {
+		t.Fatalf("默认 groups 应为空数组，得到 %v", got)
+	}
+	if books, ok := got["books"].(map[string]any); !ok || len(books) != 0 {
+		t.Fatalf("默认 books 应为空对象，得到 %v", got)
+	}
+
+	groups := map[string]any{
+		"groups": []any{map[string]any{"id": "g1", "name": "追更"}},
+		"books":  map[string]any{"42": "g1"},
+	}
+	send(t, c, map[string]any{"id": "2", "method": "saveShelfGroups", "params": map[string]any{"groups": groups}})
+	if resp := readMsg(t, c); resp["ok"] != true {
+		t.Fatalf("saveShelfGroups 应成功，得到 %v", resp)
+	}
+	send(t, c, map[string]any{"id": "3", "method": "getShelfGroups"})
+	resp = readMsg(t, c)
+	got, _ = resp["result"].(map[string]any)
+	if g, ok := got["groups"].([]any); !ok || len(g) != 1 {
+		t.Fatalf("保存后 groups 读回不符: %v", got)
+	}
+	if b, ok := got["books"].(map[string]any); !ok || b["42"] != "g1" {
+		t.Fatalf("保存后 books 读回不符: %v", got)
+	}
+}
+
 // TestErrorPaths 验证未知方法与参数缺失都走结构化错误，而不是断开连接。
 func TestErrorPaths(t *testing.T) {
 	srv := newTestServer(t, "tk")
@@ -191,6 +229,7 @@ func TestMethodRegistryCoverage(t *testing.T) {
 	// 平替 Tauri 前端用的 camelCase 方法（native.go），参数名与前端一一对应。
 	nativeWant := []string{
 		"getBookshelf", "addToBookshelf", "removeFromBookshelf", "updateBookshelfItem", "replaceBookshelf",
+		"getShelfGroups", "saveShelfGroups",
 		"getBookmarks", "saveBookmarks", "getSettings", "saveSettings", "getAppearance", "setAppearance",
 		"bossKeyRegistered",
 		"getQrcode", "checkQrcode", "getUser", "logout",

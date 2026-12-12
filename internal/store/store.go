@@ -150,6 +150,34 @@ func ReplaceBookshelf(items any) any {
 	return items
 }
 
+// ---- 书架分组 ----
+
+// GetShelfGroups 书架分组只存本地：{ groups: [{ id, name }], books: { [bookId]: groupId } }。
+// 单独一个文件，云书架同步整份覆盖 bookshelf.json 时不会把分组冲掉。
+// 返回形状固定：groups 不是数组给空数组，books 不是对象给空对象。
+func GetShelfGroups() any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	v := readJSON("shelf_groups.json", map[string]any{})
+	groups, _ := at(v, "groups").([]any)
+	if groups == nil {
+		groups = []any{}
+	}
+	books, _ := at(v, "books").(map[string]any)
+	if books == nil {
+		books = map[string]any{}
+	}
+	return map[string]any{"groups": groups, "books": books}
+}
+
+// SaveShelfGroups 整体写入分组文件，返回写入的内容
+func SaveShelfGroups(groups any) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	writeJSON("shelf_groups.json", groups)
+	return groups
+}
+
 func defaultSettings() any {
 	return map[string]any{
 		"fontSize":    json.Number("18"),

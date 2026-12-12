@@ -352,6 +352,11 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["replaceBookshelf"] = func(p map[string]any) (any, error) {
 		return store.ReplaceBookshelf(p["items"]), nil
 	}
+	// 书架分组只存本地，和云书架同步互不影响
+	m["getShelfGroups"] = func(map[string]any) (any, error) { return store.GetShelfGroups(), nil }
+	m["saveShelfGroups"] = func(p map[string]any) (any, error) {
+		return store.SaveShelfGroups(p["groups"]), nil
+	}
 	m["getBookmarks"] = func(p map[string]any) (any, error) {
 		return store.GetBookmarks(pickS(p, "bookId", "book_id")), nil
 	}
