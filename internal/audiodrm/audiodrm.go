@@ -78,10 +78,41 @@ var audioClient = &http.Client{
 // Cached 用它挡「上次下载失败留下的半个文件」。
 const audioMinBytes = 1 << 20
 
+// 日志文件与写锁：音频预热/转码在后台并发跑，都往同一个文件追加。
+var (
+	logMu    sync.Mutex
+	audioLog = filepath.Join(fcutil.DataDir(), "audio.log")
+)
+
+// Log 追加一行到 audio.log，供各层在音频准备失败时落盘，
+// 桌面壳看不到 stderr，落盘才能事后定位。
+func Log(format string, args ...any) {
+	appendLog(format, args...)
+}
+
+// appendLog 把一行日志追加到 audio.log，同时保留给调用方的 logf。
+// 桌面壳是 windowsgui，stderr 看不到，落盘才能事后定位失败原因。
+func appendLog(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	logMu.Lock()
+	defer logMu.Unlock()
+	f, err := os.OpenFile(audioLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = fmt.Fprintln(f, line)
+}
+
 // Prepare 确保成品在本地，返回路径。首次要下载 + 转码，9 分钟音频实测十几秒。
 func Prepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, ...any)) (string, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
+	}
+	// 每条日志同时落盘，后台转码失败才能事后从 audio.log 看到
+	logged := func(format string, args ...any) {
+		appendLog(format, args...)
+		logf(format, args...)
 	}
 	if p, ok := Cached(itemID, toneID); ok {
 		return p, nil
@@ -97,7 +128,10 @@ func Prepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, ...
 	calls[itemID+"/"+toneID] = c
 	mu.Unlock()
 
-	c.path, c.err = doPrepare(itemID, toneID, srcURL, encryptionKey, logf)
+	c.path, c.err = doPrepare(itemID, toneID, srcURL, encryptionKey, logged)
+	if c.err != nil {
+		logged("音频 %s/%s 准备失败：%v", itemID, toneID, c.err)
+	}
 
 	mu.Lock()
 	delete(calls, itemID+"/"+toneID)

@@ -577,6 +577,7 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	}
 	v, err := s.api.AudioPlayInfo(strings.TrimSpace(itemID), strings.TrimSpace(toneID))
 	if err != nil {
+		audiodrm.Log("音频 %s/%s 取地址失败：%v", strings.TrimSpace(itemID), strings.TrimSpace(toneID), err)
 		return nil, fmt.Errorf("取音频地址失败: %w", err)
 	}
 	m, _ := v.(map[string]any)
@@ -600,6 +601,7 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 
 // PrepareAudio 确保某一章某一音色的成品（解密 + 转 AAC）在本地，返回文件路径。
 // 供网关 /audio/ 代理调用；首次要等下载 + 转码，之后直接命中缓存。
+// 失败路径统一落 audio.log，桌面壳看不到 stderr，落盘才能定位。
 func (s *Service) PrepareAudio(itemID, toneID string) (string, error) {
 	id := strings.TrimSpace(itemID)
 	tone := strings.TrimSpace(toneID)
@@ -611,12 +613,14 @@ func (s *Service) PrepareAudio(itemID, toneID string) (string, error) {
 	}
 	v, err := s.api.AudioPlayInfo(id, tone)
 	if err != nil {
+		audiodrm.Log("音频 %s/%s 取地址失败：%v", id, tone, err)
 		return "", fmt.Errorf("取音频地址失败: %w", err)
 	}
 	m, _ := v.(map[string]any)
 	src, _ := m["url"].(string)
 	key, _ := m["encryptionKey"].(string)
 	if src == "" {
+		audiodrm.Log("音频 %s/%s 无可用地址", id, tone)
 		return "", errors.New("这一章没有音频地址")
 	}
 	return audiodrm.Prepare(id, tone, src, key, log.Printf)
