@@ -9,11 +9,30 @@ package main
 // 成品落在 <数据目录>/audio/ 下，第二次起直接发文件（ServeContent 自带 Range）。
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
 	"os"
 	"strings"
+
+	"fanqie-go/internal/audiodrm"
 )
+
+// handleAudioProgress 返回某一章某一音色的准备进度。
+// 前端在「正在准备音频…」期间轮询它，把下载/解密换成真实百分比。
+func (g *gateway) handleAudioProgress() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		itemID := strings.TrimSpace(r.URL.Query().Get("item"))
+		tone := strings.TrimSpace(r.URL.Query().Get("tone"))
+		if !audioIDValid(itemID) || !audioIDValid(tone) {
+			http.Error(w, "章节或音色 id 不合法", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(audiodrm.ProgressOf(itemID, tone))
+	}
+}
 
 func (g *gateway) handleAudioStream() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

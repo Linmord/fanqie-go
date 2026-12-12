@@ -290,8 +290,8 @@ func opusTags(vendor string) []byte {
 }
 
 // Convert 把番茄的 CENC 密文 MP4 解密并重封装成 Ogg Opus，返回完整 ogg 字节。
-// key 是 16 字节 AES-128 密钥。
-func Convert(src []byte, key []byte) ([]byte, error) {
+// key 是 16 字节 AES-128 密钥。onProgress 可为 nil，按已处理样本数回调。
+func Convert(src []byte, key []byte, onProgress func(done, total int)) ([]byte, error) {
 	if len(key) != 16 {
 		return nil, fmt.Errorf("音频密钥长度不对：%d", len(key))
 	}
@@ -342,6 +342,10 @@ func Convert(src []byte, key []byte) ([]byte, error) {
 		out = append(out, page(serial, seq, granule, ht, plain)...)
 		seq++
 		written++
+		// 每 32 帧回调一次，足够让进度条平滑，又不至于每帧都抢锁
+		if onProgress != nil && ((i+1)%32 == 0 || last) {
+			onProgress(i+1, n)
+		}
 	}
 	if written == 0 {
 		return nil, errors.New("没有解出任何音频帧")

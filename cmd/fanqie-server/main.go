@@ -235,6 +235,8 @@ func main() {
 	mux.HandleFunc("/comic-img/", serveComicImage)
 	// 听书音频：CDN 挑 TLS 指纹，前端直接播必被断，网关下载后转发（Range 透传）
 	mux.HandleFunc("/audio/", g.handleAudioStream())
+	// 听书准备进度：前端「正在准备音频…」时轮询，显示下载/解码真实百分比
+	mux.HandleFunc("/audio-progress", g.handleAudioProgress())
 	// 短剧：源是 HEVC + CENC 加密，浏览器播不了。这里现场解密转成 H.264 再喂 <video>，
 	// 转好的成品落在 <root>/data/drama 下，第二次起直接发文件（支持 Range）。
 	mux.HandleFunc("/drama-stream/", g.handleDramaStream())

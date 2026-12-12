@@ -170,7 +170,11 @@ func doPrepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, .
 	}
 
 	// 2. ffmpeg 兜底
-	return prepareWithFFmpeg(itemID, toneID, srcURL, keyHex, logf)
+	p, ferr := prepareWithFFmpeg(itemID, toneID, srcURL, keyHex, logf)
+	if ferr != nil {
+		reportProgress(itemID, toneID, "error", 0, 0, -1)
+	}
+	return p, ferr
 }
 
 func hexToBytes(s string) ([]byte, error) {
@@ -194,14 +198,35 @@ func preparePureGo(itemID, toneID, srcURL, keyHex string, logf func(string, ...a
 	if err != nil {
 		return "", err
 	}
-	raw, err := audiofetch.Fetch(srcURL)
+	reportProgress(itemID, toneID, "download", 0, 0, 2)
+	raw, err := audiofetch.Fetch(srcURL, func(loaded, total int64) {
+		pct := 2
+		if total > 0 {
+			pct = 2 + int(68*loaded/total)
+			if pct > 70 {
+				pct = 70
+			}
+		}
+		reportProgress(itemID, toneID, "download", loaded, total, pct)
+	})
 	if err != nil {
 		return "", err
 	}
 	if len(raw) < audioMinBytes {
 		return "", fmt.Errorf("下载内容过小：%d 字节", len(raw))
 	}
-	ogg, err := audioogg.Convert(raw, key)
+	reportProgress(itemID, toneID, "download", int64(len(raw)), int64(len(raw)), 70)
+	reportProgress(itemID, toneID, "decrypt", 0, 0, 72)
+	ogg, err := audioogg.Convert(raw, key, func(done, total int) {
+		pct := 72
+		if total > 0 {
+			pct = 72 + int(26*done/total)
+			if pct > 98 {
+				pct = 98
+			}
+		}
+		reportProgress(itemID, toneID, "decrypt", int64(done), int64(total), pct)
+	})
 	if err != nil {
 		return "", fmt.Errorf("解密封装失败: %w", err)
 	}
@@ -214,6 +239,7 @@ func preparePureGo(itemID, toneID, srcURL, keyHex string, logf func(string, ...a
 		_ = os.Remove(tmp)
 		return "", err
 	}
+	reportProgress(itemID, toneID, "done", 0, 0, 100)
 	return final, nil
 }
 
@@ -223,6 +249,8 @@ func prepareWithFFmpeg(itemID, toneID, srcURL, keyHex string, logf func(string, 
 	if err != nil {
 		return "", err
 	}
+	// ffmpeg 的转码进度不解析，交给前端显示不确定动画
+	reportProgress(itemID, toneID, "transcode", 0, 0, -1)
 	// ffmpeg 靠扩展名认容器，临时文件必须以 .m4a 结尾
 	tmp := filepath.Join(Dir(), itemID+"-"+toneID+".tmp.m4a")
 	start := time.Now()

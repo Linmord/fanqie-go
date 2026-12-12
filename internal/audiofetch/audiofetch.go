@@ -33,7 +33,8 @@ const UA = "com.dragon.read/70132 (Linux; U; Android 14; zh_CN; 23127PN0CC; Buil
 const maxHops = 5
 
 // Fetch 下载 url 的全部内容，自动跟随重定向（不带 Referer）。
-func Fetch(rawURL string) ([]byte, error) {
+// onProgress 可为 nil；有内容长度时按已读字节回调，用来给前端显示真实进度。
+func Fetch(rawURL string, onProgress func(loaded, total int64)) ([]byte, error) {
 	cur := rawURL
 	for hop := 0; hop < maxHops; hop++ {
 		u, err := url.Parse(cur)
@@ -50,7 +51,7 @@ func Fetch(rawURL string) ([]byte, error) {
 		}
 		path := u.RequestURI()
 
-		code, loc, body, err := get(host, port, path)
+		code, loc, body, err := get(host, port, path, onProgress)
 		if err != nil {
 			return nil, err
 		}
@@ -71,7 +72,7 @@ func Fetch(rawURL string) ([]byte, error) {
 }
 
 // get 用 uTLS + 手写 HTTP/1.1 请求，返回状态码、Location 和响应体。
-func get(host, port, path string) (int, string, []byte, error) {
+func get(host, port, path string, onProgress func(loaded, total int64)) (int, string, []byte, error) {
 	d := &net.Dialer{Timeout: 20 * time.Second}
 	raw, err := d.Dial("tcp", net.JoinHostPort(host, port))
 	if err != nil {
@@ -141,14 +142,14 @@ func get(host, port, path string) (int, string, []byte, error) {
 	var body []byte
 	switch {
 	case chunked:
-		body, err = readChunked(br)
+		body, err = readChunked(br, onProgress)
 	case contentLength >= 0:
 		body = make([]byte, contentLength)
-		if _, err = io.ReadFull(br, body); err != nil {
+		if err = readFullProgress(br, body, onProgress); err != nil {
 			return 0, "", nil, fmt.Errorf("音频下载不完整: %w", err)
 		}
 	default:
-		body, err = io.ReadAll(br)
+		body, err = readAllProgress(br, onProgress)
 	}
 	if err != nil {
 		return 0, "", nil, err
@@ -156,8 +157,50 @@ func get(host, port, path string) (int, string, []byte, error) {
 	return code, loc, body, nil
 }
 
-// readChunked 解 chunked 响应体。
-func readChunked(br *bufio.Reader) ([]byte, error) {
+// readFullProgress 按 64KB 块把 n 字节读满，边读边回调进度。
+func readFullProgress(r io.Reader, buf []byte, onProgress func(int64, int64)) error {
+	total := int64(len(buf))
+	var done int64
+	for done < total {
+		n := int64(64 << 10)
+		if rest := total - done; rest < n {
+			n = rest
+		}
+		m, err := io.ReadFull(r, buf[done:done+n])
+		done += int64(m)
+		if onProgress != nil {
+			onProgress(done, total)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readAllProgress 读到底，长度未知时 total 给 -1。
+func readAllProgress(r io.Reader, onProgress func(int64, int64)) ([]byte, error) {
+	var out []byte
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			out = append(out, buf[:n]...)
+			if onProgress != nil {
+				onProgress(int64(len(out)), -1)
+			}
+		}
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+	}
+}
+
+// readChunked 解 chunked 响应体，长度未知时 total 给 -1。
+func readChunked(br *bufio.Reader, onProgress func(int64, int64)) ([]byte, error) {
 	var out []byte
 	for {
 		line, err := br.ReadString('\n')
@@ -176,6 +219,9 @@ func readChunked(br *bufio.Reader) ([]byte, error) {
 			return nil, err
 		}
 		out = append(out, buf...)
+		if onProgress != nil {
+			onProgress(int64(len(out)), -1)
+		}
 		if _, err := br.ReadString('\n'); err != nil {
 			return nil, err
 		}
