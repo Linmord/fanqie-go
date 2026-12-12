@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -149,6 +150,65 @@ func TestShelfGroupsRoundTrip(t *testing.T) {
 	}
 }
 
+// TestFontsRoundTrip 导入字体走 WS 的完整往返：清单、按 id 读字节、删除。
+func TestFontsRoundTrip(t *testing.T) {
+	srv := newTestServer(t, "tk")
+	c := dial(t, wsURL(srv, "tk"))
+	readMsg(t, c) // hello
+
+	send(t, c, map[string]any{"id": "1", "method": "fontList"})
+	resp := readMsg(t, c)
+	if resp["ok"] != true {
+		t.Fatalf("fontList 应成功，得到 %v", resp)
+	}
+	if list, ok := resp["result"].([]any); !ok || len(list) != 0 {
+		t.Fatalf("默认清单应为空数组，得到 %v", resp["result"])
+	}
+
+	// 扩展名不对的导入应失败
+	send(t, c, map[string]any{"id": "2", "method": "fontImport", "params": map[string]any{
+		"name": "x.ttc", "data": base64.StdEncoding.EncodeToString([]byte("fake")),
+	}})
+	if resp := readMsg(t, c); resp["ok"] != false {
+		t.Fatalf("ttc 导入应失败，得到 %v", resp)
+	}
+
+	send(t, c, map[string]any{"id": "3", "method": "fontImport", "params": map[string]any{
+		"name": "霞鹜文楷.ttf", "data": base64.StdEncoding.EncodeToString([]byte("fake-font")),
+	}})
+	resp = readMsg(t, c)
+	if resp["ok"] != true {
+		t.Fatalf("fontImport 应成功，得到 %v", resp)
+	}
+	font, _ := resp["result"].(map[string]any)
+	id, _ := font["id"].(string)
+	if id == "" || font["name"] != "霞鹜文楷" {
+		t.Fatalf("导入结果不符: %v", font)
+	}
+
+	send(t, c, map[string]any{"id": "4", "method": "fontData", "params": map[string]any{"id": id}})
+	resp = readMsg(t, c)
+	if resp["ok"] != true {
+		t.Fatalf("fontData 应成功，得到 %v", resp)
+	}
+	if data, _ := resp["result"].(map[string]any)["data"].(string); data == "" {
+		t.Fatalf("fontData 应返回 base64 内容，得到 %v", resp["result"])
+	}
+
+	send(t, c, map[string]any{"id": "5", "method": "fontRemove", "params": map[string]any{"id": id}})
+	resp = readMsg(t, c)
+	if resp["ok"] != true {
+		t.Fatalf("fontRemove 应成功，得到 %v", resp)
+	}
+	if list, ok := resp["result"].([]any); !ok || len(list) != 0 {
+		t.Fatalf("删除后清单应为空，得到 %v", resp["result"])
+	}
+	send(t, c, map[string]any{"id": "6", "method": "fontData", "params": map[string]any{"id": id}})
+	if resp := readMsg(t, c); resp["ok"] != false {
+		t.Fatalf("删除后 fontData 应失败，得到 %v", resp)
+	}
+}
+
 // TestErrorPaths 验证未知方法与参数缺失都走结构化错误，而不是断开连接。
 func TestErrorPaths(t *testing.T) {
 	srv := newTestServer(t, "tk")
@@ -231,6 +291,7 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"getBookshelf", "addToBookshelf", "removeFromBookshelf", "updateBookshelfItem", "replaceBookshelf",
 		"getShelfGroups", "saveShelfGroups",
 		"getBookmarks", "saveBookmarks", "getSettings", "saveSettings", "getAppearance", "setAppearance",
+		"fontList", "fontImport", "fontData", "fontRemove",
 		"bossKeyRegistered",
 		"getQrcode", "checkQrcode", "getUser", "logout",
 		"getCloudShelf", "addToCloudShelf", "removeFromCloudShelf", "updateCloudProgress",

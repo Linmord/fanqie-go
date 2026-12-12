@@ -6,14 +6,17 @@ package main
 // 与 main.go 那套 snake_case 方法并存：snake_case 给 MCP / 脚本用，camelCase 给网页前端用。
 
 import (
+	"encoding/base64"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/chapters"
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/fonts"
 	"fanqie-go/internal/netstate"
 	"fanqie-go/internal/offline"
 	"fanqie-go/internal/service"
@@ -25,6 +28,7 @@ var (
 	errBookID    = errors.New("bookId 不能为空")
 	errItemID    = errors.New("itemId 不能为空")
 	errNoContent = errors.New("未能获取正文，可能需要登录或网络异常")
+	errFontID    = errors.New("id 不能为空")
 )
 
 // mget 取 map 里的键，非 map 返回 nil。
@@ -367,6 +371,57 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["saveSettings"] = func(p map[string]any) (any, error) {
 		return store.SaveSettings(p["settings"]), nil
 	}
+
+	// ---- 导入字体 ----
+	// 上游是 Tauri 的系统选择框；网关里改成前端把 { name, data(base64) } 传上来，
+	// 字节走 JSON 是无奈之举：WS 通道只有这一条，字体一般几 MB，够用。
+
+	// fontList() → {id,name}[]
+	m["fontList"] = func(map[string]any) (any, error) { return fonts.List(), nil }
+
+	// fontImport(name, data) → {id,name}：data 是 base64 的字体文件
+	m["fontImport"] = func(p map[string]any) (any, error) {
+		name := pickS(p, "name", "fileName", "file_name")
+		if name == "" {
+			return nil, errors.New("缺少字体文件名")
+		}
+		raw, _ := p["data"].(string)
+		if raw == "" {
+			return nil, errors.New("缺少字体文件内容")
+		}
+		// 前端传的可能带 data: 前缀，剥掉再解
+		if i := strings.Index(raw, ","); strings.HasPrefix(raw, "data:") && i > 0 {
+			raw = raw[i+1:]
+		}
+		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, errors.New("字体内容不是合法的 base64")
+		}
+		return fonts.Import(name, data)
+	}
+
+	// fontData(id) → { data(base64), name }：字体文件原始字节
+	m["fontData"] = func(p map[string]any) (any, error) {
+		id := pickS(p, "id")
+		if id == "" {
+			return nil, errFontID
+		}
+		data, err := fonts.Data(id)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"data": base64.StdEncoding.EncodeToString(data)}, nil
+	}
+
+	// fontRemove(id) → 剩余清单
+	m["fontRemove"] = func(p map[string]any) (any, error) {
+		id := pickS(p, "id")
+		if id == "" {
+			return nil, errFontID
+		}
+		return fonts.Remove(id)
+	}
+
 	m["getAppearance"] = func(map[string]any) (any, error) { return store.GetAppearance(), nil }
 	m["setAppearance"] = func(p map[string]any) (any, error) {
 		return store.SaveAppearance(pickS(p, "mode"))
