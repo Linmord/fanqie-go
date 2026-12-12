@@ -233,6 +233,8 @@ func main() {
 	// 这里按 md5 吐回去。文件名本身就是内容哈希，所以可以放心长缓存。
 	mux.HandleFunc("/offline-img/", serveOfflineImage)
 	mux.HandleFunc("/comic-img/", serveComicImage)
+	// 听书音频：CDN 挑 TLS 指纹，前端直接播必被断，网关下载后转发（Range 透传）
+	mux.HandleFunc("/audio/", g.handleAudioStream())
 	// 短剧：源是 HEVC + CENC 加密，浏览器播不了。这里现场解密转成 H.264 再喂 <video>，
 	// 转好的成品落在 <root>/data/drama 下，第二次起直接发文件（支持 Range）。
 	mux.HandleFunc("/drama-stream/", g.handleDramaStream())

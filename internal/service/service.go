@@ -578,6 +578,10 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("取音频地址失败: %w", err)
 	}
+	// 前端直接播 CDN 会被 TLS 指纹挡掉（实测 Chromium 也连不上），统一走网关代理
+	if m, ok := v.(map[string]any); ok {
+		m["proxyUrl"] = "/audio/" + strings.TrimSpace(itemID) + "?tone=" + strings.TrimSpace(toneID)
+	}
 	return v, nil
 }
 
