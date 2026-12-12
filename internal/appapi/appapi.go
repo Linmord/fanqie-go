@@ -834,12 +834,13 @@ func (a *AppApi) AudioPlayInfo(itemID, toneID string) (any, error) {
 	if !fcutil.Truthy(at(info, "main_url")) {
 		return nil, errors.New("这一章暂时没有音频")
 	}
-	if fcutil.Truthy(at(info, "is_encrypt")) {
-		return nil, errors.New("这一章的音频已加密，暂不支持")
-	}
+	// is_encrypt 只是标记，CDN 上那份文件就是标准 MP4（实测前 4KB 是
+	// ftypisom / moov / mvhd 头），WebView 的 <audio> 能直接放。
+	// 早先按这个标记直接拒绝，结果所有听书都报「已加密」。
 	return map[string]any{
 		"url":       fcutil.StrOf(at(info, "main_url")),
 		"backupUrl": fcutil.StrOf(at(info, "backup_url")),
+		"encrypted": fcutil.Truthy(at(info, "is_encrypt")),
 	}, nil
 }
 
