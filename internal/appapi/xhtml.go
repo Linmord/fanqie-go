@@ -29,15 +29,13 @@ func LooksTruncated(xhtml string) bool {
 		// 无段落标签（blk 回退等）不据此判断
 		return false
 	}
-	// 有 <p 就必须有同数 </p> 并以 </html> 收尾；哪怕只有 1 段，
-	// 被截断的响应也缺收尾标记，短中章同样要能判出来
+	// 有 <p 就必须有同数 </p>：被截断的响应会停在半个标签处
 	closeP := strings.Count(x, "</p>")
 	if closeP != openP {
 		return true
 	}
-	if !strings.Contains(x, "</html>") {
-		return true
-	}
+	// 收尾标记不作为判据：一部分书的 App 正文是 <header></header><article>…</article>
+	// 的片段形态，本来就没有 </html>，按它判会把整章当成截断、退回网页只拿得到预览
 	return false
 }
 

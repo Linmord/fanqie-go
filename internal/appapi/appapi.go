@@ -1,4 +1,4 @@
-// Package appapi 番茄 APP 接口（reading.snssdk.com）客户端：设备注册 → 密钥交换 → 签名请求 → 解密正文，
+﻿// Package appapi 番茄 APP 接口（reading.snssdk.com）客户端：设备注册 → 密钥交换 → 签名请求 → 解密正文，
 // 以及段评、搜索、听书。逐函数移植自 fanqie-desktop 的 appapi.rs（Rust），默认值/控制流/重试语义保持一致。
 package appapi
 

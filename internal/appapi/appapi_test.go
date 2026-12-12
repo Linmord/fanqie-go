@@ -73,9 +73,13 @@ func TestLooksTruncated(t *testing.T) {
 	if LooksTruncated(`<html><body><p>short</p></body></html>`) {
 		t.Fatalf("short chapter must not be flagged as truncated")
 	}
-	// 截图里的形态：5 段、每段都不短，但整章缺 </html> 收尾 → 仍应判截断
-	if !LooksTruncated(`<html><body><h1>ch</h1><p>a</p><p>b</p><p>c</p><p>d</p><p>e</p>`) {
-		t.Fatalf("content missing </html> closing must be flagged as truncated")
+	// App 接口的片段形态：没有 </html> 但段落成对，属于正常章节（如
+	// <header></header><article>…</article><footer></footer>），不能判截断
+	if LooksTruncated(`<html><body><h1>ch</h1><p>a</p><p>b</p><p>c</p><p>d</p><p>e</p>`) {
+		t.Fatalf("fragment without </html> but balanced <p> must not be flagged as truncated")
+	}
+	if !LooksTruncated(`<header></header><article><p>a</p><p>b</p><p>half-end`) {
+		t.Fatalf("unbalanced <p> must be flagged as truncated")
 	}
 	if LooksTruncated("") || LooksTruncated(`{"picInfos":[]}`) {
 		t.Fatalf("empty and comic JSON must not be flagged as truncated")
