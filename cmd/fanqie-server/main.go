@@ -44,7 +44,7 @@ import (
 	"fanqie-go/internal/service"
 )
 
-const serverVersion = "1.3.0"
+const serverVersion = "1.4.0"
 
 // methodFunc 是一个 WS 方法：入参为解好的 params，返回可直接 JSON 化的结果。
 type methodFunc func(map[string]any) (any, error)
