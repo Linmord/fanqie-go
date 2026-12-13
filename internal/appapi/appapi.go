@@ -434,7 +434,7 @@ func (a *AppApi) searchBooksOnce(query string) (any, error) {
 		if fcutil.StrOf(at(b, "creation_status")) == "0" {
 			status = "已完结"
 		}
-		books = append(books, map[string]any{
+		entry := map[string]any{
 			"id":            fcutil.StrOf(at(b, "book_id")),
 			"title":         fcutil.StrOf(at(b, "book_name")),
 			"author":        fcutil.StrOf(at(b, "author")),
@@ -444,7 +444,14 @@ func (a *AppApi) searchBooksOnce(query string) (any, error) {
 			"wordCount":     fcutil.NumJSON(fcutil.Num(at(b, "word_number"))),
 			"status":        status,
 			"latestChapter": fcutil.StrOf(at(b, "last_chapter_title")),
-		})
+		}
+		if m, ok := b.(map[string]any); ok && IsComicInfo(m) {
+			entry["comic"] = true
+			if layout := ComicLayout(m); layout != "" {
+				entry["comicLayout"] = layout
+			}
+		}
+		books = append(books, entry)
 	}
 	return map[string]any{
 		"books":   books,

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/fcutil"
 )
 
@@ -136,7 +137,7 @@ func normalizeWebBook(raw any) (any, bool) {
 	if isFinishedStatus(at(raw, "creationStatus")) || isFinishedStatus(at(raw, "creation_status")) {
 		status = "已完结"
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id":            fcutil.StrOf(fcutil.Or(at(raw, "bookId"), at(raw, "book_id"), nil)),
 		"title":         fcutil.StrOf(fcutil.Or(at(raw, "bookName"), at(raw, "book_name"), nil)),
 		"author":        fcutil.StrOf(at(raw, "author")),
@@ -146,7 +147,14 @@ func normalizeWebBook(raw any) (any, bool) {
 		"wordCount":     fcutil.Or(at(raw, "wordNumber"), at(raw, "word_number"), at(raw, "word_count"), json.Number("0")),
 		"status":        status,
 		"latestChapter": fcutil.StrOf(fcutil.Or(at(raw, "lastChapterTitle"), at(raw, "last_chapter_title"), nil)),
-	}, true
+	}
+	if m, ok := raw.(map[string]any); ok && appapi.IsComicInfo(m) {
+		out["comic"] = true
+		if layout := appapi.ComicLayout(m); layout != "" {
+			out["comicLayout"] = layout
+		}
+	}
+	return out, true
 }
 
 // isFinishedStatus 判断创建状态字段是否表示「已完结」：接口里既可能是 number，
