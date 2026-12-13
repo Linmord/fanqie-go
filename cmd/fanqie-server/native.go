@@ -911,7 +911,7 @@ func (g *gateway) mSetDataDir(p map[string]any) (any, error) {
 	}
 	old := fcutil.Paths()
 	if newRoot == old.Root {
-		return map[string]any{"moved": 0}, nil
+		return map[string]any{"moved": 0, "root": newRoot}, nil
 	}
 	if err := os.MkdirAll(newRoot, 0o755); err != nil {
 		return nil, err
