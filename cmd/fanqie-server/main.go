@@ -485,7 +485,8 @@ func (g *gateway) handleWS(token string) http.HandlerFunc {
 			return
 		}
 		defer c.CloseNow()
-		c.SetReadLimit(1 << 20)
+		// 字体等单条消息可能很大（大字库 base64 可达数十 MB），上限放到 64MB
+		c.SetReadLimit(64 << 20)
 
 		// 不用 r.Context()：连接被接管后该 ctx 可能被取消
 		ctx := context.Background()
