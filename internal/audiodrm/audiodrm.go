@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"regexp"
 	"strings"
 	"sync"
@@ -309,14 +308,6 @@ func runFFmpegDecrypt(ff, key, url, out string) (string, error) {
 }
 
 // download 只在极少数需要本地密文的场景用，正常路径走 audiofetch。
-// hideCmd 让 ffmpeg/ffprobe 子进程不弹控制台窗口。
-func hideCmd(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
-	}
-}
-
 func download(url, path string) error {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {

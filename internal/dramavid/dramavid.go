@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -387,14 +386,6 @@ func guessFPS(frames int, duration float64) string {
 		}
 	}
 	return strconv.FormatFloat(f, 'f', 4, 64)
-}
-
-// hideCmd 让 ffmpeg/ffprobe 子进程不弹控制台窗口。
-func hideCmd(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
-	}
 }
 
 // runFF 跑一次 ffmpeg。失败时把 stderr 尾部带出来——ffmpeg 的报错全在那里面。
