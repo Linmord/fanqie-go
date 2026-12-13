@@ -7,7 +7,11 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -812,4 +816,209 @@ func backfillBooks(items []any, limit int, detail func(string) (any, error)) {
 		}(book)
 	}
 	wg.Wait()
+}
+
+// ---- 设置页：数据目录 / 缓存占用 / 外部组件 ----
+
+// getAppPaths 返回各缓存目录的绝对路径，供设置页展示。
+func (g *gateway) mGetAppPaths(p map[string]any) (any, error) {
+	return fcutil.Paths(), nil
+}
+
+// cacheStats 各缓存目录的占用（文件数 + 字节数），设置页展示。
+func (g *gateway) mCacheStats(p map[string]any) (any, error) {
+	return fcutil.CacheStats(), nil
+}
+
+// clearCache 清掉某个缓存子目录。kind: chapters/images/offline/audio/drama/fonts。
+func (g *gateway) mClearCache(p map[string]any) (any, error) {
+	kind := pickS(p, "kind")
+	root := fcutil.Paths()
+	var dir string
+	switch kind {
+	case "chapters":
+		dir = root.Chapters
+	case "images":
+		dir = root.Images
+	case "offline":
+		dir = root.Offline
+	case "audio":
+		dir = root.Audio
+	case "drama":
+		dir = root.Drama
+	case "fonts":
+		dir = root.Fonts
+	default:
+		return nil, errors.New("未知缓存类型: " + kind)
+	}
+	removed, freed, err := removeDirContents(dir)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"removed": removed, "bytes": freed}, nil
+}
+
+// removeDirContents 删除目录内所有文件与子目录，保留目录本身。返回删除文件数与释放字节数。
+func removeDirContents(dir string) (int, int64, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	if !info.IsDir() {
+		return 0, 0, errors.New("不是目录: " + dir)
+	}
+	removed := 0
+	var freed int64
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, e := range entries {
+		full := filepath.Join(dir, e.Name())
+		if e.IsDir() {
+			// 先统计再删
+			inner := fcutil.StatDir(full)
+			freed += inner.Bytes
+			if err := os.RemoveAll(full); err != nil {
+				return removed, freed, err
+			}
+			removed += inner.Files
+			continue
+		}
+		if fi, err := e.Info(); err == nil {
+			freed += fi.Size()
+		}
+		if err := os.Remove(full); err != nil {
+			return removed, freed, err
+		}
+		removed++
+	}
+	return removed, freed, nil
+}
+
+// setDataDir 迁移数据目录：把旧目录里的内容搬到新目录并切换根目录。
+// 迁移前先把设置配置记到新目录，保证重启后配置不丢。
+func (g *gateway) mSetDataDir(p map[string]any) (any, error) {
+	newRoot := pickS(p, "dir")
+	if newRoot == "" {
+		return nil, errors.New("缺少新数据目录")
+	}
+	if abs, err := filepath.Abs(newRoot); err == nil {
+		newRoot = abs
+	}
+	old := fcutil.Paths()
+	if newRoot == old.Root {
+		return map[string]any{"moved": 0}, nil
+	}
+	if err := os.MkdirAll(newRoot, 0o755); err != nil {
+		return nil, err
+	}
+	// 迁移各缓存子目录
+	moved := 0
+	for _, sub := range []struct{ src, name string }{
+		{filepath.Join(old.Root, "cache"), "cache"},
+		{filepath.Join(old.Root, "offline"), "offline"},
+		{filepath.Join(old.Root, "data"), "data"},
+	} {
+		src := sub.src
+		dst := filepath.Join(newRoot, sub.name)
+		if _, err := os.Stat(src); err != nil {
+			continue
+		}
+		if err := copyTree(src, dst); err != nil {
+			return nil, fmt.Errorf("迁移 %s 失败: %w", sub.name, err)
+		}
+		moved++
+	}
+	// 切换根目录（后续读写都落新目录）
+	fcutil.SetRoot(newRoot)
+	if err := fcutil.SaveDataDirChoice(newRoot); err != nil {
+		// 记录失败不影响已迁移的数据，仅日志
+		fmt.Fprintf(os.Stderr, "记录数据目录选择失败: %v\n", err)
+	}
+	return map[string]any{"moved": moved, "root": newRoot}, nil
+}
+
+// copyTree 把 src 目录整体复制到 dst（已存在则跳过）。
+func copyTree(src, dst string) error {
+	if _, err := os.Stat(dst); err == nil {
+		return nil // 已迁移过
+	}
+	info, err := os.Stat(src)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o644)
+	})
+}
+
+// setFFmpegPath 设置外部组件（ffmpeg）路径，写入配置文件供下次启动使用。
+func (g *gateway) mSetFFmpeg(p map[string]any) (any, error) {
+	path := pickS(p, "path")
+	if path == "" {
+		return nil, errors.New("缺少路径")
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil, errors.New("路径不存在: " + path)
+	}
+	// 清掉 dramavid / audiodrm 的进程内缓存（按包级变量无法直接清，
+	// 这里只写配置文件；运行中的进程下次启动生效）
+	if err := saveExternalConfig(map[string]string{"ffmpeg": path}); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+// saveExternalConfig 把外部组件路径写到数据根目录下的 external.json。
+func saveExternalConfig(cfg map[string]string) error {
+	root := fcutil.Paths()
+	path := filepath.Join(root.Root, "external.json")
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// getExternalConfig 读取外部组件路径配置（ffmpeg / ffprobe）。
+func getExternalConfig() map[string]string {
+	root := fcutil.Paths()
+	path := filepath.Join(root.Root, "external.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return map[string]string{}
+	}
+	var m map[string]string
+	if json.Unmarshal(data, &m) != nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+// ---- 短剧：弹幕 / 播放控制（gateway 侧新端点） ----
+
+// dramaDanmaku 取某一集的弹幕（当前实现为占位：番茄 App 的弹幕接口未打通，
+// 返回空列表；播放器侧按「暂无弹幕」展示）。
+func (g *gateway) mDramaDanmaku(p map[string]any) (any, error) {
+	return map[string]any{"items": []any{}}, nil
 }

@@ -32,13 +32,14 @@ var (
 )
 
 // InitRoot 设置数据根目录（只认第一次）
-func InitRoot(root string) {
+func InitRoot(root string) { SetRoot(root) }
+
+// SetRoot 强制设置数据根目录（设置页迁移数据目录后调用）。
+func SetRoot(root string) {
 	rootMu.Lock()
 	defer rootMu.Unlock()
-	if !rootSet {
-		rootSet = true
-		rootPath = root
-	}
+	rootSet = true
+	rootPath = root
 }
 
 func rootDir() string {

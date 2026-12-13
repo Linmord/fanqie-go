@@ -138,6 +138,15 @@ func newGateway() *gateway {
 	for name, fn := range nativeMethods(svc) {
 		g.methods[name] = fn
 	}
+	// 设置页：数据目录 / 缓存占用 / 外部组件
+	g.methods["appPaths"] = g.mGetAppPaths
+	g.methods["cacheStats"] = g.mCacheStats
+	g.methods["clearCache"] = g.mClearCache
+	g.methods["setDataDir"] = g.mSetDataDir
+	g.methods["setFFmpeg"] = g.mSetFFmpeg
+	g.methods["getExternal"] = func(p map[string]any) (any, error) { return getExternalConfig(), nil }
+	// 短剧弹幕（占位）
+	g.methods["dramaDanmaku"] = g.mDramaDanmaku
 	return g
 }
 
@@ -184,6 +193,14 @@ func main() {
 	root := *dataDir
 	if root == "" {
 		root = os.Getenv("FANQIE_DATA_DIR")
+	}
+	if root == "" {
+		// 设置页迁移过数据目录的话，优先用用户选过的那个
+		if saved := fcutil.LoadDataDirChoice(); saved != "" {
+			if st, err := os.Stat(saved); err == nil && st.IsDir() {
+				root = saved
+			}
+		}
 	}
 	if root == "" {
 		cfg, err := os.UserConfigDir()

@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -556,6 +557,12 @@ func FindFFmpeg() (string, error) {
 				return
 			}
 		}
+		if p := externalFFmpeg(); p != "" {
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				ffPath = p
+				return
+			}
+		}
 		if p, err := exec.LookPath("ffmpeg"); err == nil {
 			ffPath = p
 			return
@@ -569,6 +576,29 @@ func FindFFmpeg() (string, error) {
 		ffErr = errors.New("找不到 ffmpeg：装一个并加进 PATH，或设 FANQIE_FFMPEG 指向 ffmpeg.exe")
 	})
 	return ffPath, ffErr
+}
+
+// externalFFmpeg 读数据根目录下的 external.json 里配置的 ffmpeg 路径
+// （设置页可改，优先级低于环境变量 FANQIE_FFMPEG）。
+func externalFFmpeg() string {
+	root := os.Getenv("FANQIE_DATA_DIR")
+	if root == "" {
+		if home, err := os.UserConfigDir(); err == nil {
+			root = filepath.Join(home, "fanqie-go")
+		}
+	}
+	if root == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(root, "external.json"))
+	if err != nil {
+		return ""
+	}
+	var m map[string]string
+	if json.Unmarshal(data, &m) != nil {
+		return ""
+	}
+	return strings.TrimSpace(m["ffmpeg"])
 }
 
 // FindFFprobe 找 ffprobe，规则同 FindFFmpeg：同目录优先（ffmpeg 旁边基本都有）。
