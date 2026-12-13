@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"regexp"
 	"strings"
 	"sync"
@@ -301,11 +302,21 @@ func runFFmpegDecrypt(ff, key, url, out string) (string, error) {
 		"-movflags", "+faststart",
 		out,
 	}
-	o, err := exec.Command(ff, args...).CombinedOutput()
+	hideCmdCmd := exec.Command(ff, args...)
+	hideCmd(hideCmdCmd)
+	o, err := hideCmdCmd.CombinedOutput()
 	return string(o), err
 }
 
 // download 只在极少数需要本地密文的场景用，正常路径走 audiofetch。
+// hideCmd 让 ffmpeg/ffprobe 子进程不弹控制台窗口。
+func hideCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
+}
+
 func download(url, path string) error {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -345,10 +356,12 @@ func probeDuration(target string) float64 {
 	if err != nil {
 		return 0
 	}
-	out, err := exec.Command(fp, "-v", "error",
+	cmd := exec.Command(fp, "-v", "error",
 		"-user_agent", audioUA,
 		"-show_entries", "format=duration",
-		"-of", "default=noprint_wrappers=1:nokey=1", target).Output()
+		"-of", "default=noprint_wrappers=1:nokey=1", target)
+	hideCmd(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return 0
 	}

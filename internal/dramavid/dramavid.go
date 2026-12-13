@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -388,9 +389,18 @@ func guessFPS(frames int, duration float64) string {
 	return strconv.FormatFloat(f, 'f', 4, 64)
 }
 
+// hideCmd 让 ffmpeg/ffprobe 子进程不弹控制台窗口。
+func hideCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
+}
+
 // runFF 跑一次 ffmpeg。失败时把 stderr 尾部带出来——ffmpeg 的报错全在那里面。
 func runFF(ff string, args []string) error {
 	cmd := exec.Command(ff, args...)
+	hideCmd(cmd)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
@@ -425,6 +435,7 @@ func probeEncoder(ff, name string) bool {
 	cmd := exec.Command(ff, "-hide_banner", "-loglevel", "error",
 		"-f", "lavfi", "-i", "color=c=black:s=256x144:d=0.1", "-frames:v", "1",
 		"-c:v", name, "-f", "null", "-")
+	hideCmd(cmd)
 	return cmd.Run() == nil
 }
 
