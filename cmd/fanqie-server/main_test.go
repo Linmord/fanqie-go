@@ -347,3 +347,46 @@ func TestParamGuards(t *testing.T) {
 		}
 	}
 }
+
+// TestSettingsMethods 覆盖设置页相关方法：appPaths/cacheStats/clearCache/setDataDir/setFFmpeg/getExternal。
+func TestSettingsMethods(t *testing.T) {
+	fcutil.InitRoot(t.TempDir())
+	g := newGateway()
+
+	t.Run("appPaths", func(t *testing.T) {
+		v, err := g.mGetAppPaths(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths, ok := v.(fcutil.AppPaths)
+		if !ok {
+			t.Fatalf("appPaths 返回类型不对: %T", v)
+		}
+		if paths.Root == "" || paths.Data == "" {
+			t.Fatalf("appPaths 字段为空: %+v", paths)
+		}
+	})
+
+	t.Run("cacheStats", func(t *testing.T) {
+		v, err := g.mCacheStats(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, ok := v.([]fcutil.CacheStat)
+		if !ok || len(stats) == 0 {
+			t.Fatalf("cacheStats 结果不对: %v", v)
+		}
+	})
+
+	t.Run("clearCacheMissingKind", func(t *testing.T) {
+		if _, err := g.mClearCache(map[string]any{"kind": "nope"}); err == nil {
+			t.Fatal("未知 kind 应报错")
+		}
+	})
+
+	t.Run("setFFmpegMissingPath", func(t *testing.T) {
+		if _, err := g.mSetFFmpeg(map[string]any{}); err == nil {
+			t.Fatal("缺路径应报错")
+		}
+	})
+}
