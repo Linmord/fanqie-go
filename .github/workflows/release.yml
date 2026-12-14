@@ -129,7 +129,7 @@ jobs:
       matrix:
         include:
           - { name: "Windows x64", runner: windows-latest, goos: windows, goarch: amd64, ext: ".exe" }
-          - { name: "macOS Apple Silicon", runner: macos-latest, goos: darwin, goarch: arm64, ext: "" }
+          - { name: "macOS Apple Silicon", runner: macos-15-intel, goos: darwin, goarch: arm64, ext: "" }
           - { name: "macOS Intel", runner: macos-15-intel, goos: darwin, goarch: amd64, ext: "" }
     steps:
       - name: 检出仓库
@@ -152,12 +152,17 @@ jobs:
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CC: ${{ matrix.goos == 'windows' && 'gcc' || 'clang' }}
-          CXX: ${{ matrix.goos == 'windows' && 'g++' || 'clang++' }}
+          CC: ${{ matrix.goos == 'windows' && 'gcc' || (matrix.goos == 'darwin' && matrix.goarch == 'arm64' && 'clang -arch arm64' || 'clang') }}
+          CXX: ${{ matrix.goos == 'windows' && 'g++' || (matrix.goos == 'darwin' && matrix.goarch == 'arm64' && 'clang++ -arch arm64' || 'clang++') }}
         run: |
           set -eu
           if [ "${{ matrix.goos }}" = "windows" ]; then
             export PATH="/c/msys64/mingw64/bin:$PATH"
+          fi
+          if [ "${{ matrix.goos }}" = "darwin" ] && [ "${{ matrix.goarch }}" = "arm64" ]; then
+            export CGO_CFLAGS="-arch arm64"
+            export CGO_CXXFLAGS="-arch arm64"
+            export CGO_LDFLAGS="-arch arm64"
           fi
           if [ "${{ github.ref_type }}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
