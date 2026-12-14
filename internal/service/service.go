@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -33,6 +34,8 @@ type Service struct {
 	// 这层关系，只能按书名再搜一次；书架/历史一次补几十本详情时不能每次都搜。
 	audioMu           sync.Mutex
 	audioEditionCache map[string]audioEditionEntry
+	dramaDownloadMu   sync.Mutex
+	dramaDownloads    map[string]dramaDownloadState
 }
 
 // 详情缓存有效期：书名封面这类信息变动很慢，10 分钟足够，
@@ -61,6 +64,7 @@ func New() *Service {
 		api:               appapi.New(),
 		detailCache:       make(map[string]detailEntry),
 		audioEditionCache: make(map[string]audioEditionEntry),
+		dramaDownloads:    make(map[string]dramaDownloadState),
 	}
 }
 
@@ -993,7 +997,7 @@ func dramaCacheDir() string {
 // CachedDramaVideo 报某一集是否已经转好。有成品就不用再取一次播放地址。
 func (s *Service) CachedDramaVideo(videoID string) (string, bool) {
 	videoID = strings.TrimSpace(videoID)
-	if videoID == "" {
+	if !dramavid.ValidID(videoID) {
 		return "", false
 	}
 	return dramavid.CachedPath(dramaCacheDir(), videoID)
@@ -1002,27 +1006,188 @@ func (s *Service) CachedDramaVideo(videoID string) (string, bool) {
 // PrepareDramaVideo 确保某一集的 H.264 成品在本地，返回文件路径。
 // 首次要下载密文再转码，720p 一集约十几秒；同一集并发进来只转一份。
 func (s *Service) PrepareDramaVideo(videoID string) (string, error) {
+	return s.PrepareDramaVideoWithProgress(videoID, nil)
+}
+
+func (s *Service) PrepareDramaVideoWithProgress(videoID string, progress dramavid.ProgressFunc) (string, error) {
 	videoID = strings.TrimSpace(videoID)
 	if videoID == "" {
 		return "", errors.New("video_id 不能为空")
 	}
 	if p, ok := s.CachedDramaVideo(videoID); ok {
+		if progress != nil {
+			progress("done", 100)
+		}
 		return p, nil
 	}
 	src, err := webapi.GetDramaSource(s.api, videoID, account.GetCookieHeader())
 	if err != nil {
 		return "", fmt.Errorf("取播放地址失败: %w", err)
 	}
-	if !src.Encrypt {
-		return "", errors.New("这一集没有加密信息，无法本地转码")
-	}
-	return dramavid.Prepare(dramaCacheDir(), dramavid.Source{
+	return dramavid.PrepareWithProgress(dramaCacheDir(), dramavid.Source{
 		VideoID:  src.VideoID,
 		URL:      src.URL,
 		SpadeA:   src.SpadeA,
 		Codec:    src.Codec,
 		Duration: src.Duration,
-	}, log.Printf)
+	}, log.Printf, progress)
+}
+
+type dramaDownloadState struct {
+	state   string
+	stage   string
+	percent int
+	bytes   int64
+	err     string
+}
+
+func (s *Service) cachedDramaFiles(videoIDs []string) []any {
+	out := make([]any, 0, len(videoIDs))
+	seen := make(map[string]bool, len(videoIDs))
+	for _, raw := range videoIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		p, ok := s.CachedDramaVideo(id)
+		if !ok {
+			continue
+		}
+		var size int64
+		if st, err := os.Stat(p); err == nil {
+			size = st.Size()
+		}
+		out = append(out, map[string]any{
+			"videoId": id,
+			"cached":  true,
+			"bytes":   size,
+		})
+	}
+	return out
+}
+
+func (s *Service) dramaDownloadSnapshot(videoID string) map[string]any {
+	if p, ok := s.CachedDramaVideo(videoID); ok {
+		var size int64
+		if st, err := os.Stat(p); err == nil {
+			size = st.Size()
+		}
+		return map[string]any{
+			"videoId": videoID,
+			"state":   "done",
+			"stage":   "done",
+			"percent": 100,
+			"cached":  true,
+			"bytes":   size,
+		}
+	}
+	s.dramaDownloadMu.Lock()
+	st, ok := s.dramaDownloads[videoID]
+	s.dramaDownloadMu.Unlock()
+	if !ok {
+		return map[string]any{
+			"videoId": videoID,
+			"state":   "idle",
+			"stage":   "",
+			"percent": 0,
+			"cached":  false,
+			"bytes":   0,
+		}
+	}
+	out := map[string]any{
+		"videoId": videoID,
+		"state":   st.state,
+		"stage":   st.stage,
+		"percent": st.percent,
+		"cached":  false,
+		"bytes":   st.bytes,
+	}
+	if st.err != "" {
+		out["error"] = st.err
+	}
+	return out
+}
+
+// CachedDramaVideos checks the real files before a batch download starts.
+func (s *Service) CachedDramaVideos(videoIDs []string) any {
+	return map[string]any{"items": s.cachedDramaFiles(videoIDs)}
+}
+
+// StartDramaDownload starts one episode in the application data directory.
+// Repeated calls for the same episode share the in-flight job.
+func (s *Service) StartDramaDownload(videoID string) (any, error) {
+	videoID = strings.TrimSpace(videoID)
+	if !dramavid.ValidID(videoID) {
+		return nil, errors.New("video id 不合法")
+	}
+	if _, ok := s.CachedDramaVideo(videoID); ok {
+		return s.dramaDownloadSnapshot(videoID), nil
+	}
+	s.dramaDownloadMu.Lock()
+	if st, ok := s.dramaDownloads[videoID]; ok && st.state != "error" && st.state != "done" {
+		s.dramaDownloadMu.Unlock()
+		return s.dramaDownloadSnapshot(videoID), nil
+	}
+	s.dramaDownloads[videoID] = dramaDownloadState{state: "queued", stage: "queued"}
+	s.dramaDownloadMu.Unlock()
+
+	go func() {
+		s.setDramaDownloadProgress(videoID, "downloading", "downloading", 1)
+		path, err := s.PrepareDramaVideoWithProgress(videoID, func(stage string, percent int) {
+			st := "downloading"
+			if stage == "transcoding" {
+				st = "transcoding"
+			}
+			if stage == "done" {
+				st = "done"
+			}
+			s.setDramaDownloadProgress(videoID, st, stage, percent)
+		})
+		if err != nil {
+			s.dramaDownloadMu.Lock()
+			s.dramaDownloads[videoID] = dramaDownloadState{
+				state: "error", stage: "error", err: err.Error(),
+			}
+			s.dramaDownloadMu.Unlock()
+			return
+		}
+		var size int64
+		if st, err := os.Stat(path); err == nil {
+			size = st.Size()
+		}
+		s.dramaDownloadMu.Lock()
+		s.dramaDownloads[videoID] = dramaDownloadState{
+			state: "done", stage: "done", percent: 100, bytes: size,
+		}
+		s.dramaDownloadMu.Unlock()
+	}()
+	return s.dramaDownloadSnapshot(videoID), nil
+}
+
+func (s *Service) setDramaDownloadProgress(videoID, state, stage string, percent int) {
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	s.dramaDownloadMu.Lock()
+	st := s.dramaDownloads[videoID]
+	st.state = state
+	st.stage = stage
+	st.percent = percent
+	st.err = ""
+	s.dramaDownloads[videoID] = st
+	s.dramaDownloadMu.Unlock()
+}
+
+func (s *Service) DramaDownloadStatus(videoID string) (any, error) {
+	videoID = strings.TrimSpace(videoID)
+	if !dramavid.ValidID(videoID) {
+		return nil, errors.New("video id 不合法")
+	}
+	return s.dramaDownloadSnapshot(videoID), nil
 }
 
 // Recommend 首页推荐。
@@ -1144,7 +1309,22 @@ func (s *Service) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	if strings.TrimSpace(itemID) == "" || strings.TrimSpace(abookID) == "" {
 		return nil, errors.New("item_id 与 abook_id 都不能为空")
 	}
-	v, err := s.api.AudioNarration(strings.TrimSpace(bookID), strings.TrimSpace(itemID), strings.TrimSpace(abookID))
+	book := strings.TrimSpace(bookID)
+	item := strings.TrimSpace(itemID)
+	abook := strings.TrimSpace(abookID)
+	if entry, ok := audiodrm.CachedNarration(book, item, abook); ok {
+		proxy := "/audio/" + entry.AudioItemID + "?tone=0&v=" + audioProxyVersion
+		return map[string]any{
+			"url":         proxy,
+			"backupUrl":   "",
+			"encrypted":   false,
+			"proxyUrl":    proxy,
+			"cached":      true,
+			"audioItemId": entry.AudioItemID,
+			"points":      entry.Points,
+		}, nil
+	}
+	v, err := s.api.AudioNarration(book, item, abook)
 	if err != nil {
 		return nil, fmt.Errorf("取朗读音轨失败: %w", err)
 	}
@@ -1152,7 +1332,16 @@ func (s *Service) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	if m != nil {
 		if audioID, _ := m["audioItemId"].(string); audioID != "" {
 			attachAudioProxy(m, strings.TrimSpace(audioID), "0")
+			_ = audiodrm.RememberNarration(book, item, abook, audioID, m["points"])
 		}
 	}
 	return v, nil
+}
+
+// NarrationAudioItemIDs 批量解析正文目录到有声目录，只供缓存统计/清理使用。
+func (s *Service) NarrationAudioItemIDs(bookID string, itemIDs []string, abookID string) (map[string]string, error) {
+	if strings.TrimSpace(bookID) == "" || strings.TrimSpace(abookID) == "" {
+		return nil, errors.New("book_id 与 abook_id 都不能为空")
+	}
+	return s.api.AudioNarrationItemIDs(bookID, itemIDs, abookID)
 }

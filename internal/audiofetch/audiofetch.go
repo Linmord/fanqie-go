@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -69,6 +70,64 @@ func Fetch(rawURL string, onProgress func(loaded, total int64)) ([]byte, error) 
 		return nil, fmt.Errorf("音频源站返回 HTTP %d", code)
 	}
 	return nil, errors.New("音频地址重定向次数过多")
+}
+
+// FetchToFile 用同一套 uTLS 通道把响应流式写入 path，自动跟随重定向。
+func FetchToFile(rawURL, path string, onProgress func(loaded, total int64)) error {
+	tmp := path + ".utls.part"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	keep := false
+	defer func() {
+		_ = f.Close()
+		if !keep {
+			_ = os.Remove(tmp)
+		}
+	}()
+	cur := rawURL
+	for hop := 0; hop < maxHops; hop++ {
+		u, err := url.Parse(cur)
+		if err != nil {
+			return fmt.Errorf("下载地址不合法: %w", err)
+		}
+		if u.Scheme != "https" {
+			return fmt.Errorf("下载地址协议不对：%s", u.Scheme)
+		}
+		host := u.Hostname()
+		port := u.Port()
+		if port == "" {
+			port = "443"
+		}
+		code, loc, err := getToFile(host, port, u.RequestURI(), f, onProgress)
+		if err != nil {
+			return err
+		}
+		if code == 200 || code == 206 {
+			if err := f.Close(); err != nil {
+				return err
+			}
+			keep = true
+			if err := os.Rename(tmp, path); err != nil {
+				_ = os.Remove(path)
+				if err := os.Rename(tmp, path); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if code >= 300 && code < 400 && loc != "" {
+			next, err := u.Parse(loc)
+			if err != nil {
+				return fmt.Errorf("重定向地址无效: %w", err)
+			}
+			cur = next.String()
+			continue
+		}
+		return fmt.Errorf("源站返回 HTTP %d", code)
+	}
+	return errors.New("下载地址重定向次数过多")
 }
 
 // get 用 uTLS + 手写 HTTP/1.1 请求，返回状态码、Location 和响应体。
@@ -155,6 +214,164 @@ func get(host, port, path string, onProgress func(loaded, total int64)) (int, st
 		return 0, "", nil, err
 	}
 	return code, loc, body, nil
+}
+
+func getToFile(host, port, requestPath string, dst io.Writer, onProgress func(loaded, total int64)) (int, string, error) {
+	d := &net.Dialer{Timeout: 20 * time.Second}
+	raw, err := d.Dial("tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return 0, "", fmt.Errorf("连接 CDN 失败: %w", err)
+	}
+	defer raw.Close()
+
+	cfg := &utls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	conn := utls.UClient(raw, cfg, utls.HelloChrome_Auto)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return 0, "", fmt.Errorf("CDN TLS 握手失败: %w", err)
+	}
+
+	req := "GET " + requestPath + " HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"User-Agent: " + UA + "\r\n" +
+		"Accept: */*\r\n" +
+		"Connection: close\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		return 0, "", fmt.Errorf("请求发送失败: %w", err)
+	}
+
+	br := bufio.NewReaderSize(conn, 1<<16)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return 0, "", fmt.Errorf("响应读取失败: %w", err)
+	}
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) < 2 {
+		return 0, "", fmt.Errorf("响应格式不对: %s", strings.TrimSpace(line))
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, "", fmt.Errorf("响应状态码不对: %s", strings.TrimSpace(line))
+	}
+	var loc string
+	contentLength := int64(-1)
+	chunked := false
+	for {
+		h, err := br.ReadString('\n')
+		if err != nil {
+			return 0, "", fmt.Errorf("响应头读取失败: %w", err)
+		}
+		h = strings.TrimSpace(h)
+		if h == "" {
+			break
+		}
+		lower := strings.ToLower(h)
+		switch {
+		case strings.HasPrefix(lower, "location:"):
+			loc = strings.TrimSpace(h[len("location:"):])
+		case strings.HasPrefix(lower, "content-length:"):
+			fmt.Sscanf(strings.TrimSpace(h[len("content-length:"):]), "%d", &contentLength)
+		case strings.HasPrefix(lower, "transfer-encoding:") && strings.Contains(lower, "chunked"):
+			chunked = true
+		}
+	}
+	if code != 200 && code != 206 {
+		_, _ = io.CopyN(io.Discard, br, 4096)
+		return code, loc, nil
+	}
+
+	switch {
+	case chunked:
+		err = copyChunkedToFile(br, dst, onProgress)
+	case contentLength >= 0:
+		err = copyKnownLength(br, dst, contentLength, onProgress)
+	default:
+		err = copyUnknownLength(br, dst, onProgress)
+	}
+	if err != nil {
+		return code, loc, fmt.Errorf("下载不完整: %w", err)
+	}
+	return code, loc, nil
+}
+
+func copyKnownLength(r io.Reader, dst io.Writer, total int64, onProgress func(loaded, total int64)) error {
+	var loaded int64
+	buf := make([]byte, 64<<10)
+	for loaded < total {
+		want := int64(len(buf))
+		if rest := total - loaded; rest < want {
+			want = rest
+		}
+		n, err := r.Read(buf[:want])
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			loaded += int64(n)
+			if onProgress != nil {
+				onProgress(loaded, total)
+			}
+		}
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyUnknownLength(r io.Reader, dst io.Writer, onProgress func(loaded, total int64)) error {
+	var loaded int64
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			loaded += int64(n)
+			if onProgress != nil {
+				onProgress(loaded, -1)
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func copyChunkedToFile(br *bufio.Reader, dst io.Writer, onProgress func(loaded, total int64)) error {
+	var loaded int64
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		var n int64
+		if _, err := fmt.Sscanf(strings.TrimSpace(line), "%x", &n); err != nil {
+			return fmt.Errorf("chunk 长度不对: %s", strings.TrimSpace(line))
+		}
+		if n == 0 {
+			return nil
+		}
+		written, err := io.CopyN(dst, br, n)
+		if err != nil {
+			return err
+		}
+		loaded += written
+		if onProgress != nil {
+			onProgress(loaded, -1)
+		}
+		if _, err := br.ReadString('\n'); err != nil {
+			return err
+		}
+	}
 }
 
 // readFullProgress 按 64KB 块把 n 字节读满，边读边回调进度。

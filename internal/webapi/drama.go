@@ -22,55 +22,45 @@ import (
 
 const (
 	dramaBoardID = "drama"
-	// dramaFeedRounds 一次点开并发拉三轮。每轮最多 6 张卡且互相可能重叠，
-	// 三轮去重后目标一屏 12~18 条；换一批时 next_offset 继续往后走。
-	dramaFeedRounds = 3
+	// The feed returns six cards per response. next_offset advances in page
+	// units, so a short parallel run fills a home board without fake entries.
+	dramaFeedBatchSize     = 8
+	dramaFeedWaves         = 3
+	dramaBoardDefaultLimit = 24
+	dramaBoardMaxLimit     = 48
 )
 
 var (
-	dramaIdxMu   sync.Mutex
-	dramaTabIdx  = -1 // 看剧 tab 在 tab_item 里的下标，-1 = 还没定位
-	dramaRoundMu sync.Mutex
-	dramaRound   int // 已经向后翻过多少轮，点「换一批」继续加
+	dramaIdxMu  sync.Mutex
+	dramaTabIdx = -1 // 看剧 tab 在 tab_item 里的下标，-1 = 还没定位
 )
 
-// fetchDramaBoard 拉短剧流，整形成前端统一的榜单形状（书单字段由 normalizeDrama 给）。
-func fetchDramaBoard(api *appapi.AppApi, b RankBoard, cookie string) (any, error) {
+func dramaBoardLimit(limit int64) int {
+	if limit <= 0 {
+		return dramaBoardDefaultLimit
+	}
+	if limit < dramaBoardDefaultLimit {
+		return dramaBoardDefaultLimit
+	}
+	if limit > dramaBoardMaxLimit {
+		return dramaBoardMaxLimit
+	}
+	return int(limit)
+}
+
+// fetchDramaBoard pulls the first page, then follows the real cursor returned
+// by the API. Results are de-duplicated before they reach the home board.
+func fetchDramaBoard(api *appapi.AppApi, b RankBoard, limit int64, cookie string) (any, error) {
 	idx, err := resolveDramaTabIndex(api, cookie)
 	if err != nil {
 		return nil, err
 	}
-	base := nextDramaRound()
-	shows := make([]any, 0, dramaFeedRounds*6)
-	seen := make(map[string]bool, dramaFeedRounds*6)
-	type feedResult struct {
-		shows []any
-		err   error
-	}
-	results := make([]feedResult, dramaFeedRounds)
-	var wg sync.WaitGroup
-	for i := 0; i < dramaFeedRounds; i++ {
-		round := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			raw, err := api.DramaFeed(idx, base+round, cookie)
-			if err != nil {
-				results[round] = feedResult{err: err}
-				return
-			}
-			got, _, err := parseDramaTab(raw, idx)
-			results[round] = feedResult{shows: got, err: err}
-		}()
-	}
-	wg.Wait()
-	var lastErr error
-	for _, result := range results {
-		if result.err != nil {
-			lastErr = result.err
-			continue
-		}
-		for _, it := range result.shows {
+	target := dramaBoardLimit(limit)
+	shows := make([]any, 0, target)
+	seen := make(map[string]bool, target)
+	appendPage := func(page []any) int {
+		added := 0
+		for _, it := range page {
 			m, _ := it.(map[string]any)
 			if m == nil {
 				continue
@@ -81,6 +71,66 @@ func fetchDramaBoard(api *appapi.AppApi, b RankBoard, cookie string) (any, error
 			}
 			seen[id] = true
 			shows = append(shows, m)
+			added++
+		}
+		return added
+	}
+
+	raw, err := api.DramaFeed(idx, 0, cookie)
+	if err != nil {
+		forgetDramaTabIndex()
+		return nil, err
+	}
+	page, _, cursor, err := parseDramaTabPage(raw, idx)
+	if err != nil {
+		forgetDramaTabIndex()
+		return nil, err
+	}
+	appendPage(page)
+	if len(shows) >= target || cursor <= 0 {
+		return dramaBoardResult(b, shows), nil
+	}
+
+	// The API returns six cards and next_offset=6. Advance by the real page
+	// size for each parallel request; this is the cursor increment seen in the
+	// feed, not fabricated content.
+	type feedResult struct {
+		shows []any
+		err   error
+	}
+	pageSize := len(page)
+	if pageSize <= 0 {
+		pageSize = 6
+	}
+	var lastErr error
+	for wave := 0; wave < dramaFeedWaves && len(shows) < target; wave++ {
+		results := make([]feedResult, dramaFeedBatchSize)
+		var wg sync.WaitGroup
+		for i := 0; i < dramaFeedBatchSize; i++ {
+			at := i
+			next := cursor + (wave*dramaFeedBatchSize+i)*pageSize
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				raw, err := api.DramaFeed(idx, next, cookie)
+				if err != nil {
+					results[at] = feedResult{err: err}
+					return
+				}
+				got, _, _, err := parseDramaTabPage(raw, idx)
+				results[at] = feedResult{shows: got, err: err}
+			}()
+		}
+		wg.Wait()
+		for _, result := range results {
+			if result.err != nil {
+				lastErr = result.err
+				continue
+			}
+			appendPage(result.shows)
+			if len(shows) >= target {
+				break
+			}
 		}
 	}
 	if len(shows) == 0 {
@@ -90,19 +140,17 @@ func fetchDramaBoard(api *appapi.AppApi, b RankBoard, cookie string) (any, error
 		}
 		return nil, fmt.Errorf("短剧流这次没有下发内容，过一会儿再点换一批")
 	}
+	if len(shows) > target {
+		shows = shows[:target]
+	}
+	return dramaBoardResult(b, shows), nil
+}
+
+func dramaBoardResult(b RankBoard, shows []any) map[string]any {
 	return map[string]any{
 		"id": b.ID, "name": b.Name, "desc": b.Desc,
 		"books": shows, "total": len(shows), "hasMore": true,
-	}, nil
-}
-
-// nextDramaRound 取下一轮的起点并往后推，保证每次换一批拿到的是新位置。
-func nextDramaRound() int {
-	dramaRoundMu.Lock()
-	defer dramaRoundMu.Unlock()
-	start := dramaRound
-	dramaRound += dramaFeedRounds
-	return start
+	}
 }
 
 // resolveDramaTabIndex 定位看剧 tab 的下标（进程内缓存）。
@@ -139,31 +187,41 @@ func forgetDramaTabIndex() {
 // parseDramaTab 从 tab 流响应里取出第 idx 页（看剧页）的短剧。
 // idx 必须与服务端本次选中的 tab_index 一致，否则说明服务端回退了。
 func parseDramaTab(raw string, idx int) ([]any, string, error) {
+	shows, desc, _, err := parseDramaTabPage(raw, idx)
+	return shows, desc, err
+}
+
+// parseDramaTabPage also returns the cursor emitted by the infinite feed.
+func parseDramaTabPage(raw string, idx int) ([]any, string, int, error) {
 	payload, err := decodeStrict([]byte(raw))
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	if code := fcutil.Num(at(payload, "code")); code != 0 {
-		return nil, "", fmt.Errorf("看剧 tab 接口返回 code=%d %s", int(code), fcutil.StrOf(at(payload, "message")))
+		return nil, "", 0, fmt.Errorf("看剧 tab 接口返回 code=%d %s", int(code), fcutil.StrOf(at(payload, "message")))
 	}
 	if sel := int(fcutil.Num(at(at(payload, "data"), "tab_index"))); sel != idx {
-		return nil, "", fmt.Errorf("服务端把 tab_index 回退成了 %d（要的是 %d）", sel, idx)
+		return nil, "", 0, fmt.Errorf("服务端把 tab_index 回退成了 %d（要的是 %d）", sel, idx)
 	}
 	items, _ := at(at(payload, "data"), "tab_item").([]any)
 	if idx < 0 || idx >= len(items) {
-		return nil, "", fmt.Errorf("下发列表里没有第 %d 页（共 %d 页）", idx, len(items))
+		return nil, "", 0, fmt.Errorf("下发列表里没有第 %d 页（共 %d 页）", idx, len(items))
 	}
 	item := items[idx]
 	if t := int(fcutil.Num(at(item, "tab_type"))); t != appapi.BookstoreTabTypeDrama {
-		return nil, "", fmt.Errorf("第 %d 页是 tab_type=%d，不是看剧", idx, t)
+		return nil, "", 0, fmt.Errorf("第 %d 页是 tab_type=%d，不是看剧", idx, t)
 	}
 
 	cells, _ := at(item, "cell_data").([]any)
 	shows := make([]any, 0, 8)
 	desc := ""
+	nextOffset := 0
 	for _, c := range cells {
 		if desc == "" {
 			desc = fcutil.StrOf(at(c, "cell_abstract"))
+		}
+		if nextOffset <= 0 {
+			nextOffset = int(fcutil.Num(at(c, "next_offset")))
 		}
 		// 外层 cell 的 cell_data 才是小卡；小卡里 video_data[0] 是一部短剧。
 		// 个别 tab 直接把 video_data 挂在 cell 上，所以两条路都试。
@@ -175,7 +233,7 @@ func parseDramaTab(raw string, idx int) ([]any, string, error) {
 		}
 		shows = appendDramaShows(shows, c)
 	}
-	return shows, desc, nil
+	return shows, desc, nextOffset, nil
 }
 
 // appendDramaShows 从一张小卡里取短剧（video_data 数组，通常只有第一部）。

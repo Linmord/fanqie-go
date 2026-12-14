@@ -58,7 +58,7 @@ func (a *AppApi) DramaFeed(tabIndex, nextOffset int, cookie string) (string, err
 		{"tab_index", strconv.Itoa(tabIndex)},
 		{"offset", "0"},
 		{"stream_count", "10"},
-		{"client_req_type", "2"},
+		{"client_req_type", "1"},
 		{"ecom_page_name", "bookmall"},
 		// 无限流三件套：少了它们服务端只给第一屏，翻不动
 		{"client_fetch_unlimited_mode", "1"},

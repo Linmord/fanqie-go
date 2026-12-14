@@ -2,6 +2,7 @@ package appapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -61,5 +62,33 @@ func TestFlattenDramaDanmaku(t *testing.T) {
 	}
 	if got["cursor"] != "next" || got["hasMore"] != true {
 		t.Fatalf("分页字段不对：%#v", got)
+	}
+}
+
+func TestFlattenDramaDanmakuDropsNearDuplicates(t *testing.T) {
+	row := func(id, text string, ms int) map[string]any {
+		return map[string]any{"comment": map[string]any{
+			"comment_id": id,
+			"common":     map[string]any{"content": map[string]any{"text": text}},
+			"expand":     map[string]any{"offset_time": json.Number(fmt.Sprint(ms))},
+		}}
+	}
+	data := map[string]any{"data_list": []any{
+		row("c1", "same line", 1000),
+		row("c1", "same line", 1000),
+		row("c2", "same line", 1500),
+		row("c3", "other line", 1500),
+		row("c4", "same line", 3000),
+	}}
+	got := flattenDramaDanmaku(data).(map[string]any)
+	items := got["items"].([]any)
+	if len(items) != 3 {
+		t.Fatalf("items = %d, want 3: %#v", len(items), items)
+	}
+	if items[1].(map[string]any)["text"] != "other line" {
+		t.Fatalf("different dialogue was removed: %#v", items)
+	}
+	if items[2].(map[string]any)["time"] != 3.0 {
+		t.Fatalf("later repeated line should remain: %#v", items)
 	}
 }

@@ -984,6 +984,38 @@ func (a *AppApi) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	return nil, err
 }
 
+// AudioNarrationItemIDs 批量把正文目录映射到有声目录，只读目录缓存，
+// 不逐章请求时间轴和播放地址，供离线缓存统计/清理使用。
+func (a *AppApi) AudioNarrationItemIDs(bookID string, itemIDs []string, abookID string) (map[string]string, error) {
+	body, err := a.cachedNarrationCatalog(strings.TrimSpace(bookID))
+	if err != nil {
+		return nil, err
+	}
+	audio, err := a.cachedNarrationCatalog(strings.TrimSpace(abookID))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) == 0 || len(audio) == 0 {
+		return nil, errors.New("有声目录为空，主播还没录到这本书")
+	}
+	out := make(map[string]string, len(itemIDs))
+	for _, itemID := range itemIDs {
+		itemID = strings.TrimSpace(itemID)
+		bodyItem, ok := findNarrationChapter(body, itemID)
+		if !ok {
+			continue
+		}
+		audioItem, ok := matchNarrationChapter(bodyItem, body, audio)
+		if ok {
+			out[itemID] = audioItem.id
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("主播还没录到这些章节")
+	}
+	return out, nil
+}
+
 func (a *AppApi) narrationFromLegacy(rows []any, abookID string) (map[string]any, error) {
 	type countEntry struct {
 		id string

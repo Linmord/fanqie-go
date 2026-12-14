@@ -94,7 +94,7 @@ func GetRankBoard(api *appapi.AppApi, id string, limit int64, cookie string) (an
 		return fetchComicBoard(api, b, cookie)
 	}
 	if b.ID == dramaBoardID {
-		return fetchDramaBoard(api, b, cookie)
+		return fetchDramaBoard(api, b, limit, cookie)
 	}
 	return fetchRankCell(api, b, cookie)
 }

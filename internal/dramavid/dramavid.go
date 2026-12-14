@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"fanqie-go/internal/audiofetch"
 	"fanqie-go/internal/fcutil"
 )
 
@@ -40,6 +41,9 @@ type Source struct {
 	Codec    string
 	Duration float64
 }
+
+// ProgressFunc receives a coarse stage and an overall percentage.
+type ProgressFunc func(stage string, percent int)
 
 // cacheTTL 是成品的有效期。源地址带签名 6 小时过期，但转好的文件已经不依赖它；
 // 片源偶尔会被替换，留太久只是占盘。
@@ -164,10 +168,18 @@ var (
 // Prepare 确保某一集的 H.264 成品在本地，返回它的路径。
 // 首次调用要下载密文并转码，720p 一集（约 160 秒）大概十几秒。
 func Prepare(dir string, src Source, logf func(string, ...any)) (string, error) {
+	return PrepareWithProgress(dir, src, logf, nil)
+}
+
+// PrepareWithProgress is Prepare with download/transcode progress reporting.
+func PrepareWithProgress(dir string, src Source, logf func(string, ...any), progress ProgressFunc) (string, error) {
 	if !ValidID(src.VideoID) {
 		return "", errors.New("视频 id 不合法")
 	}
 	if p, ok := CachedPath(dir, src.VideoID); ok {
+		if progress != nil {
+			progress("done", 100)
+		}
 		return p, nil
 	}
 	mu.Lock()
@@ -180,7 +192,7 @@ func Prepare(dir string, src Source, logf func(string, ...any)) (string, error) 
 	inflight[src.VideoID] = j
 	mu.Unlock()
 
-	j.path, j.err = build(dir, src, logf)
+	j.path, j.err = buildWithProgress(dir, src, logf, progress)
 
 	mu.Lock()
 	delete(inflight, src.VideoID)
@@ -190,12 +202,25 @@ func Prepare(dir string, src Source, logf func(string, ...any)) (string, error) 
 }
 
 func build(dir string, src Source, logf func(string, ...any)) (string, error) {
+	return buildWithProgress(dir, src, logf, nil)
+}
+
+func buildWithProgress(dir string, src Source, logf func(string, ...any), progress ProgressFunc) (string, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	key, err := KeyHex(src.SpadeA)
-	if err != nil {
-		return "", err
+	report := func(stage string, percent int) {
+		if progress != nil {
+			progress(stage, percent)
+		}
+	}
+	key := ""
+	if strings.TrimSpace(src.SpadeA) != "" {
+		var err error
+		key, err = KeyHex(src.SpadeA)
+		if err != nil {
+			return "", err
+		}
 	}
 	ff, err := FindFFmpeg()
 	if err != nil {
@@ -210,7 +235,10 @@ func build(dir string, src Source, logf func(string, ...any)) (string, error) {
 	enc := filepath.Join(dir, src.VideoID+".enc.part")
 	start := time.Now()
 	logf("短剧 %s：开始下载密文", src.VideoID)
-	if err := download(src.URL, enc); err != nil {
+	report("downloading", 5)
+	if err := downloadWithProgress(src.URL, enc, func(percent int) {
+		report("downloading", 5+percent*50/100)
+	}); err != nil {
 		os.Remove(enc)
 		return "", err
 	}
@@ -218,6 +246,7 @@ func build(dir string, src Source, logf func(string, ...any)) (string, error) {
 
 	tmp := filepath.Join(dir, src.VideoID+".part.mp4")
 	logf("短剧 %s：下载完成，开始解密转码（%s）", src.VideoID, codecName(src.Codec))
+	report("transcoding", 60)
 	if isVVC(src.Codec) {
 		// VVC 要先拆成裸流再喂给 ffmpeg，走不了单遍这条路。
 		if err := buildVVC(ff, key, enc, tmp, src, logf); err != nil {
@@ -225,7 +254,11 @@ func build(dir string, src Source, logf func(string, ...any)) (string, error) {
 			return "", err
 		}
 	} else {
-		args := []string{"-y", "-hide_banner", "-loglevel", "error", "-decryption_key", key, "-i", enc}
+		args := []string{"-y", "-hide_banner", "-loglevel", "error"}
+		if key != "" {
+			args = append(args, "-decryption_key", key)
+		}
+		args = append(args, "-i", enc)
 		args = append(args, videoEncoderArgs(ff)...)
 		args = append(args, "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", tmp)
 		if err := runFF(ff, args); err != nil {
@@ -239,6 +272,7 @@ func build(dir string, src Source, logf func(string, ...any)) (string, error) {
 		return "", err
 	}
 	logf("短剧 %s：转码完成，用时 %s", src.VideoID, time.Since(start).Round(time.Second))
+	report("done", 100)
 	return out, nil
 }
 
@@ -281,13 +315,21 @@ func buildVVC(ff, key, enc, tmp string, src Source, logf func(string, ...any)) e
 	defer os.Remove(annexb)
 
 	// ① 解密并抽出画面裸流。-c copy 不重编码，只是把 mdat 拆成 data 包。
-	if err := runFF(ff, []string{"-y", "-hide_banner", "-loglevel", "error",
-		"-decryption_key", key, "-i", enc, "-map", "0:v", "-c", "copy", "-f", "data", es}); err != nil {
+	videoArgs := []string{"-y", "-hide_banner", "-loglevel", "error"}
+	if key != "" {
+		videoArgs = append(videoArgs, "-decryption_key", key)
+	}
+	videoArgs = append(videoArgs, "-i", enc, "-map", "0:v", "-c", "copy", "-f", "data", es)
+	if err := runFF(ff, videoArgs); err != nil {
 		return fmt.Errorf("拆视频流失败：%w", err)
 	}
 	// ② 音频单独抽成 ADTS。有的集本来就没音轨，这一步失败不算错。
-	hasAudio := runFF(ff, []string{"-y", "-hide_banner", "-loglevel", "error",
-		"-decryption_key", key, "-i", enc, "-map", "0:a", "-c", "copy", "-f", "adts", adts}) == nil
+	audioArgs := []string{"-y", "-hide_banner", "-loglevel", "error"}
+	if key != "" {
+		audioArgs = append(audioArgs, "-decryption_key", key)
+	}
+	audioArgs = append(audioArgs, "-i", enc, "-map", "0:a", "-c", "copy", "-f", "adts", adts)
+	hasAudio := runFF(ff, audioArgs) == nil
 	if hasAudio {
 		if st, err := os.Stat(adts); err != nil || st.Size() < 1024 {
 			hasAudio = false
@@ -437,6 +479,10 @@ func probeEncoder(ff, name string) bool {
 // 这两种都会让 ffmpeg 报「找不到解码器」，看着像编码不兼容，其实是没下到东西。
 // 所以这里校验状态码、Content-Type 和文件头，可疑失败按 1.5s / 3s 退避重试。
 func download(url, path string) error {
+	return downloadWithProgress(url, path, nil)
+}
+
+func downloadWithProgress(url, path string, progress func(int)) error {
 	if strings.TrimSpace(url) == "" {
 		return errors.New("这一集没给片源地址")
 	}
@@ -445,7 +491,7 @@ func download(url, path string) error {
 		if attempt > 1 {
 			time.Sleep(time.Duration(attempt-1) * 1500 * time.Millisecond)
 		}
-		err := downloadOnce(url, path)
+		err := downloadOnce(url, path, progress)
 		if err == nil {
 			return nil
 		}
@@ -465,7 +511,42 @@ type retriableError struct{ err error }
 func (e retriableError) Error() string { return e.err.Error() }
 func (e retriableError) Unwrap() error { return e.err }
 
-func downloadOnce(url, path string) error {
+func downloadOnce(url, path string, progress func(int)) error {
+	utlsErr := downloadWithUTLS(url, path, progress)
+	if utlsErr == nil {
+		return nil
+	}
+	httpErr := downloadWithHTTP(url, path, progress)
+	if httpErr == nil {
+		return nil
+	}
+	return retriableError{fmt.Errorf("下载片源失败（uTLS: %v；Go: %w）", utlsErr, httpErr)}
+}
+
+func downloadWithUTLS(url, path string, progress func(int)) error {
+	var loaded int64
+	err := audiofetch.FetchToFile(url, path, func(done, total int64) {
+		loaded = done
+		if progress != nil && total > 0 {
+			progress(int(done * 100 / total))
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if loaded < 128*1024 {
+		return retriableError{fmt.Errorf("下载到的片源只有 %d 字节，判为失败", loaded)}
+	}
+	if err := checkMP4Head(path); err != nil {
+		return retriableError{err}
+	}
+	if progress != nil {
+		progress(100)
+	}
+	return nil
+}
+
+func downloadWithHTTP(url, path string, progress func(int)) error {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -493,7 +574,23 @@ func downloadOnce(url, path string) error {
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(f, resp.Body)
+	total := resp.ContentLength
+	lastPercent := -1
+	body := io.Reader(resp.Body)
+	if progress != nil && total > 0 {
+		body = &progressReader{
+			r:     resp.Body,
+			total: total,
+			progress: func(read int64) {
+				percent := int(read * 100 / total)
+				if percent != lastPercent {
+					lastPercent = percent
+					progress(percent)
+				}
+			},
+		}
+	}
+	n, err := io.Copy(f, body)
 	cerr := f.Close()
 	if err != nil {
 		return retriableError{fmt.Errorf("写片源失败: %w", err)}
@@ -507,7 +604,29 @@ func downloadOnce(url, path string) error {
 	if err := checkMP4Head(path); err != nil {
 		return retriableError{err}
 	}
+	if progress != nil {
+		progress(100)
+	}
 	return nil
+}
+
+type progressReader struct {
+	r        io.Reader
+	total    int64
+	read     int64
+	progress func(int64)
+}
+
+func (r *progressReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.read += int64(n)
+		if r.read > r.total {
+			r.read = r.total
+		}
+		r.progress(r.read)
+	}
+	return n, err
 }
 
 // checkMP4Head 用文件头的 ftyp 盒确认下到的真是 mp4，挡住「200 + 错误页正文」。

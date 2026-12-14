@@ -68,18 +68,33 @@ func (a *AppApi) DramaDanmaku(videoID, seriesID string, startOffsetMS, durationM
 // offset_time 是毫秒，前端统一按秒消费。
 func flattenDramaDanmaku(data any) any {
 	items := []any{}
+	seenIDs := map[string]bool{}
+	lastTextAt := map[string]int64{}
+	const duplicateWindowMS int64 = 1800
 	for _, row := range arrAt(data, "data_list") {
 		comment := at(row, "comment")
 		if !fcutil.Truthy(comment) {
 			continue
 		}
-		text := fcutil.StrOf(at(comment, "common", "content", "text"))
-		if strings.TrimSpace(text) == "" {
+		text := strings.Join(strings.Fields(fcutil.StrOf(at(comment, "common", "content", "text"))), " ")
+		if text == "" {
 			continue
 		}
+		id := fcutil.StrOf(at(comment, "comment_id"))
+		if id != "" && seenIDs[id] {
+			continue
+		}
+		offsetMS := int64(fcutil.Num(at(comment, "expand", "offset_time")))
+		if prev, ok := lastTextAt[text]; ok && offsetMS >= prev && offsetMS-prev <= duplicateWindowMS {
+			continue
+		}
+		lastTextAt[text] = offsetMS
+		if id != "" {
+			seenIDs[id] = true
+		}
 		item := map[string]any{
-			"id":   fcutil.StrOf(at(comment, "comment_id")),
-			"time": fcutil.Num(at(comment, "expand", "offset_time")) / 1000,
+			"id":   id,
+			"time": float64(offsetMS) / 1000,
 			"text": text,
 		}
 		if color := fcutil.StrOf(at(comment, "common", "content", "color")); color != "" && color != "0" {

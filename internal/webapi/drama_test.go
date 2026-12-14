@@ -43,6 +43,20 @@ func TestParseDramaTabFallback(t *testing.T) {
 	}
 }
 
+func TestParseDramaTabPageReturnsFeedCursor(t *testing.T) {
+	raw := `{"code":0,"data":{"tab_index":0,"tab_item":[{"tab_type":8,"cell_data":[{"next_offset":6,"cell_data":[{"video_data":[{"series_id":"s1","title":"show"}]}]}]}]}}`
+	shows, _, cursor, err := parseDramaTabPage(raw, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor != 6 {
+		t.Fatalf("cursor = %d, want 6", cursor)
+	}
+	if len(shows) != 1 {
+		t.Fatalf("shows = %d, want 1", len(shows))
+	}
+}
+
 func TestBuildDramaEpisodes(t *testing.T) {
 	info := map[string]any{"video_list": []any{
 		map[string]any{"vid": "a", "vid_index": float64(1), "duration": float64(159), "title": "第一集"},

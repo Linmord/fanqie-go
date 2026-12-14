@@ -60,6 +60,24 @@ func pickS(p map[string]any, keys ...string) string {
 	return ""
 }
 
+func pickStrings(p map[string]any, keys ...string) []string {
+	for _, k := range keys {
+		switch values := p[k].(type) {
+		case []string:
+			return values
+		case []any:
+			out := make([]string, 0, len(values))
+			for _, value := range values {
+				if s, ok := value.(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, strings.TrimSpace(s))
+				}
+			}
+			return out
+		}
+	}
+	return nil
+}
+
 // pickN 按顺序取第一个存在的整数参数。
 func pickN(p map[string]any, keys ...string) int {
 	for _, k := range keys {
@@ -287,6 +305,15 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	// dramaPlay(seriesId, videoId) → 短剧分集 + 某一集的 mp4 直链（videoId 空则第一集）
 	m["dramaPlay"] = func(p map[string]any) (any, error) {
 		return svc.DramaPlay(pickS(p, "seriesId", "series_id"), pickS(p, "videoId", "video_id"))
+	}
+	m["dramaCached"] = func(p map[string]any) (any, error) {
+		return svc.CachedDramaVideos(pickStrings(p, "videoIds", "video_ids")), nil
+	}
+	m["dramaDownload"] = func(p map[string]any) (any, error) {
+		return svc.StartDramaDownload(pickS(p, "videoId", "video_id"))
+	}
+	m["dramaDownloadStatus"] = func(p map[string]any) (any, error) {
+		return svc.DramaDownloadStatus(pickS(p, "videoId", "video_id"))
 	}
 	m["ranking"] = func(p map[string]any) (any, error) {
 		rankID := pickS(p, "rankId", "rank_id")
