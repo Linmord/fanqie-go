@@ -40,14 +40,6 @@ type ComicImage struct {
 	Encrypted bool `json:"encrypted,omitempty"`
 }
 
-// ComicWordsPerChapter 书级漫画判定的阈值：每章平均字数低于它才算漫画。
-//
-// 实测（2026-12）：漫画 14~56 字/章，小说最低 1530 字/章（绝世唐门霍雨浩 1 章），
-// 取 500 两头都留足余量。注意这个判据只对没有 comic_book_type / img_number 的
-// 媒体库漫画有效——番茄自有漫画的 word_number 是「图片体积折算」的假字数
-// （微信连三界 3404 字/章、晚上才是女孩子 8927 字/章），靠字数判不出来。
-const ComicWordsPerChapter = 500
-
 // 漫画模式（决定客户端允不允许左右翻页）
 const (
 	// ComicLayoutAll 三种模式都允许（上下 / 日漫 / 普通）
@@ -207,64 +199,59 @@ func comicImagesFromJSON(text string) []ComicImage {
 	return nil
 }
 
-// IsComicBook 书级漫画判定（只用于封面「漫」角标，不用于阅读器）。
+// IsComicInfo 判断一本书是不是漫画。
 //
-// serial_count < 2 的（单章短篇）一律当小说，避免误伤。
-func IsComicBook(wordNum, serialCount float64) bool {
-	if serialCount < 2 || wordNum <= 0 {
-		return false
-	}
-	return wordNum/serialCount < ComicWordsPerChapter
-}
-
-// IsComicInfo 从书目详情判断是不是漫画。多个信号取或，任命中即漫画：
+// comic_book_type 是上游唯一可靠的漫画标记：
+//   - "1"：条漫，只能上下滚；
+//   - "2"：普通漫画，可上下 / 日漫 / 左右翻。
 //
-//  1. comic_book_type 有值（番茄自有漫画独有，小说实测一律没有）；
-//  2. img_number > 0（同上）；
-//  3. genre 为 "1" 或 "6" —— 这是 /api/bookshelf/multidetail（书架、历史条目走的就是它）
-//     唯一稳定的漫画信号。实测：书架/历史里 genre="1" 的条目章节名都是「第N话」，
-//     genre="6" 的是媒体库漫画（罗小黑、避风岛），genre="0" 的全是「第N章」小说。
-//     multidetail 不返回 comic_book_type / word_number，所以这一条不能省。
-//  4. 每章平均字数低于阈值（书级兜底，判据见 IsComicBook）。
+// genre、img_number、word_number 都不能单独判漫画：图文读物也会带插图，
+// genre=1 只是搜索候选，低字数也可能是有声书或短篇。旧缓存里的 comic=true
+// 不是原始书目字段，因此这里也不把布尔 comic 当判据。
 func IsComicInfo(m map[string]any) bool {
 	if len(m) == 0 {
 		return false
 	}
-	if fcutil.StrOf(at(m, "comic_book_type")) != "" {
-		return true
-	}
-	if g := strings.TrimSpace(fcutil.StrOf(at(m, "genre"))); g == "1" || g == "6" {
-		return true
-	}
-	if intOf(at(m, "img_number")) > 0 {
-		return true
-	}
-	return IsComicBook(fcutil.Num(at(m, "word_number")), fcutil.Num(at(m, "serial_count")))
+	t := strings.TrimSpace(fcutil.StrOf(at(m, "comic_book_type")))
+	return t == "1" || t == "2" || IsPictureBookInfo(m)
 }
 
-// IsComicInfoStrict 只按书目详情里的漫画专有信号判断，供搜索、详情与网页书目整形使用。
+// IsPictureBookInfo 识别没有 comic_book_type 的媒体库图书（罗小黑、避风岛）。
+// 它们和带插图的文字书（不白吃、Re:Zero）字段几乎一致，只能靠每章平均字数区分：
+//   - 罗小黑 156/11 ≈ 14 字/章
+//   - 避风岛 382/6 ≈ 64 字/章
+//   - 不白吃 32791/67 ≈ 489 字/章
+//   - Re:Zero 3599457/318 ≈ 11319 字/章
 //
-// 与 IsComicInfo 的区别是不看 genre：搜索列表里 genre="1" 只能说明「可能是漫画」，
-// genre="6" 也可能是普通小说（实测《丰乳肥臀》详情 genre=6），直接拿来判会大面积误伤。
-// 书架/历史仍用宽松的 IsComicInfo，因为 multidetail 不返回 comic_book_type，
-// 那些条目只能靠 genre 兜底。
-func IsComicInfoStrict(m map[string]any) bool {
+// 阈值取 200 字/章、总字数 2000，远离两侧真实样本。章数只认详情接口的
+// chapter_number：搜索结果的 serial_count 在低字数条目上不可靠，不能拿来
+// 把普通小说误判成媒体库漫画。
+func IsPictureBookInfo(m map[string]any) bool {
 	if len(m) == 0 {
 		return false
 	}
-	// 有声书（book_type=1）的 word_number 往往只是朗读稿字数，按「每章平均字数」
-	// 判漫画会把《白鹿原》这类出版小说误伤，必须先排除。
 	if strings.TrimSpace(fcutil.StrOf(at(m, "book_type"))) == "1" {
 		return false
 	}
+	if strings.TrimSpace(fcutil.StrOf(at(m, "genre"))) != "6" {
+		return false
+	}
 	if strings.TrimSpace(fcutil.StrOf(at(m, "comic_book_type"))) != "" {
-		return true
+		return false
 	}
-	if intOf(at(m, "img_number")) > 0 {
-		return true
+	words := fcutil.Num(at(m, "word_number"))
+	if words <= 0 || words > 2000 {
+		return false
 	}
-	return IsComicBook(fcutil.Num(at(m, "word_number")), fcutil.Num(at(m, "serial_count")))
+	chapters := fcutil.Num(at(m, "chapter_number"))
+	if chapters < 2 {
+		return false
+	}
+	return words/chapters < 200
 }
+
+// IsComicInfoStrict 兼容旧调用名；搜索、详情、书架与历史现在都走同一套判定。
+func IsComicInfoStrict(m map[string]any) bool { return IsComicInfo(m) }
 
 // ComicLayout 返回这本书允许的阅读模式：
 //

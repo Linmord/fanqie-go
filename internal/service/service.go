@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/appapi"
@@ -28,6 +29,10 @@ type Service struct {
 	// 每次都打 App 接口会撞上 6 秒节流，一本就要等好几秒。
 	detailMu    sync.Mutex
 	detailCache map[string]detailEntry
+	// audioEditionCache 记录「正文版 → 有声版」的搜索结果。详情接口不返回
+	// 这层关系，只能按书名再搜一次；书架/历史一次补几十本详情时不能每次都搜。
+	audioMu           sync.Mutex
+	audioEditionCache map[string]audioEditionEntry
 }
 
 // 详情缓存有效期：书名封面这类信息变动很慢，10 分钟足够，
@@ -37,14 +42,26 @@ const detailCacheTTL = 10 * time.Minute
 // 缓存条目上限，防止长时间开着把内存撑大（历史 500 本也只会用到几百条）。
 const detailCacheMax = 2000
 
+// 有声版关系变动很慢，缓存久一点；空结果也缓存，避免没有有声版的书反复搜。
+const audioEditionTTL = 24 * time.Hour
+
 type detailEntry struct {
 	book any
 	at   time.Time
 }
 
+type audioEditionEntry struct {
+	id string
+	at time.Time
+}
+
 // New 创建业务门面。
 func New() *Service {
-	return &Service{api: appapi.New(), detailCache: make(map[string]detailEntry)}
+	return &Service{
+		api:               appapi.New(),
+		detailCache:       make(map[string]detailEntry),
+		audioEditionCache: make(map[string]audioEditionEntry),
+	}
 }
 
 // API 暴露底层 App 客户端：正文缓存（chapters）要与网关共用同一个实例，
@@ -73,6 +90,7 @@ func (s *Service) Search(query string) (any, error) {
 	v, err := s.api.SearchBooks(q)
 	if err == nil {
 		if books := BookList(v); len(books) > 0 {
+			books = mergeAudioEditions(books)
 			s.enrichComicCandidates(books)
 			return map[string]any{"source": "app", "count": len(books), "books": books}, nil
 		}
@@ -83,6 +101,87 @@ func (s *Service) Search(query string) (any, error) {
 		"result": web,
 		"note":   "APP 搜索未命中，以下是网页端兜底结果",
 	}, nil
+}
+
+// mergeAudioEditions 把同名有声版合并回正文版。
+//
+// 搜索「Re：从零开始的异世界生活」时，上游会同时返回普通正文版和
+// book_type=1 的有声版。有声版没有目录、字数为 0，点进去读不了正文；
+// 但正文版本身支持听书。这里给正文版补 audio 标记并去掉有声版，
+// 搜索里的「听书」结果就会落回小说正文。
+func mergeAudioEditions(books []any) []any {
+	textByTitle := make(map[string]map[string]any)
+	for _, raw := range books {
+		m, ok := raw.(map[string]any)
+		if !ok || m["audio"] == true || fcutil.Num(m["wordCount"]) <= 0 {
+			continue
+		}
+		key := searchTitleKey(fcutil.StrOf(m["title"]))
+		if key == "" {
+			continue
+		}
+		if prev := textByTitle[key]; prev == nil || fcutil.Num(m["wordCount"]) > fcutil.Num(prev["wordCount"]) {
+			textByTitle[key] = m
+		}
+	}
+	if len(textByTitle) == 0 {
+		return books
+	}
+	drop := make(map[string]bool)
+	for _, raw := range books {
+		m, ok := raw.(map[string]any)
+		if !ok || m["audio"] != true {
+			continue
+		}
+		text := textByTitle[searchTitleKey(fcutil.StrOf(m["title"]))]
+		if text == nil {
+			continue
+		}
+		// 同名不同作者（例如同名网文）不合并，避免把别人的有声版挂到正文上。
+		a, b := primaryAuthorKey(fcutil.StrOf(m["author"])), primaryAuthorKey(fcutil.StrOf(text["author"]))
+		if a != "" && b != "" && a != b {
+			continue
+		}
+		text["audio"] = true
+		if fcutil.StrOf(text["audioBookId"]) == "" {
+			text["audioBookId"] = fcutil.StrOf(m["id"])
+		}
+		drop[fcutil.StrOf(m["id"])] = true
+	}
+	if len(drop) == 0 {
+		return books
+	}
+	out := make([]any, 0, len(books)-len(drop))
+	for _, raw := range books {
+		if m, ok := raw.(map[string]any); ok && drop[fcutil.StrOf(m["id"])] {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return out
+}
+
+// primaryAuthorKey 取第一作者做同名书合并判据。有声版的 author 常写成
+// 「长月达平（主播：空格键，狩生崎）」，正文版则是「长月达平，大塚真一郎，黄敏贤」，
+// 全串比较会把同一本书拆成两条；只比第一作者既能把有声版挂回正文，又不会
+// 把同名不同作者的书误合并。
+func primaryAuthorKey(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "，,、;；/（("); i >= 0 {
+		s = s[:i]
+	}
+	return searchTitleKey(s)
+}
+
+// searchTitleKey 只保留文字和数字，忽略全角/半角标点、空格和大小写差异。
+func searchTitleKey(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // comicCandidateWorkers 搜索回填详情时的并发上限。搜索一次最多 10 条，
@@ -128,13 +227,17 @@ func (s *Service) enrichComicCandidates(books []any) {
 	}
 }
 
-// applyComicDetail 把详情里的漫画结论回填到搜索条目；非漫画保持原样。
+// applyComicDetail 把详情里的漫画结论回填到搜索条目。
+// 详情明确为非漫画时必须清掉旧值：搜索列表可能命中过漫画候选或旧缓存，
+// 留着的 comic/comicLayout 会让图文读物被阅读器当成漫画。
 func applyComicDetail(entry map[string]any, detail any) {
 	d, ok := detail.(map[string]any)
 	if !ok {
 		return
 	}
 	if d["comic"] != true && !appapi.IsComicInfoStrict(d) {
+		delete(entry, "comic")
+		delete(entry, "comicLayout")
 		return
 	}
 	entry["comic"] = true
@@ -144,6 +247,67 @@ func applyComicDetail(entry map[string]any, detail any) {
 	}
 	if layout != "" {
 		entry["comicLayout"] = layout
+	}
+}
+
+// enrichShelfComicCandidates 复核书架条目里的漫画候选。
+//
+// 云书架书目来自 /api/bookshelf/multidetail，它只给 genre、不给 comic_book_type；
+// genre=1 是可靠候选，但必须再用 App 详情确认，否则带插图的出版小说会被误标漫画。
+// limit<=0 表示只清理内部标记、不查详情（历史动辄几百本，不能同步等几十秒）。
+func (s *Service) enrichShelfComicCandidates(items []any, limit int) {
+	type candidate struct {
+		book map[string]any
+		id   string
+	}
+	all := make([]candidate, 0, 8)
+	for _, it := range items {
+		item, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		book, ok := item["book"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if book["comicCandidate"] == true {
+			all = append(all, candidate{book: book, id: fcutil.StrOf(book["id"])})
+		}
+	}
+	work := all
+	if limit > 0 && len(work) > limit {
+		work = work[:limit]
+	}
+	checked := make(map[string]bool, len(work))
+	sem := make(chan struct{}, comicCandidateWorkers)
+	var wg sync.WaitGroup
+	for _, c := range work {
+		if c.id == "" {
+			continue
+		}
+		checked[c.id] = true
+		wg.Add(1)
+		go func(book map[string]any, id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			detail, err := s.BookDetailCached(id)
+			if err != nil {
+				return
+			}
+			applyComicDetail(book, detail)
+			if book["comic"] != true {
+				book["comic"] = false
+			}
+		}(c.book, c.id)
+	}
+	wg.Wait()
+	for _, c := range all {
+		// 超出复核预算的条目保留候选标记，前端先按「漫」展示；
+		// 下次进入详情/书架复核后再落定，避免历史里的漫画永久丢角标。
+		if checked[c.id] {
+			delete(c.book, "comicCandidate")
+		}
 	}
 }
 
@@ -176,8 +340,81 @@ func (s *Service) BookDetailCached(bookID string) (any, error) {
 	if book == nil {
 		return nil, errors.New("未取到该书详情，请确认 book_id")
 	}
+	// 详情接口的 related_audio_book_id 实测恒为 0（Re:Zero 也一样），只有
+	// latest_listen_item_id 能提示本书存在有声版。命中提示时按书名搜一次，
+	// 把有声版 id 写回 audioBookId，前端才能列出真人主播音色并走主播时间轴。
+	if audioID := s.detailAudioEdition(book); audioID != "" {
+		book["audio"] = true
+		book["audioBookId"] = audioID
+	}
 	s.storeDetail(id, book)
 	return book, nil
+}
+
+func (s *Service) detailAudioEdition(book map[string]any) string {
+	if book["audio"] == true || fcutil.Num(book["wordCount"]) <= 0 {
+		return ""
+	}
+	bookID := fcutil.StrOf(book["id"])
+	// 有声版目前集中在出版书（genre=6）：网文搜索上游不返回 book_type=1。
+	// 不收窄范围的话，书架几十本网文每本都要多打一次搜索。
+	if bookID == "" || fcutil.StrOf(book["genre"]) != "6" {
+		return ""
+	}
+	s.audioMu.Lock()
+	if e, ok := s.audioEditionCache[bookID]; ok && time.Since(e.at) < audioEditionTTL {
+		s.audioMu.Unlock()
+		return e.id
+	}
+	s.audioMu.Unlock()
+
+	title := fcutil.StrOf(book["title"])
+	if title == "" {
+		return ""
+	}
+	res, err := s.api.SearchBooks(title)
+	if err != nil {
+		log.Printf("查找有声版失败 book=%s title=%q: %v", bookID, title, err)
+		return ""
+	}
+	found := pickAudioEdition(book, BookList(res))
+	s.audioMu.Lock()
+	if s.audioEditionCache == nil {
+		s.audioEditionCache = make(map[string]audioEditionEntry)
+	}
+	if len(s.audioEditionCache) >= detailCacheMax {
+		s.audioEditionCache = make(map[string]audioEditionEntry)
+	}
+	s.audioEditionCache[bookID] = audioEditionEntry{id: found, at: time.Now()}
+	s.audioMu.Unlock()
+	return found
+}
+
+// pickAudioEdition 从搜索结果里挑同名同作者的有声版。有声版的 author 常带
+// 「（主播：…）」，所以作者只比第一作者，和 mergeAudioEditions 保持一致。
+func pickAudioEdition(book map[string]any, candidates []any) string {
+	titleKey := searchTitleKey(fcutil.StrOf(book["title"]))
+	bookID := fcutil.StrOf(book["id"])
+	authorKey := primaryAuthorKey(fcutil.StrOf(book["author"]))
+	if titleKey == "" {
+		return ""
+	}
+	for _, raw := range candidates {
+		m, ok := raw.(map[string]any)
+		if !ok || m["audio"] != true {
+			continue
+		}
+		id := fcutil.StrOf(m["id"])
+		if id == "" || id == bookID || searchTitleKey(fcutil.StrOf(m["title"])) != titleKey {
+			continue
+		}
+		a := primaryAuthorKey(fcutil.StrOf(m["author"]))
+		if authorKey != "" && a != "" && a != authorKey {
+			continue
+		}
+		return id
+	}
+	return ""
 }
 
 func (s *Service) cachedDetail(id string) (any, bool) {
@@ -286,11 +523,11 @@ func (s *Service) Bookshelf() any { return store.GetBookshelf() }
 
 // CloudShelf 读取番茄账号的云书架（需登录），只取书籍本身。
 func (s *Service) CloudShelf() (any, error) {
-	v, err := account.GetCloudShelf()
+	items, err := s.mergedCloudShelf()
 	if err != nil {
 		return nil, err
 	}
-	items, _ := v.([]any)
+	s.enrichShelfComicCandidates(items, 50)
 	books := make([]any, 0, len(items))
 	for _, it := range items {
 		item, ok := it.(map[string]any)
@@ -310,6 +547,130 @@ func (s *Service) CloudShelf() (any, error) {
 	}, nil
 }
 
+// mergedCloudShelf 把小说书架与视频书架（短剧收藏）并在一起。
+// 视频书架是短剧收藏的唯一正确来源；旧版本把 series_id 当普通书加进小说书架，
+// 这些污染条目会以视频流地址显示成正文，因此同 ID 的小说条目一律先剔除。
+func (s *Service) mergedCloudShelf() ([]any, error) {
+	v, err := account.GetCloudShelf()
+	if err != nil {
+		return nil, err
+	}
+	items, _ := v.([]any)
+	videos, verr := s.videoShelfItems()
+	if verr != nil {
+		log.Printf("短剧书架拉取失败，仅返回小说书架: %v", verr)
+	}
+	return mergeShelfItems(items, videos), nil
+}
+
+// mergeShelfItems 合并小说书架与视频书架。
+// 小说书架里任何带短剧特征的条目都是旧版错误收藏留下的污染数据：
+// 它们可能是已取消收藏的短剧，视频书架里已经找不到同 ID，因此不能只按
+// 当前视频书架 ID 过滤，必须按条目自身的 drama/seriesId/episodeCount 一律剔除。
+func mergeShelfItems(items, videos []any) []any {
+	dramaIDs := make(map[string]bool, len(videos))
+	for _, it := range videos {
+		if b, ok := itemBook(it); ok {
+			dramaIDs[fcutil.StrOf(b["id"])] = true
+		}
+	}
+	out := make([]any, 0, len(items)+len(videos))
+	for _, it := range items {
+		if b, ok := itemBook(it); ok {
+			if fcutil.Truthy(b["drama"]) || fcutil.StrOf(b["seriesId"]) != "" || fcutil.Num(b["episodeCount"]) > 0 {
+				continue
+			}
+			if dramaIDs[fcutil.StrOf(b["id"])] {
+				continue
+			}
+		}
+		out = append(out, it)
+	}
+	out = append(out, videos...)
+	return out
+}
+
+// videoShelfItems 把视频书架整形成与小说书架一致的 BookshelfItem 形状。
+func (s *Service) videoShelfItems() ([]any, error) {
+	cookie := account.GetCookieHeader()
+	if strings.TrimSpace(cookie) == "" {
+		return nil, errors.New("未登录番茄账号")
+	}
+	uid := ""
+	if user, ok := account.GetUser().(map[string]any); ok {
+		uid = fcutil.StrOf(user["id"])
+	}
+	rows, err := s.api.VideoShelf(cookie, uid)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]any, 0, len(rows))
+	for _, r := range rows {
+		ms := r.UpdateMs
+		if ms <= 0 {
+			ms = r.CollectMs
+		}
+		stamp := time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z07:00")
+		status := "连载中"
+		if r.Status == 2 {
+			status = "已完结"
+		}
+		category := r.Category
+		if category == "" {
+			category = "短剧"
+		}
+		book := map[string]any{
+			"id":            r.SeriesID,
+			"title":         r.Title,
+			"author":        "",
+			"cover":         r.Cover,
+			"description":   r.Intro,
+			"category":      category,
+			"wordCount":     0,
+			"status":        status,
+			"latestChapter": "",
+			"drama":         true,
+			"seriesId":      r.SeriesID,
+			"vid":           r.Vid,
+			"episodeCount":  r.EpisodeCount,
+		}
+		out = append(out, map[string]any{
+			"book":                 book,
+			"lastReadChapterId":    "",
+			"lastReadChapterTitle": "",
+			"progress":             0,
+			"addedAt":              stamp,
+			"updatedAt":            stamp,
+		})
+	}
+	return out, nil
+}
+
+// AddVideoToShelf 收藏短剧到视频书架（不能走小说书架的 add）。
+func (s *Service) AddVideoToShelf(seriesID string) error {
+	// 旧版把短剧 series_id 当作普通书加进了小说书架，留下同 ID 的污染条目。
+	// 先清掉它再收藏到视频书架，保证短剧只有视频书架这一条来源。
+	_ = account.RemoveFromCloudShelf(seriesID)
+	return s.api.VideoShelfUpdate(account.GetCookieHeader(), currentUserID(), seriesID, false)
+}
+
+// RemoveVideoFromShelf 从视频书架取消收藏短剧。
+func (s *Service) RemoveVideoFromShelf(seriesID string) error {
+	if err := s.api.VideoShelfUpdate(account.GetCookieHeader(), currentUserID(), seriesID, true); err != nil {
+		return err
+	}
+	// 取消收藏后，旧版留在小说书架里的污染条目会重新露出来，必须一并清掉。
+	_ = account.RemoveFromCloudShelf(seriesID)
+	return nil
+}
+
+func currentUserID() string {
+	if user, ok := account.GetUser().(map[string]any); ok {
+		return fcutil.StrOf(user["id"])
+	}
+	return ""
+}
+
 // History 返回阅读历史：以 /reading/bookapi/read_history/list 为主干（番茄 App「历史」
 // 页用的就是这个，500 条一页可真翻页，且包含只点开过书封页、没读正文的书），
 // 再并上云书架里从没打开过的书。多数历史书并不在书架里，只读云书架会漏掉大半。
@@ -327,20 +688,20 @@ func (s *Service) History() (any, error) {
 	}
 
 	// 云书架补漏：加到书架但从没打开过的书，read_history 里不会有记录。
-	if shelf, serr := account.GetCloudShelf(); serr == nil {
-		if arr, ok := shelf.([]any); ok {
-			for _, it := range arr {
-				b, ok := itemBook(it)
-				if !ok || !fcutil.Truthy(b["id"]) || seen[fcutil.StrOf(b["id"])] {
-					continue
-				}
-				// 没有 lastReadChapterId 的书也带上：前端会把这类条目的章节行渲染成
-				// 「书封页」占位，与番茄 App 的历史页保持一致。
-				seen[fcutil.StrOf(b["id"])] = true
-				items = append(items, it)
+	if shelf, serr := s.mergedCloudShelf(); serr == nil {
+		for _, it := range shelf {
+			b, ok := itemBook(it)
+			if !ok || !fcutil.Truthy(b["id"]) || seen[fcutil.StrOf(b["id"])] {
+				continue
 			}
+			// 没有 lastReadChapterId 的书也带上：前端会把这类条目的章节行渲染成
+			// 「书封页」占位，与番茄 App 的历史页保持一致。
+			seen[fcutil.StrOf(b["id"])] = true
+			items = append(items, it)
 		}
 	}
+	// 历史条数太多，不能在这里逐本查 App 详情；只清掉内部候选标记。
+	s.enrichShelfComicCandidates(items, 0)
 
 	out := make([]any, 0, len(items))
 	for _, it := range items {
@@ -525,6 +886,9 @@ func (s *Service) RankBoard(id string, limit int64) (any, error) {
 	v, err := webapi.GetRankBoard(s.api, strings.TrimSpace(id), limit, account.GetCookieHeader())
 	if err != nil {
 		return nil, fmt.Errorf("取榜单失败: %w", err)
+	}
+	if m, ok := v.(map[string]any); ok {
+		s.enrichComicCandidates(BookList(m["books"]))
 	}
 	return v, nil
 }

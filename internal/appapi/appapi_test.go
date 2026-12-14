@@ -44,40 +44,35 @@ func TestNormalizeSearchBookComicLayout(t *testing.T) {
 	}
 }
 
-func TestIsComicInfoStrictIgnoresGenre(t *testing.T) {
+func TestIsComicInfoOnlyUsesComicBookType(t *testing.T) {
 	cases := []struct {
 		name string
 		m    map[string]any
 		want bool
 	}{
 		{
-			name: "genre=6 的小说不是漫画",
+			name: "genre=6 不是漫画",
 			m: map[string]any{
 				"genre": json.Number("6"), "word_number": json.Number("700000"), "serial_count": json.Number("100"),
 			},
 			want: false,
 		},
 		{
-			name: "genre=1 但无漫画专有字段，只能当候选",
+			name: "genre=1 只能当搜索候选",
 			m: map[string]any{
 				"genre": json.Number("1"), "word_number": json.Number("1838222"), "serial_count": json.Number("540"),
 			},
 			want: false,
 		},
 		{
-			name: "comic_book_type 有值",
-			m:    map[string]any{"comic_book_type": json.Number("2")},
-			want: true,
-		},
-		{
-			name: "img_number 大于 0",
+			name: "有插图不是漫画",
 			m:    map[string]any{"img_number": json.Number("5552")},
-			want: true,
+			want: false,
 		},
 		{
 			name: "每章平均字数低于阈值",
 			m:    map[string]any{"word_number": json.Number("140"), "serial_count": json.Number("10")},
-			want: true,
+			want: false,
 		},
 		{
 			name: "有声书字数低但不是漫画",
@@ -86,11 +81,74 @@ func TestIsComicInfoStrictIgnoresGenre(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name: "comic_book_type=0 不是漫画",
+			m:    map[string]any{"comic_book_type": json.Number("0")},
+			want: false,
+		},
+		{
+			name: "未知 comic_book_type 不是漫画",
+			m:    map[string]any{"comic_book_type": json.Number("3")},
+			want: false,
+		},
+		{
+			name: "comic_book_type=1 是条漫",
+			m:    map[string]any{"comic_book_type": json.Number("1")},
+			want: true,
+		},
+		{
+			name: "comic_book_type=2 是普通漫画",
+			m:    map[string]any{"comic_book_type": json.Number("2")},
+			want: true,
+		},
+		{
+			name: "媒体库图书 罗小黑是漫画",
+			m: map[string]any{
+				"genre": json.Number("6"), "word_number": json.Number("156"), "chapter_number": json.Number("11"),
+			},
+			want: true,
+		},
+		{
+			name: "媒体库图书 避风岛是漫画",
+			m: map[string]any{
+				"genre": json.Number("6"), "word_number": json.Number("382"), "chapter_number": json.Number("6"),
+			},
+			want: true,
+		},
+		{
+			name: "不白吃是带图正文不是漫画",
+			m: map[string]any{
+				"genre": json.Number("6"), "word_number": json.Number("32791"), "chapter_number": json.Number("67"),
+			},
+			want: false,
+		},
+		{
+			name: "ReZero 是带图正文不是漫画",
+			m: map[string]any{
+				"genre": json.Number("6"), "word_number": json.Number("3599457"), "chapter_number": json.Number("318"),
+			},
+			want: false,
+		},
 	}
 	for _, tc := range cases {
+		if got := IsComicInfo(tc.m); got != tc.want {
+			t.Fatalf("%s: IsComicInfo = %v, want %v", tc.name, got, tc.want)
+		}
 		if got := IsComicInfoStrict(tc.m); got != tc.want {
 			t.Fatalf("%s: IsComicInfoStrict = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestComicLayout(t *testing.T) {
+	if got := ComicLayout(map[string]any{"comic_book_type": json.Number("1")}); got != ComicLayoutVertical {
+		t.Fatalf("comic_book_type=1 layout = %q, want %q", got, ComicLayoutVertical)
+	}
+	if got := ComicLayout(map[string]any{"comic_book_type": json.Number("2")}); got != ComicLayoutAll {
+		t.Fatalf("comic_book_type=2 layout = %q, want %q", got, ComicLayoutAll)
+	}
+	if got := ComicLayout(map[string]any{"comic_book_type": json.Number("0")}); got != "" {
+		t.Fatalf("comic_book_type=0 layout = %q, want empty", got)
 	}
 }
 
@@ -135,16 +193,17 @@ func TestNormalizeBookAudiobook(t *testing.T) {
 	}
 }
 
-func TestNormalizeBookGenreSixNotComic(t *testing.T) {
+func TestNormalizeBookRejectsHeuristicComicSignals(t *testing.T) {
 	got := NormalizeBook(map[string]any{
 		"book_id":      json.Number("7352804755527191614"),
 		"book_name":    "丰乳肥臀",
 		"genre":        json.Number("6"),
-		"word_number":  json.Number("700000"),
-		"serial_count": json.Number("100"),
+		"img_number":   json.Number("4"),
+		"word_number":  json.Number("120"),
+		"serial_count": json.Number("10"),
 	})
 	if got == nil || got["comic"] != nil {
-		t.Fatalf("genre=6 的小说详情不能标漫画：%#v", got)
+		t.Fatalf("genre / 插图 / 低字数都不能单独标漫画：%#v", got)
 	}
 }
 
@@ -187,6 +246,19 @@ func TestParseChapterXhtmlBlkFallback(t *testing.T) {
 	}
 }
 
+func TestParseChapterXhtmlTitleOnly(t *testing.T) {
+	x := `<body class="cp2Bg"><h1 class="chapterTitle"><blk p_idx="10000">欧洲</blk></h1></body>`
+	ch := ParseChapterXhtml(x)
+	wantP := []string{"欧洲"}
+	wantI := []int64{-1}
+	if !reflect.DeepEqual(ch.Paragraphs, wantP) {
+		t.Fatalf("纯标题页应保留标题：got=%q want=%q", ch.Paragraphs, wantP)
+	}
+	if !reflect.DeepEqual(ch.ParaIdx, wantI) {
+		t.Fatalf("纯标题页索引不符：got=%v want=%v", ch.ParaIdx, wantI)
+	}
+}
+
 func TestParaBusinessUTF16WordPos(t *testing.T) {
 	pb := paraBusiness("bk", 2, "a你😀b")
 	pos := pb["pos_v1"].(map[string]any)
@@ -225,5 +297,42 @@ func TestLooksTruncated(t *testing.T) {
 	}
 	if LooksTruncated("") || LooksTruncated(`{"picInfos":[]}`) {
 		t.Fatalf("empty and comic JSON must not be flagged as truncated")
+	}
+}
+
+func TestNarrationTitleKey(t *testing.T) {
+	cases := []struct {
+		title string
+		part  bool
+		want  string
+	}{
+		{"第一章 开端的终结", true, "开端的终结"},
+		{"001 开端的终结（一）", true, "开端的终结"},
+		{"001 开端的终结（一）", false, "开端的终结一"},
+		{"第12章：重逢", true, "重逢"},
+		{"序章", true, "序章"},
+	}
+	for _, c := range cases {
+		if got := narrationTitleKey(c.title, c.part); got != c.want {
+			t.Errorf("narrationTitleKey(%q,%v) = %q, want %q", c.title, c.part, got, c.want)
+		}
+	}
+}
+
+func TestMatchNarrationChapter(t *testing.T) {
+	audio := []narrationChapter{
+		{id: "a0", title: "000 精彩片花", index: 0},
+		{id: "a1", title: "001 开端的终结（一）", index: 1},
+		{id: "a2", title: "002 开端的终结（二）", index: 2},
+		{id: "a3", title: "003 王都", index: 3},
+	}
+	body := narrationChapter{id: "b4", title: "第一章 开端的终结", index: 4}
+	got, ok := matchNarrationChapter(body, []narrationChapter{body}, audio)
+	if !ok || got.id != "a1" {
+		t.Fatalf("正文第一章应匹配有声第一段：%#v %v", got, ok)
+	}
+	got, ok = matchNarrationChapter(narrationChapter{id: "b5", title: "第二章 王都"}, []narrationChapter{body}, audio)
+	if !ok || got.id != "a3" {
+		t.Fatalf("正文第二章应匹配王都：%#v %v", got, ok)
 	}
 }

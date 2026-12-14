@@ -1,0 +1,200 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"fanqie-go/internal/audiodrm"
+	"fanqie-go/internal/service"
+)
+
+type audioCacheQuery struct {
+	BookID     string
+	ChapterIDs []string
+	ToneID     string
+	KeepItemID string
+}
+
+func audioCacheStrings(p map[string]any, keys ...string) []string {
+	for _, key := range keys {
+		v, ok := p[key]
+		if !ok || v == nil {
+			continue
+		}
+		switch value := v.(type) {
+		case []string:
+			return value
+		case []any:
+			out := make([]string, 0, len(value))
+			for _, item := range value {
+				out = append(out, strings.TrimSpace(fmt.Sprint(item)))
+			}
+			return out
+		case string:
+			return strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == '\n' })
+		}
+	}
+	return nil
+}
+
+func readAudioCacheQuery(svc *service.Service, p map[string]any) (audioCacheQuery, error) {
+	q := audioCacheQuery{
+		BookID:     pickS(p, "bookId", "book_id"),
+		ChapterIDs: audioCacheStrings(p, "chapterIds", "chapter_ids", "chapters"),
+		ToneID:     pickS(p, "toneId", "tone_id", "tone"),
+		KeepItemID: pickS(p, "keepItemId", "keep_item_id", "keep"),
+	}
+	if !audiodrm.ValidID(q.ToneID) {
+		return q, errors.New("音色 id 不合法")
+	}
+	if len(q.ChapterIDs) == 0 && q.BookID != "" {
+		ids, err := chapterIDs(svc, q.BookID)
+		if err != nil {
+			return q, err
+		}
+		q.ChapterIDs = ids
+	}
+	seen := make(map[string]bool, len(q.ChapterIDs))
+	ids := make([]string, 0, len(q.ChapterIDs))
+	for _, id := range q.ChapterIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		if !audiodrm.ValidID(id) {
+			return q, errors.New("章节 id 不合法")
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return q, errors.New("缺少章节 id")
+	}
+	if q.KeepItemID != "" && !audiodrm.ValidID(q.KeepItemID) {
+		return q, errors.New("当前播放章节 id 不合法")
+	}
+	q.ChapterIDs = ids
+	return q, nil
+}
+
+func audioCacheStats(svc *service.Service, p map[string]any) (any, error) {
+	q, err := readAudioCacheQuery(svc, p)
+	if err != nil {
+		return nil, err
+	}
+	items := audiodrm.CacheStats(q.ChapterIDs, q.ToneID)
+	cached := 0
+	var bytes int64
+	for _, item := range items {
+		if item.Exists {
+			cached++
+		}
+		bytes += item.Bytes
+	}
+	return map[string]any{
+		"bookId": q.BookID,
+		"toneId": q.ToneID,
+		"total":  len(items),
+		"cached": cached,
+		"bytes":  bytes,
+		"items":  items,
+	}, nil
+}
+
+func audioCacheClear(svc *service.Service, p map[string]any) (any, error) {
+	q, err := readAudioCacheQuery(svc, p)
+	if err != nil {
+		return nil, err
+	}
+	removed, bytes, skipped, err := audiodrm.ClearCache(q.ChapterIDs, q.ToneID, q.KeepItemID)
+	if err != nil {
+		return nil, err
+	}
+	if skipped == nil {
+		skipped = []string{}
+	}
+	return map[string]any{
+		"bookId":  q.BookID,
+		"toneId":  q.ToneID,
+		"removed": removed,
+		"bytes":   bytes,
+		"skipped": skipped,
+	}, nil
+}
+
+func audioCacheParams(r *http.Request) (map[string]any, error) {
+	if r.Method == http.MethodGet {
+		q := r.URL.Query()
+		return map[string]any{
+			"bookId":     q.Get("bookId"),
+			"chapterIds": q.Get("chapters"),
+			"toneId":     q.Get("tone"),
+			"keepItemId": q.Get("keep"),
+		}, nil
+	}
+	if r.Method != http.MethodPost {
+		return nil, errors.New("只支持 GET 或 POST")
+	}
+	defer r.Body.Close()
+	var p map[string]any
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&p); err != nil {
+		return nil, errors.New("请求体不是合法 JSON")
+	}
+	return p, nil
+}
+
+func writeAudioCacheJSON(w http.ResponseWriter, status int, value any, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if err != nil {
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func (g *gateway) handleAudioCacheStats() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, err := audioCacheParams(r)
+		if err != nil {
+			writeAudioCacheJSON(w, http.StatusBadRequest, nil, err)
+			return
+		}
+		value, err := audioCacheStats(g.svc, p)
+		if err != nil {
+			writeAudioCacheJSON(w, http.StatusBadRequest, nil, err)
+			return
+		}
+		writeAudioCacheJSON(w, http.StatusOK, value, nil)
+	}
+}
+
+func (g *gateway) handleAudioCacheClear(token string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requestTokenValid(r, token) {
+			writeAudioCacheJSON(w, http.StatusForbidden, nil, errors.New("token 无效"))
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeAudioCacheJSON(w, http.StatusMethodNotAllowed, nil, errors.New("只支持 POST"))
+			return
+		}
+		p, err := audioCacheParams(r)
+		if err != nil {
+			writeAudioCacheJSON(w, http.StatusBadRequest, nil, err)
+			return
+		}
+		value, err := audioCacheClear(g.svc, p)
+		if err != nil {
+			writeAudioCacheJSON(w, http.StatusInternalServerError, nil, err)
+			return
+		}
+		writeAudioCacheJSON(w, http.StatusOK, value, nil)
+	}
+}

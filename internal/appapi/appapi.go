@@ -86,6 +86,8 @@ type AppApi struct {
 	st          appState
 	lastMu      sync.Mutex
 	lastRequest time.Time
+	narrationMu sync.Mutex
+	narration   map[string]narrationCatalog
 }
 
 // New 构造客户端
@@ -937,16 +939,52 @@ func (a *AppApi) AudioTimepoints(bookID, itemID, toneID string) (any, error) {
 	return points, nil
 }
 
+// narrationChapter 是一条有声书目录项；标题用于把正文目录映射到有声目录。
+type narrationChapter struct {
+	id    string
+	title string
+	index int
+}
+
+type narrationCatalog struct {
+	at    time.Time
+	items []narrationChapter
+}
+
+type narrationStart struct {
+	para  float64
+	start float64
+}
+
 // AudioNarration 真人主播：小说章节对应到有声书里的哪一章，以及每段从第几毫秒开始。
-// 章节交界处偶尔有一段算到相邻音频里，取占多数的那个音频（对应 appapi.rs audio_narration）
+//
+// 旧实现用 req_type=3 的 para_match_data.text_para_match_data[abookID]，但 2026-12
+// 实测该字段对正文版/有声版都返回 null，主播永远不可用。新路径改用有声版目录
+// 按标题匹配章节，再用 req_type=2 取整章时间轴；旧路径保留，能返回数据时仍优先。
 func (a *AppApi) AudioNarration(bookID, itemID, abookID string) (any, error) {
-	payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
+	payload, legacyErr := a.audioCall("/reader/audio/timepoint/", [][2]string{
 		{"book_id", bookID}, {"item_id", itemID}, {"tone_id", "0"}, {"req_type", "3"},
 	})
-	if err != nil {
-		return nil, err
+	var legacyRows []any
+	if legacyErr == nil {
+		legacyRows, _ = at(at(at(payload, "para_match_data"), "text_para_match_data"), abookID).([]any)
 	}
-	rows, _ := at(at(at(payload, "para_match_data"), "text_para_match_data"), abookID).([]any)
+	if len(legacyRows) > 0 {
+		if info, err := a.narrationFromLegacy(legacyRows, abookID); err == nil {
+			return info, nil
+		}
+	}
+	info, err := a.narrationFromCatalog(bookID, itemID, abookID)
+	if err == nil {
+		return info, nil
+	}
+	if legacyErr != nil {
+		return nil, legacyErr
+	}
+	return nil, err
+}
+
+func (a *AppApi) narrationFromLegacy(rows []any, abookID string) (map[string]any, error) {
 	type countEntry struct {
 		id string
 		n  int
@@ -954,6 +992,9 @@ func (a *AppApi) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	count := []countEntry{}
 	for _, r := range rows {
 		k := fcutil.StrOf(at(r, "item_id"))
+		if k == "" {
+			continue
+		}
 		found := false
 		for i := range count {
 			if count[i].id == k {
@@ -976,16 +1017,16 @@ func (a *AppApi) AudioNarration(bookID, itemID, abookID string) (any, error) {
 		return nil, errors.New("主播还没录到这一章，可以换 AI 音色")
 	}
 	audioID := count[best].id
-	type paraStart struct {
-		para  float64
-		start float64
-	}
-	starts := []paraStart{}
+	starts := []narrationStart{}
 	for _, r := range rows {
 		if fcutil.StrOf(at(r, "item_id")) == audioID {
-			starts = append(starts, paraStart{fcutil.Num(at(r, "para")), fcutil.Num(at(r, "start_time"))})
+			starts = append(starts, narrationStart{fcutil.Num(at(r, "para")), fcutil.Num(at(r, "start_time"))})
 		}
 	}
+	return narrationInfo(a, audioID, starts)
+}
+
+func narrationInfo(a *AppApi, audioID string, starts []narrationStart) (map[string]any, error) {
 	sort.SliceStable(starts, func(i, j int) bool { return starts[i].start < starts[j].start })
 	points := make([]any, 0, len(starts))
 	for i, s := range starts {
@@ -1007,4 +1048,181 @@ func (a *AppApi) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	}
 	info["points"] = points
 	return info, nil
+}
+
+func (a *AppApi) narrationFromCatalog(bookID, itemID, abookID string) (map[string]any, error) {
+	body, err := a.cachedNarrationCatalog(bookID)
+	if err != nil {
+		return nil, err
+	}
+	bodyItem, _ := findNarrationChapter(body, itemID)
+	audio, err := a.cachedNarrationCatalog(abookID)
+	if err != nil {
+		return nil, err
+	}
+	if len(audio) == 0 {
+		return nil, errors.New("有声目录为空，主播还没录到这一章")
+	}
+	audioItem, ok := matchNarrationChapter(bodyItem, body, audio)
+	if !ok {
+		return nil, errors.New("主播还没录到这一章，可以换 AI 音色")
+	}
+	starts := []narrationStart{}
+	if payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
+		{"book_id", abookID}, {"item_id", audioItem.id}, {"tone_id", "0"}, {"req_type", "2"},
+	}); err == nil {
+		for _, r := range arrAt(at(payload, "data"), "time_points") {
+			starts = append(starts, narrationStart{fcutil.Num(at(r, "start_para")), fcutil.Num(at(r, "start_time"))})
+		}
+	}
+	return narrationInfo(a, audioItem.id, starts)
+}
+
+func (a *AppApi) cachedNarrationCatalog(bookID string) ([]narrationChapter, error) {
+	now := time.Now()
+	a.narrationMu.Lock()
+	if ent, ok := a.narration[bookID]; ok && now.Sub(ent.at) < 15*time.Minute {
+		items := append([]narrationChapter(nil), ent.items...)
+		a.narrationMu.Unlock()
+		return items, nil
+	}
+	a.narrationMu.Unlock()
+
+	raw, err := a.Catalog(bookID)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]narrationChapter, 0, len(raw))
+	for i, r := range raw {
+		m, ok := r.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := fcutil.StrOf(at(m, "item_id"))
+		if id == "" {
+			continue
+		}
+		title := fcutil.StrOf(at(m, "title"))
+		if title == "" {
+			title = fmt.Sprintf("第%d章", i+1)
+		}
+		items = append(items, narrationChapter{id: id, title: title, index: i})
+	}
+
+	a.narrationMu.Lock()
+	if a.narration == nil {
+		a.narration = make(map[string]narrationCatalog)
+	}
+	if len(a.narration) >= 8 {
+		oldestKey := ""
+		var oldest time.Time
+		for k, v := range a.narration {
+			if oldestKey == "" || v.at.Before(oldest) {
+				oldestKey, oldest = k, v.at
+			}
+		}
+		delete(a.narration, oldestKey)
+	}
+	a.narration[bookID] = narrationCatalog{at: now, items: items}
+	a.narrationMu.Unlock()
+	return items, nil
+}
+
+func findNarrationChapter(items []narrationChapter, id string) (narrationChapter, bool) {
+	for _, it := range items {
+		if it.id == strings.TrimSpace(id) {
+			return it, true
+		}
+	}
+	return narrationChapter{}, false
+}
+
+var (
+	narrationLeading = regexp.MustCompile(`^(?:第[0-9一二三四五六七八九十百千零两]+[章节回卷集部篇]?|[0-9]{1,4}|[一二三四五六七八九十百千零两]{1,4}[、.．])\s*[:：、.．\-—]*\s*`)
+	narrationPart    = regexp.MustCompile(`[（(][一二三四五六七八九十百千零两0-9]{1,4}[）)]$`)
+	narrationPunct   = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+)
+
+func narrationTitleKey(title string, stripPart bool) string {
+	s := strings.TrimSpace(title)
+	for {
+		t := narrationLeading.ReplaceAllString(s, "")
+		if t == s {
+			break
+		}
+		s = strings.TrimSpace(t)
+	}
+	if stripPart {
+		for {
+			t := strings.TrimSpace(narrationPart.ReplaceAllString(s, ""))
+			if t == s {
+				break
+			}
+			s = t
+		}
+	}
+	return narrationPunct.ReplaceAllString(strings.ToLower(s), "")
+}
+
+func matchNarrationChapter(body narrationChapter, bodyAll, audio []narrationChapter) (narrationChapter, bool) {
+	full := narrationTitleKey(body.title, false)
+	base := narrationTitleKey(body.title, true)
+	if full != "" {
+		for _, it := range audio {
+			if narrationTitleKey(it.title, false) == full {
+				return it, true
+			}
+		}
+	}
+	if base != "" {
+		for _, it := range audio {
+			if narrationTitleKey(it.title, true) == base {
+				return it, true
+			}
+		}
+		best := -1
+		bestScore := 0
+		for i, it := range audio {
+			key := narrationTitleKey(it.title, true)
+			if key == "" {
+				continue
+			}
+			score := 0
+			if strings.Contains(key, base) {
+				score = len([]rune(base)) * 2
+			} else if strings.Contains(base, key) {
+				score = len([]rune(key)) * 2
+			} else {
+				score = commonPrefixRunes(base, key)
+			}
+			if score >= 4 && score > bestScore {
+				best, bestScore = i, score
+			}
+		}
+		if best >= 0 {
+			return audio[best], true
+		}
+	}
+	// 标题信息太少（例如正文只有「第一章」）时按全书位置比例兜底。
+	if body.index >= 0 && len(bodyAll) > 0 && len(audio) > 0 {
+		idx := body.index * len(audio) / len(bodyAll)
+		if idx >= len(audio) {
+			idx = len(audio) - 1
+		}
+		return audio[idx], true
+	}
+	return narrationChapter{}, false
+}
+
+func commonPrefixRunes(a, b string) int {
+	ar, br := []rune(a), []rune(b)
+	n := len(ar)
+	if len(br) < n {
+		n = len(br)
+	}
+	i := 0
+	for i < n && ar[i] == br[i] {
+		i++
+	}
+	return i
 }

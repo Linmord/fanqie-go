@@ -74,6 +74,75 @@ func TestBuildShelfItemFinished(t *testing.T) {
 	}
 }
 
+func TestBuildShelfItemBookTypeAndComic(t *testing.T) {
+	comic := buildShelfItem("4", map[string]any{
+		"book_name": "我的微信连三界", "comic_book_type": json.Number("2"),
+	}, nil, 0)
+	comicBook, _ := comic["book"].(map[string]any)
+	if comicBook["comic"] != true || comicBook["comicLayout"] != "all" {
+		t.Fatalf("漫画字段不符：%#v", comicBook)
+	}
+
+	vertical := buildShelfItem("5", map[string]any{
+		"book_name": "晚上才是女孩子", "comic_book_type": json.Number("1"),
+	}, nil, 0)
+	verticalBook, _ := vertical["book"].(map[string]any)
+	if verticalBook["comic"] != true || verticalBook["comicLayout"] != "vertical" {
+		t.Fatalf("条漫字段不符：%#v", verticalBook)
+	}
+}
+
+func TestBuildShelfItemAudiobookAndIllustratedNovel(t *testing.T) {
+	audio := buildShelfItem("6", map[string]any{
+		"book_name": "白鹿原", "book_type": json.Number("1"),
+		"genre": json.Number("1"), "img_number": json.Number("4"),
+		"word_number": json.Number("100"), "serial_count": json.Number("10"),
+	}, nil, 0)
+	audioBook, _ := audio["book"].(map[string]any)
+	if audioBook["audio"] != true || audioBook["bookType"] != "1" {
+		t.Fatalf("有声书字段不符：%#v", audioBook)
+	}
+	if audioBook["comic"] == true {
+		t.Fatalf("有声书不能标漫画：%#v", audioBook)
+	}
+	if _, ok := audioBook["comicLayout"]; ok {
+		t.Fatalf("有声书不能带漫画排版：%#v", audioBook)
+	}
+
+	illustrated := buildShelfItem("7", map[string]any{
+		"book_name": "不白吃漫画这就是世界美食", "genre": json.Number("1"),
+		"img_number": json.Number("4"), "word_number": json.Number("140"),
+		"serial_count": json.Number("10"),
+	}, nil, 0)
+	illustratedBook, _ := illustrated["book"].(map[string]any)
+	if illustratedBook["comic"] == true {
+		t.Fatalf("图文读物不能标漫画：%#v", illustratedBook)
+	}
+	if illustratedBook["comicCandidate"] != true {
+		t.Fatalf("genre=1 应交给详情复核：%#v", illustratedBook)
+	}
+	if _, ok := illustratedBook["comicLayout"]; ok {
+		t.Fatalf("图文读物不能带漫画排版：%#v", illustratedBook)
+	}
+}
+
+func TestBuildShelfItemDramaGenre(t *testing.T) {
+	item := buildShelfItem("7686055067232783385", map[string]any{
+		"book_name": "我跟大明太子摊牌了", "genre": json.Number("205"),
+		"serial_count": json.Number("170"), "book_type": json.Number("0"),
+	}, nil, 0)
+	book, _ := item["book"].(map[string]any)
+	if book["drama"] != true || book["seriesId"] != "7686055067232783385" {
+		t.Fatalf("短剧标记不符：%#v", book)
+	}
+	if book["episodeCount"] != json.Number("170") {
+		t.Fatalf("集数不符：%#v", book["episodeCount"])
+	}
+	if book["comic"] == true {
+		t.Fatalf("短剧不能标漫画：%#v", book)
+	}
+}
+
 // read_history 的条目里 book_id 会以 float64 出现（数值型 JSON），
 // book_id_str 才是精确字符串——18 位数字用 float64 会丢精度，必须优先取它。
 func TestReadHistoryBookIDPrecision(t *testing.T) {

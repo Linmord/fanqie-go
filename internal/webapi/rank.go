@@ -18,6 +18,7 @@ package webapi
 
 import (
 	"fmt"
+	"strings"
 
 	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/fcutil"
@@ -158,6 +159,10 @@ func normalizeRankBook(v any) (map[string]any, bool) {
 	if v == nil {
 		return nil, false
 	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, false
+	}
 	id := fcutil.StrOf(at(v, "book_id"))
 	if id == "" {
 		return nil, false
@@ -182,6 +187,27 @@ func normalizeRankBook(v any) (map[string]any, bool) {
 	}
 	if sc := fcutil.Num(at(v, "all_bookshelf_count")); sc > 0 {
 		out["shelfCount"] = fcutil.NumJSON(sc)
+	}
+	if bookType := strings.TrimSpace(fcutil.StrOf(at(v, "book_type"))); bookType != "" {
+		out["bookType"] = bookType
+		if bookType == "1" {
+			out["audio"] = true
+		}
+	}
+	if genre := strings.TrimSpace(fcutil.StrOf(at(v, "genre"))); genre != "" {
+		out["genre"] = genre
+	}
+	if appapi.IsDramaInfo(m) {
+		out["drama"] = true
+		out["seriesId"] = id
+	} else if appapi.IsComicInfoStrict(m) {
+		out["comic"] = true
+		if layout := appapi.ComicLayout(m); layout != "" {
+			out["comicLayout"] = layout
+		}
+	} else if strings.TrimSpace(fcutil.StrOf(at(v, "book_type"))) != "1" &&
+		strings.TrimSpace(fcutil.StrOf(at(v, "genre"))) == "1" {
+		out["comicCandidate"] = true
 	}
 	return out, true
 }

@@ -346,6 +346,12 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["audioNarration"] = func(p map[string]any) (any, error) {
 		return svc.AudioNarration(pickS(p, "bookId", "book_id"), pickS(p, "itemId", "item_id"), pickS(p, "abookId", "abook_id"))
 	}
+	m["audioCacheStats"] = func(p map[string]any) (any, error) {
+		return audioCacheStats(svc, p)
+	}
+	m["audioCacheClear"] = func(p map[string]any) (any, error) {
+		return audioCacheClear(svc, p)
+	}
 
 	// ---- 本地书架 / 设置 / 书签 ----
 
@@ -446,15 +452,17 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["getCloudShelf"] = func(map[string]any) (any, error) {
 		// 断网时云书架拉不到，但本地存着上一次同步的结果：给出去比报错好，
 		// 前端那句话也就不会糊到用户脸上。
-		var v any
+		var items []any
 		var err error
 		if !netstate.Offline() {
-			v, err = account.GetCloudShelf()
-			if err != nil {
+			v, serr := svc.CloudShelf()
+			err = serr
+			if serr != nil {
 				netstate.Note(err)
+			} else if payload, ok := v.(map[string]any); ok {
+				items, _ = payload["items"].([]any)
 			}
 		}
-		items, _ := v.([]any)
 		if items == nil {
 			// 拉不到就用本地书架顶着：里面已经是上一次同步合并后的结果，
 			// 断网时用户看到的书架不该是空的。
@@ -507,6 +515,13 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["removeFromCloudShelf"] = func(p map[string]any) (any, error) {
 		return nil, account.RemoveFromCloudShelf(pickS(p, "bookId", "book_id"))
 	}
+	// 短剧收藏走独立的视频书架接口，不能复用小说书架的 add/delete。
+	m["addVideoToCloudShelf"] = func(p map[string]any) (any, error) {
+		return nil, svc.AddVideoToShelf(pickS(p, "seriesId", "series_id", "bookId", "book_id"))
+	}
+	m["removeVideoFromCloudShelf"] = func(p map[string]any) (any, error) {
+		return nil, svc.RemoveVideoFromShelf(pickS(p, "seriesId", "series_id", "bookId", "book_id"))
+	}
 	m["updateCloudProgress"] = func(p map[string]any) (any, error) {
 		return nil, account.UpdateCloudProgress(
 			pickS(p, "bookId", "book_id"), pickS(p, "itemId", "item_id"),
@@ -553,9 +568,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		}
 		// from / to 是用户在正文页自己圈的范围，不传就是整本
 		opts := offline.Options{
-			From:  pickS(p, "from", "startChapterId", "start_chapter_id"),
-			To:    pickS(p, "to", "endChapterId", "end_chapter_id"),
-			Cover: pickS(p, "cover"),
+			From:        pickS(p, "from", "startChapterId", "start_chapter_id"),
+			To:          pickS(p, "to", "endChapterId", "end_chapter_id"),
+			Cover:       pickS(p, "cover"),
+			ComicLayout: pickS(p, "comicLayout", "comic_layout"),
 		}
 		it, err := offline.Start(svc.API(), bookID, title, ids, opts)
 		if err != nil {
@@ -670,9 +686,10 @@ func offlineItem(it offline.Item) map[string]any {
 		"startedAt": it.StartedAt,
 		"updatedAt": it.UpdatedAt,
 		// 漫画书：comic 用来显示「漫」角标，images/imagesDone 显示图片下载进度
-		"comic":      it.Comic,
-		"images":     it.Images,
-		"imagesDone": it.ImagesDone,
+		"comic":       it.Comic,
+		"comicLayout": it.ComicLayout,
+		"images":      it.Images,
+		"imagesDone":  it.ImagesDone,
 		// chapters / cached 给「已缓存 12 / 540 章」，小说和漫画都适用
 		"chapters": it.Chapters,
 		"cached":   it.Cached,
@@ -765,7 +782,11 @@ func backfillBooks(items []any, limit int, detail func(string) (any, error)) {
 			}
 		}
 	}
-	fields := []string{"author", "category", "wordCount", "cover", "latestChapter", "description", "comic", "comicLayout"}
+	// comic/comicLayout 的权威来源是服务端：本地书架里可能还留着旧版本的
+	// 误判（Re:Zero 这类图文小说被标成漫画），从缓存回填会把刚纠正的
+	// comic=false 又覆盖成 true。这里只补书目信息字段。
+	cacheFields := []string{"author", "category", "wordCount", "cover", "latestChapter", "description"}
+	detailFields := append(append([]string{}, cacheFields...), "comic", "comicLayout")
 
 	need := make([]map[string]any, 0, len(items))
 	for _, it := range items {
@@ -773,8 +794,11 @@ func backfillBooks(items []any, limit int, detail func(string) (any, error)) {
 		if !ok {
 			continue
 		}
+		if fcutil.Truthy(book["drama"]) {
+			continue
+		}
 		if c, ok := cached[fcutil.StrOf(book["id"])].(map[string]any); ok {
-			for _, k := range fields {
+			for _, k := range cacheFields {
 				if !fcutil.Truthy(book[k]) && fcutil.Truthy(c[k]) {
 					book[k] = c[k]
 				}
@@ -810,7 +834,7 @@ func backfillBooks(items []any, limit int, detail func(string) (any, error)) {
 			if err != nil {
 				return
 			}
-			for _, k := range fields {
+			for _, k := range detailFields {
 				if x := mget(v, k); fcutil.Truthy(x) {
 					b[k] = x
 				}

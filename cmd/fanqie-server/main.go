@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -255,6 +256,8 @@ func main() {
 	mux.HandleFunc("/audio/", g.handleAudioStream())
 	// 听书准备进度：前端「正在准备音频…」时轮询，显示下载/解码真实百分比
 	mux.HandleFunc("/audio-progress", g.handleAudioProgress())
+	mux.HandleFunc("/audio-cache/stats", g.handleAudioCacheStats())
+	mux.HandleFunc("/audio-cache/clear", g.handleAudioCacheClear(tk))
 	// 短剧：源是 HEVC + CENC 加密，浏览器播不了。这里现场解密转成 H.264 再喂 <video>，
 	// 转好的成品落在 <root>/data/drama 下，第二次起直接发文件（支持 Range）。
 	mux.HandleFunc("/drama-stream/", g.handleDramaStream())
@@ -510,7 +513,7 @@ func serveOfflineCover(w http.ResponseWriter, r *http.Request) {
 // handleWS 接受连接并在单条连接上并发处理请求。
 func (g *gateway) handleWS(token string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("token") != token {
+		if !requestTokenValid(r, token) {
 			http.Error(w, "token 无效", http.StatusUnauthorized)
 			return
 		}
@@ -557,6 +560,11 @@ func (g *gateway) handleWS(token string) http.HandlerFunc {
 			go g.dispatch(ctx, data, send)
 		}
 	}
+}
+
+func requestTokenValid(r *http.Request, token string) bool {
+	got := r.URL.Query().Get("token")
+	return token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
 }
 
 func (g *gateway) dispatch(ctx context.Context, raw []byte, send func(any) error) {

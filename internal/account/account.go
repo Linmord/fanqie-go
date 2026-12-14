@@ -767,13 +767,39 @@ func buildShelfItem(id string, item, progress any, addedMs float64) map[string]a
 		"status":        status,
 		"latestChapter": fcutil.StrOf(at(item, "last_chapter_title")),
 	}
-	// 书架/历史条目也带「漫」角标：上游列表里能拿到 comic_book_type / img_number 就够判。
-	// item 是 any（上游返回的是 map[string]any），先断言再传。
+	// 书架/历史与搜索、详情共用同一套书目字段：有声书 book_type=1，
+	// 漫画只认 comic_book_type=1/2，不能把带插图的图文读物误标成漫画。
 	if raw, ok := item.(map[string]any); ok {
+		if bookType := strings.TrimSpace(fcutil.StrOf(at(raw, "book_type"))); bookType != "" {
+			book["bookType"] = bookType
+			if bookType == "1" {
+				book["audio"] = true
+			}
+		}
+		// 旧版把短剧 series_id 加进了小说书架：multidetail 仍返回 genre=205、
+		// serial_count=集数。标成 drama 后书架/历史会直接进播放器，不再把
+		// 正文接口里的视频 JSON 当文章展示。
+		if appapi.IsDramaInfo(raw) {
+			book["drama"] = true
+			book["seriesId"] = id
+			if n := fcutil.Num(at(raw, "serial_count")); n > 0 {
+				book["episodeCount"] = fcutil.NumJSON(n)
+			}
+		}
 		if appapi.IsComicInfo(raw) {
 			book["comic"] = true
 			if layout := appapi.ComicLayout(raw); layout != "" {
 				book["comicLayout"] = layout
+			}
+		} else {
+			// multidetail 不返回 comic_book_type，只给 genre。genre=1 是可靠的
+			// 漫画候选（实测书架里 genre=1 全是漫画、genre=6 全是图文读物），
+			// 交给 service 用 App 详情复核；其余一律先置 false，避免旧缓存里的
+			// 误判 comic=true 在云端合并时继续保留。
+			book["comic"] = false
+			if strings.TrimSpace(fcutil.StrOf(at(raw, "book_type"))) != "1" &&
+				strings.TrimSpace(fcutil.StrOf(at(raw, "genre"))) == "1" {
+				book["comicCandidate"] = true
 			}
 		}
 	}

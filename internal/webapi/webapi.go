@@ -154,6 +154,12 @@ func normalizeWebBook(raw any) (any, bool) {
 			out["comicLayout"] = layout
 		}
 	}
+	if bt := strings.TrimSpace(fcutil.StrOf(fcutil.Or(at(raw, "bookType"), at(raw, "book_type"), nil))); bt != "" {
+		out["bookType"] = bt
+		if bt == "1" {
+			out["audio"] = true
+		}
+	}
 	return out, true
 }
 

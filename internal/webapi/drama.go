@@ -22,9 +22,9 @@ import (
 
 const (
 	dramaBoardID = "drama"
-	// dramaFeedRounds 一次点开拉几轮。每轮固定 6 张卡且互相大量重叠，单轮响应约 380KB、
-	// 本机网络下要 6~7 秒，连拉五轮能多凑两张却要等半分钟，所以只拉一轮，换一批靠 next_offset 往后走。
-	dramaFeedRounds = 1
+	// dramaFeedRounds 一次点开并发拉三轮。每轮最多 6 张卡且互相可能重叠，
+	// 三轮去重后目标一屏 12~18 条；换一批时 next_offset 继续往后走。
+	dramaFeedRounds = 3
 )
 
 var (
@@ -43,21 +43,34 @@ func fetchDramaBoard(api *appapi.AppApi, b RankBoard, cookie string) (any, error
 	base := nextDramaRound()
 	shows := make([]any, 0, dramaFeedRounds*6)
 	seen := make(map[string]bool, dramaFeedRounds*6)
-	var lastErr error
+	type feedResult struct {
+		shows []any
+		err   error
+	}
+	results := make([]feedResult, dramaFeedRounds)
+	var wg sync.WaitGroup
 	for i := 0; i < dramaFeedRounds; i++ {
-		raw, err := api.DramaFeed(idx, base+i, cookie)
-		if err != nil {
-			lastErr = err
-			forgetDramaTabIndex()
-			break
+		round := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raw, err := api.DramaFeed(idx, base+round, cookie)
+			if err != nil {
+				results[round] = feedResult{err: err}
+				return
+			}
+			got, _, err := parseDramaTab(raw, idx)
+			results[round] = feedResult{shows: got, err: err}
+		}()
+	}
+	wg.Wait()
+	var lastErr error
+	for _, result := range results {
+		if result.err != nil {
+			lastErr = result.err
+			continue
 		}
-		got, _, err := parseDramaTab(raw, idx)
-		if err != nil {
-			lastErr = err
-			forgetDramaTabIndex()
-			break
-		}
-		for _, it := range got {
+		for _, it := range result.shows {
 			m, _ := it.(map[string]any)
 			if m == nil {
 				continue
@@ -72,6 +85,7 @@ func fetchDramaBoard(api *appapi.AppApi, b RankBoard, cookie string) (any, error
 	}
 	if len(shows) == 0 {
 		if lastErr != nil {
+			forgetDramaTabIndex()
 			return nil, lastErr
 		}
 		return nil, fmt.Errorf("短剧流这次没有下发内容，过一会儿再点换一批")

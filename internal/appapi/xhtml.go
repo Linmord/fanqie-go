@@ -130,6 +130,13 @@ func ParseChapterXhtml(xhtml string) Chapter {
 			}
 		}
 	}
+	// 分卷/章节导览页常常整章只有一个标题（如「欧洲」「南极洲」），没有 <p>
+	// 也没有图。以前这里解析成空，整本图解读物翻到导览页就报「未能获取正文」。
+	// 把标题作为唯一内容返回，前端会识别为纯标题页并只显示章名。
+	if len(out.Paragraphs) == 0 && len(out.Images) == 0 && title != "" {
+		out.Paragraphs = append(out.Paragraphs, title)
+		out.ParaIdx = append(out.ParaIdx, -1)
+	}
 	out.Comic = len(out.Images) > 0
 	return out
 }

@@ -109,9 +109,21 @@ func NormalizeBook(m map[string]any) map[string]any {
 			out["audio"] = true
 		}
 	}
-	// 漫画标记：书架 / 历史 / 离线三处靠它显示封面角标。
-	// comicLayout 决定客户端允不允许左右翻页（空串＝交给前端按图片高宽比判断）。
-	if IsComicInfoStrict(m) {
+	if genre := strings.TrimSpace(fcutil.StrOf(at(m, "genre"))); genre != "" {
+		out["genre"] = genre
+	}
+	if sc := fcutil.Num(at(m, "serial_count")); sc > 0 {
+		out["episodeCount"] = fcutil.NumJSON(sc)
+	}
+	// 短剧误进详情/阅读链路时，前端要能立刻改走播放器，而不是把视频 JSON 当正文。
+	if IsDramaInfo(m) {
+		out["drama"] = true
+		out["seriesId"] = out["id"]
+		delete(out, "comic")
+		delete(out, "comicLayout")
+	} else if IsComicInfoStrict(m) {
+		// 漫画标记：书架 / 历史 / 离线三处靠它显示封面角标。
+		// comicLayout 决定客户端允不允许左右翻页（空串＝交给前端按图片高宽比判断）。
 		out["comic"] = true
 		if layout := ComicLayout(m); layout != "" {
 			out["comicLayout"] = layout

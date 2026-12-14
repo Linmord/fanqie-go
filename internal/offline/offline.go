@@ -46,9 +46,10 @@ type Item struct {
 	Missing []string `json:"missing,omitempty"`
 	// 漫画书：Comic 决定书架 / 离线卡片显示「漫」角标，
 	// Images / ImagesDone 是图片下载进度（一张图算一个单位）。
-	Comic      bool `json:"comic,omitempty"`
-	Images     int  `json:"images"`
-	ImagesDone int  `json:"imagesDone"`
+	Comic       bool   `json:"comic,omitempty"`
+	ComicLayout string `json:"comicLayout,omitempty"`
+	Images      int    `json:"images"`
+	ImagesDone  int    `json:"imagesDone"`
 	// Chapters / Cached 是整本书的章节数与「本地已有正文」的章数。
 	// Done 只统计这次下载范围内下完的，两个一起才能画出「已缓存 12 / 540 章」。
 	Chapters int `json:"chapters"`
@@ -179,6 +180,8 @@ type Options struct {
 	// Cover 是封面地址，纯展示用：离线页要显示真封面而不是首字。
 	// 前端手上一般就有，不必为此多发一次详情请求。
 	Cover string
+	// ComicLayout 是漫画排版能力（all / vertical），离线书架要靠它恢复横/竖标识。
+	ComicLayout string
 }
 
 // pickRange 按 From / To 在全书章节里切出要下的那一段。
@@ -271,11 +274,12 @@ func Start(api *appapi.AppApi, bookID, title string, chapterIDs []string, opts O
 			State:     StateDownloading,
 			StartedAt: time.Now().UnixMilli(),
 			// 离线页要显示「已缓存章 / 总章」，所以全书章节都记下来
-			Chapters: len(chapterIDs),
-			Cached:   done,
-			Cover:    t.rec.Cover,
-			Author:   fcutil.StrOf(snapBook["author"]),
-			Category: fcutil.StrOf(snapBook["category"]),
+			Chapters:    len(chapterIDs),
+			Cached:      done,
+			Cover:       t.rec.Cover,
+			ComicLayout: opts.ComicLayout,
+			Author:      fcutil.StrOf(snapBook["author"]),
+			Category:    fcutil.StrOf(snapBook["category"]),
 		},
 		ChapterIDs: chapterIDs,
 	}
@@ -535,6 +539,7 @@ func Status(bookID string) (Item, bool) {
 	if it.Chapters == 0 {
 		it.Chapters = len(ids)
 	}
+	fillComicLayout(t, &it, ids)
 	return it, true
 }
 
@@ -560,6 +565,7 @@ func List() []Item {
 		if it.Chapters == 0 {
 			it.Chapters = len(ids)
 		}
+		fillComicLayout(t, &it, ids)
 		// 封面已经落盘就换成同源地址，断网时书架上的离线卡片才不会是一堆白框
 		if u := CoverURL(it.BookID); u != "" {
 			it.Cover = u
@@ -573,6 +579,46 @@ func List() []Item {
 		return out[i].UpdatedAt > out[j].UpdatedAt
 	})
 	return out
+}
+
+// fillComicLayout 旧版离线记录只记了 comic，没有 comicLayout。
+// 用已落盘章节里的图片比例补一次排版能力：多数图高大于宽两倍算条漫，
+// 否则按可左右翻处理。没有图片缓存时先留空，等后续有图再推断；只在内存里补，
+// 避免因为打开书架就刷新下载时间。
+func fillComicLayout(t *task, it *Item, chapterIDs []string) {
+	if !it.Comic || it.ComicLayout != "" {
+		return
+	}
+	layout := inferComicLayout(chapterIDs)
+	if layout == "" {
+		return
+	}
+	it.ComicLayout = layout
+	t.mu.Lock()
+	if t.rec.ComicLayout == "" {
+		t.rec.ComicLayout = layout
+	}
+	t.mu.Unlock()
+}
+
+func inferComicLayout(chapterIDs []string) string {
+	for _, id := range chapterIDs {
+		d, ok := chapters.CachedData(id)
+		if !ok || len(d.Images) == 0 {
+			continue
+		}
+		tall := 0
+		for _, im := range d.Images {
+			if im.Width > 0 && im.Height > im.Width*2 {
+				tall++
+			}
+		}
+		if tall*2 >= len(d.Images) {
+			return appapi.ComicLayoutVertical
+		}
+		return appapi.ComicLayoutAll
+	}
+	return ""
 }
 
 // Remove 删掉离线记录，连同这本书已经下到本地的章节正文与图片一起清掉。

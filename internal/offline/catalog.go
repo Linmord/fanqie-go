@@ -168,6 +168,15 @@ func CatalogBook(bookID string) (map[string]any, bool) {
 	if u := CoverURL(bookID); u != "" {
 		out["cover"] = u
 	}
+	// 老快照可能没记漫画标记：用离线记录兜底，断网时角标和排版才不丢
+	if rec, ok := Status(bookID); ok {
+		if rec.Comic {
+			out["comic"] = true
+		}
+		if rec.ComicLayout != "" {
+			out["comicLayout"] = rec.ComicLayout
+		}
+	}
 	return out, true
 }
 
@@ -245,6 +254,9 @@ func SyntheticBook(bookID string) (map[string]any, bool) {
 	}
 	if rec.Comic {
 		book["comic"] = true
+	}
+	if rec.ComicLayout != "" {
+		book["comicLayout"] = rec.ComicLayout
 	}
 	return book, true
 }

@@ -1,6 +1,11 @@
 package appapi
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+
+	"fanqie-go/internal/fcutil"
+)
 
 // BookstoreTabTypeDrama 书城「看剧」tab（App 端 tab_type=8，本机在 tab_item 里的下标是 5）。
 const BookstoreTabTypeDrama = 8
@@ -13,6 +18,31 @@ const (
 	// VideoContentTypeDrama 短剧的内容类型，App 端固定 1004。
 	VideoContentTypeDrama = 1004
 )
+
+// IsDramaInfo 判断一份书目数据其实是短剧，而不是可阅读的小说。
+//
+// 旧版把短剧 series_id 当普通书加进小说书架后，multidetail / BookInfo 仍会返回
+// 一份「书」：word_number=0、最新章节叫「第N集」，正文接口则是一段带 vid /
+// video_size 的 JSON。genre=205 是番茄给短剧的专用分类；app_record_number 里的
+// 「网微剧备字」是更直接的备案信号。两项任一命中即可，最后再用「0 字 + 第N集」
+// 兜底，避免个别短剧没有 genre。
+func IsDramaInfo(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if strings.TrimSpace(fcutil.StrOf(at(m, "genre"))) == "205" {
+		return true
+	}
+	if strings.Contains(fcutil.StrOf(at(m, "app_record_number")), "网微剧备字") {
+		return true
+	}
+	if strings.TrimSpace(fcutil.StrOf(at(m, "book_type"))) != "0" {
+		return false
+	}
+	latest := strings.TrimSpace(fcutil.StrOf(at(m, "last_chapter_title")))
+	return strings.TrimSpace(fcutil.StrOf(at(m, "word_number"))) == "0" &&
+		strings.HasSuffix(latest, "集")
+}
 
 // DramaFeed 拉书城「看剧」tab 的短剧流，返回原始 JSON 文本。
 //
