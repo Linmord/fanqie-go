@@ -117,6 +117,23 @@ func TestPickAudioEdition(t *testing.T) {
 	}
 }
 
+func TestAttachAudioProxy(t *testing.T) {
+	info := map[string]any{"encryptionKey": "secret"}
+	attachAudioProxy(info, "123", "0")
+	if info["proxyUrl"] != "/audio/123?tone=0&v="+audioProxyVersion {
+		t.Fatalf("主播音轨未改写为本地代理：%#v", info)
+	}
+	if _, ok := info["encryptionKey"]; ok {
+		t.Fatalf("返回前必须去掉解密密钥：%#v", info)
+	}
+
+	raw := map[string]any{"url": "https://cdn.example/audio"}
+	attachAudioProxy(raw, "123", "0")
+	if raw["url"] != "https://cdn.example/audio" {
+		t.Fatalf("上游地址应保留作兜底：%#v", raw)
+	}
+}
+
 func TestMergeShelfItemsDropsDramaPollution(t *testing.T) {
 	novel := map[string]any{"id": "n1", "title": "小说"}
 	dramaPollution := map[string]any{"id": "d1", "title": "旧短剧", "drama": true}

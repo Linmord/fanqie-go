@@ -1047,6 +1047,7 @@ func narrationInfo(a *AppApi, audioID string, starts []narrationStart) (map[stri
 		return nil, errors.New("主播还没录到这一章，可以换 AI 音色")
 	}
 	info["points"] = points
+	info["audioItemId"] = audioID
 	return info, nil
 }
 

@@ -1062,21 +1062,29 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	}
 	m, _ := v.(map[string]any)
 	if m != nil {
-		// 音频 CDN 挑 TLS 指纹，而且 mdat 是 CENC 密文，浏览器拿到也播不了。
-		// 统一走网关的 /audio/ 代理：那边负责下载、解密、转 AAC。
-		m["proxyUrl"] = "/audio/" + strings.TrimSpace(itemID) + "?tone=" + strings.TrimSpace(toneID) + "&v=" + audioProxyVersion
-		key, _ := m["encryptionKey"].(string)
-		delete(m, "encryptionKey")
-		// 前端拿到地址马上就要播，先转好，请求过来时多半直接命中成品
-		if src, _ := m["url"].(string); src != "" && key != "" {
-			go func(id, tone, u, k string) {
-				if _, perr := audiodrm.Prepare(id, tone, u, k, log.Printf); perr != nil {
-					log.Printf("音频预热 %s/%s 失败：%v", id, tone, perr)
-				}
-			}(strings.TrimSpace(itemID), strings.TrimSpace(toneID), src, key)
-		}
+		attachAudioProxy(m, strings.TrimSpace(itemID), strings.TrimSpace(toneID))
 	}
 	return v, nil
+}
+
+// attachAudioProxy 把上游播放信息改写成走本地 /audio/ 代理，并后台预热。
+// 音频 CDN 挑 TLS 指纹，而且 mdat 是 CENC 密文，浏览器拿到也播不了；
+// 代理那边负责下载、解密、转 AAC。
+func attachAudioProxy(m map[string]any, itemID, toneID string) {
+	if m == nil || itemID == "" || toneID == "" {
+		return
+	}
+	m["proxyUrl"] = "/audio/" + itemID + "?tone=" + toneID + "&v=" + audioProxyVersion
+	key, _ := m["encryptionKey"].(string)
+	delete(m, "encryptionKey")
+	// 前端拿到地址马上就要播，先转好，请求过来时多半直接命中成品
+	if src, _ := m["url"].(string); src != "" && key != "" {
+		go func() {
+			if _, perr := audiodrm.Prepare(itemID, toneID, src, key, log.Printf); perr != nil {
+				log.Printf("音频预热 %s/%s 失败：%v", itemID, toneID, perr)
+			}
+		}()
+	}
 }
 
 // PrepareAudio 确保某一章某一音色的成品（解密 + 转 AAC）在本地，返回文件路径。
@@ -1139,6 +1147,12 @@ func (s *Service) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	v, err := s.api.AudioNarration(strings.TrimSpace(bookID), strings.TrimSpace(itemID), strings.TrimSpace(abookID))
 	if err != nil {
 		return nil, fmt.Errorf("取朗读音轨失败: %w", err)
+	}
+	m, _ := v.(map[string]any)
+	if m != nil {
+		if audioID, _ := m["audioItemId"].(string); audioID != "" {
+			attachAudioProxy(m, strings.TrimSpace(audioID), "0")
+		}
 	}
 	return v, nil
 }
