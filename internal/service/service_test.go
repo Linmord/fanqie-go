@@ -1,6 +1,14 @@
 package service
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/offline"
+)
 
 // 历史页与书架页共用同一形状，itemBook 必须能稳定取出 book 子对象。
 func TestItemBook(t *testing.T) {
@@ -155,5 +163,62 @@ func TestMergeShelfItemsDropsDramaPollution(t *testing.T) {
 	}
 	if b, _ := itemBook(out[1]); b["id"] != "d1" || b["title"] != "短剧" {
 		t.Fatalf("视频书架条目未正确追加：%#v", out)
+	}
+}
+
+func TestRememberDramaEpisodePersistsManifest(t *testing.T) {
+	fcutil.InitRoot(t.TempDir())
+	svc := &Service{}
+	meta := offline.DramaMeta{
+		SeriesID:     "service-series-1",
+		Title:        "服务层短剧",
+		Cover:        "https://cover/service",
+		EpisodeCount: 9,
+		Index:        3,
+	}
+	svc.rememberDramaEpisode("service-video-1", meta)
+
+	path := filepath.Join(fcutil.DataDir(), "drama", "_drama-index.json")
+	text, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("服务层应把分集映射写入 manifest：%v", err)
+	}
+	var manifest map[string]offline.DramaMeta
+	if err := json.Unmarshal(text, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := manifest["service-video-1"]
+	if !ok || got != meta {
+		t.Fatalf("服务层写入的 manifest 不符：%#v", manifest)
+	}
+}
+
+func TestDramaPlayEpisodesMapsEveryEpisode(t *testing.T) {
+	play := map[string]any{
+		"title":        "播放详情短剧",
+		"cover":        "",
+		"episodeCount": 3,
+		"episodes": []any{
+			map[string]any{"videoId": "video-1", "index": 1},
+			map[string]any{"videoId": "video-2", "index": 2},
+			map[string]any{"videoId": "", "index": 3},
+			map[string]any{"videoId": "video-4"},
+		},
+	}
+	got := dramaPlayEpisodes("series-1", play, "备用标题", "https://cover/fallback")
+	if len(got) != 3 {
+		t.Fatalf("应映射 3 个有效分集，实际 %#v", got)
+	}
+	second, ok := got["video-2"]
+	if !ok {
+		t.Fatalf("缺少第二集映射：%#v", got)
+	}
+	if second.SeriesID != "series-1" || second.Title != "播放详情短剧" ||
+		second.Cover != "https://cover/fallback" || second.EpisodeCount != 4 || second.Index != 2 {
+		t.Fatalf("分集元数据不符：%#v", second)
+	}
+	fourth, ok := got["video-4"]
+	if !ok || fourth.Index != 4 || fourth.EpisodeCount != 4 {
+		t.Fatalf("缺失序号应按位置补齐：%#v", got)
 	}
 }

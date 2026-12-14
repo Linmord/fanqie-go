@@ -19,6 +19,7 @@ import (
 	"fanqie-go/internal/audiodrm"
 	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/offline"
 	"fanqie-go/internal/store"
 	"fanqie-go/internal/webapi"
 )
@@ -32,10 +33,13 @@ type Service struct {
 	detailCache map[string]detailEntry
 	// audioEditionCache 记录「正文版 → 有声版」的搜索结果。详情接口不返回
 	// 这层关系，只能按书名再搜一次；书架/历史一次补几十本详情时不能每次都搜。
-	audioMu           sync.Mutex
-	audioEditionCache map[string]audioEditionEntry
-	dramaDownloadMu   sync.Mutex
-	dramaDownloads    map[string]dramaDownloadState
+	audioMu            sync.Mutex
+	audioEditionCache  map[string]audioEditionEntry
+	dramaDownloadMu    sync.Mutex
+	dramaDownloads     map[string]dramaDownloadState
+	dramaEnrichMu      sync.Mutex
+	dramaEnrichTried   map[string]bool
+	dramaEnrichPending int
 }
 
 // 详情缓存有效期：书名封面这类信息变动很慢，10 分钟足够，
@@ -65,6 +69,7 @@ func New() *Service {
 		detailCache:       make(map[string]detailEntry),
 		audioEditionCache: make(map[string]audioEditionEntry),
 		dramaDownloads:    make(map[string]dramaDownloadState),
+		dramaEnrichTried:  make(map[string]bool),
 	}
 }
 
@@ -897,6 +902,60 @@ func (s *Service) RankBoard(id string, limit int64) (any, error) {
 	return v, nil
 }
 
+func dramaPlayEpisodes(seriesID string, play map[string]any, fallbackTitle, fallbackCover string) map[string]offline.DramaMeta {
+	seriesID = strings.TrimSpace(seriesID)
+	if play == nil || seriesID == "" {
+		return nil
+	}
+	title := strings.TrimSpace(fcutil.StrOf(play["title"]))
+	if title == "" {
+		title = strings.TrimSpace(fallbackTitle)
+	}
+	cover := strings.TrimSpace(fcutil.StrOf(play["cover"]))
+	if cover == "" {
+		cover = strings.TrimSpace(fallbackCover)
+	}
+	episodeCount := int(fcutil.Num(play["episodeCount"]))
+	episodes, _ := play["episodes"].([]any)
+	if episodeCount <= 0 {
+		episodeCount = len(episodes)
+	}
+	out := make(map[string]offline.DramaMeta, len(episodes))
+	maxIndex := 0
+	for rawIndex, raw := range episodes {
+		episode, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		videoID := strings.TrimSpace(fcutil.StrOf(episode["videoId"]))
+		if videoID == "" {
+			continue
+		}
+		index := int(fcutil.Num(episode["index"]))
+		if index <= 0 {
+			index = rawIndex + 1
+		}
+		if index > maxIndex {
+			maxIndex = index
+		}
+		out[videoID] = offline.DramaMeta{
+			SeriesID:     seriesID,
+			Title:        title,
+			Cover:        cover,
+			EpisodeCount: episodeCount,
+			Index:        index,
+		}
+	}
+	if maxIndex > episodeCount {
+		episodeCount = maxIndex
+		for videoID, meta := range out {
+			meta.EpisodeCount = episodeCount
+			out[videoID] = meta
+		}
+	}
+	return out
+}
+
 // DramaPlay 取一部短剧的分集列表和某一集的播放地址；videoID 为空时从第一集开始。
 func (s *Service) DramaPlay(seriesID, videoID string) (any, error) {
 	seriesID = strings.TrimSpace(seriesID)
@@ -909,6 +968,8 @@ func (s *Service) DramaPlay(seriesID, videoID string) (any, error) {
 	}
 	// 前端拿到地址马上就要播，先在后台把这一集转好，<video> 请求过来时多半已经命中成品。
 	if m, ok := v.(map[string]any); ok {
+		// 播放详情是旧下载文件反查剧集的唯一入口：拿到完整分集表后一次写入映射。
+		s.rememberDramaEpisodes(dramaPlayEpisodes(seriesID, m, "", ""))
 		s.warmDrama(m)
 	}
 	return v, nil
@@ -947,6 +1008,23 @@ func (s *Service) DramaDanmaku(seriesID, videoID string, startOffsetMS, duration
 	)
 	if err != nil {
 		return nil, fmt.Errorf("取短剧弹幕失败: %w", err)
+	}
+	return v, nil
+}
+
+// DramaComments 取一部短剧的评论；channel=34 是 App 内评论列表，
+// 33 是详情页外层列表，46 是评论板。一般用 34。
+func (s *Service) DramaComments(seriesID string, count, channel int, cursor string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, errors.New("series_id 不能为空")
+	}
+	if !dramavid.ValidID(seriesID) {
+		return nil, errors.New("series_id 格式不正确")
+	}
+	v, err := s.api.DramaComments(seriesID, count, channel, strings.TrimSpace(cursor), account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取短剧评论失败: %w", err)
 	}
 	return v, nil
 }
@@ -1000,7 +1078,9 @@ func (s *Service) CachedDramaVideo(videoID string) (string, bool) {
 	if !dramavid.ValidID(videoID) {
 		return "", false
 	}
-	return dramavid.CachedPath(dramaCacheDir(), videoID)
+	// 离线下载的剧集不能按转码缓存的 72 小时规则删掉，否则断网后
+	// 第一次能播、过几天换集就找不到文件了。
+	return dramavid.LocalPath(dramaCacheDir(), videoID)
 }
 
 // PrepareDramaVideo 确保某一集的 H.264 成品在本地，返回文件路径。
@@ -1114,12 +1194,148 @@ func (s *Service) CachedDramaVideos(videoIDs []string) any {
 	return map[string]any{"items": s.cachedDramaFiles(videoIDs)}
 }
 
+type shelfDrama struct {
+	seriesID     string
+	title        string
+	cover        string
+	episodeCount int
+	videoID      string
+}
+
+func shelfDramaBooks(v any) []shelfDrama {
+	books := BookList(v)
+	out := make([]shelfDrama, 0, len(books))
+	seen := map[string]bool{}
+	for _, raw := range books {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		book, ok := item["book"].(map[string]any)
+		if !ok {
+			continue
+		}
+		seriesID := strings.TrimSpace(fcutil.StrOf(book["seriesId"]))
+		if seriesID == "" && fcutil.Truthy(book["drama"]) {
+			seriesID = strings.TrimSpace(fcutil.StrOf(book["id"]))
+		}
+		if seriesID == "" || seen[seriesID] {
+			continue
+		}
+		seen[seriesID] = true
+		out = append(out, shelfDrama{
+			seriesID:     seriesID,
+			title:        strings.TrimSpace(fcutil.StrOf(book["title"])),
+			cover:        strings.TrimSpace(fcutil.StrOf(book["cover"])),
+			episodeCount: int(fcutil.Num(book["episodeCount"])),
+			videoID:      strings.TrimSpace(fcutil.StrOf(book["vid"])),
+		})
+	}
+	return out
+}
+
+func (s *Service) rememberDramaEpisode(videoID string, meta offline.DramaMeta) {
+	if strings.TrimSpace(meta.SeriesID) == "" {
+		return
+	}
+	s.rememberDramaEpisodes(map[string]offline.DramaMeta{videoID: meta})
+}
+
+func (s *Service) rememberDramaEpisodes(episodes map[string]offline.DramaMeta) {
+	if len(episodes) == 0 {
+		return
+	}
+	if err := offline.RecordDramaEpisodes(episodes); err != nil {
+		log.Printf("记录短剧离线映射失败: %v", err)
+	}
+}
+
+// OfflineItems 返回离线列表，并先把书架里的短剧注册进 manifest。
+// 分集表按剧集去重后放在后台补全，首屏不被短剧详情请求拖慢。
+func (s *Service) OfflineItems() []offline.Item {
+	dramas := shelfDramaBooks(store.GetBookshelf())
+	for _, drama := range dramas {
+		if drama.videoID == "" {
+			continue
+		}
+		s.rememberDramaEpisode(drama.videoID, offline.DramaMeta{
+			SeriesID:     drama.seriesID,
+			Title:        drama.title,
+			Cover:        drama.cover,
+			EpisodeCount: drama.episodeCount,
+		})
+	}
+	s.startDramaEpisodeEnrichment(dramas)
+	return offline.List()
+}
+
+func (s *Service) startDramaEpisodeEnrichment(dramas []shelfDrama) {
+	pending := make([]shelfDrama, 0, len(dramas))
+	s.dramaEnrichMu.Lock()
+	if s.dramaEnrichTried == nil {
+		s.dramaEnrichTried = make(map[string]bool)
+	}
+	for _, drama := range dramas {
+		if drama.seriesID == "" || s.dramaEnrichTried[drama.seriesID] {
+			continue
+		}
+		s.dramaEnrichTried[drama.seriesID] = true
+		pending = append(pending, drama)
+	}
+	if len(pending) > 0 {
+		s.dramaEnrichPending++
+	}
+	s.dramaEnrichMu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+	go func() {
+		defer func() {
+			s.dramaEnrichMu.Lock()
+			if s.dramaEnrichPending > 0 {
+				s.dramaEnrichPending--
+			}
+			s.dramaEnrichMu.Unlock()
+		}()
+		s.enrichDramaEpisodes(pending)
+	}()
+}
+
+// DramaOfflineEnriching 表示书架短剧分集表仍在后台补全，前端据此继续刷新离线列表。
+func (s *Service) DramaOfflineEnriching() bool {
+	s.dramaEnrichMu.Lock()
+	defer s.dramaEnrichMu.Unlock()
+	return s.dramaEnrichPending > 0
+}
+
+func (s *Service) enrichDramaEpisodes(dramas []shelfDrama) {
+	if s.api == nil {
+		return
+	}
+	cookie := account.GetCookieHeader()
+	for _, drama := range dramas {
+		play, err := webapi.GetDramaPlay(s.api, drama.seriesID, "", cookie)
+		if err != nil {
+			log.Printf("补全短剧离线分集 %s 失败: %v", drama.seriesID, err)
+			continue
+		}
+		info, _ := play.(map[string]any)
+		if info == nil {
+			continue
+		}
+		s.rememberDramaEpisodes(dramaPlayEpisodes(drama.seriesID, info, drama.title, drama.cover))
+	}
+}
+
 // StartDramaDownload starts one episode in the application data directory.
 // Repeated calls for the same episode share the in-flight job.
-func (s *Service) StartDramaDownload(videoID string) (any, error) {
+func (s *Service) StartDramaDownload(videoID string, meta ...offline.DramaMeta) (any, error) {
 	videoID = strings.TrimSpace(videoID)
 	if !dramavid.ValidID(videoID) {
 		return nil, errors.New("video id 不合法")
+	}
+	if len(meta) > 0 {
+		s.rememberDramaEpisode(videoID, meta[0])
 	}
 	if _, ok := s.CachedDramaVideo(videoID); ok {
 		return s.dramaDownloadSnapshot(videoID), nil

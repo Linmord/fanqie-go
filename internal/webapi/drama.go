@@ -12,11 +12,13 @@ package webapi
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"fanqie-go/internal/appapi"
+	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
 )
 
@@ -278,11 +280,34 @@ func normalizeDrama(v any) (map[string]any, bool) {
 		"episodeMs":     fcutil.Num(at(v, "duration")),
 		"score":         fcutil.StrOf(at(v, "score")),
 		"vertical":      fcutil.Truthy(at(v, "vertical")),
+		"contentType":   int(fcutil.Num(at(v, "content_type"))),
+		"videoCategory": fcutil.StrOf(at(v, "video_category_type")),
+		"dramaType":     classifyDrama(int(fcutil.Num(at(v, "content_type"))), fcutil.StrOf(at(v, "video_category_type"))),
 	}
 	if pc := fcutil.Num(at(v, "play_cnt")); pc > 0 {
 		out["readCount"] = fcutil.NumJSON(pc)
 	}
 	return out, true
+}
+
+// classifyDrama 对齐 App 的标签逻辑：content_type=1 是真人剧；1004 默认漫剧，
+// 只有服务端明确下发 video_category_type=ai_video 时才是 AI 剧。
+func classifyDrama(contentType int, videoCategory string) string {
+	switch contentType {
+	case 1:
+		return "真人剧"
+	case 1002:
+		return "AI短剧"
+	case 1004:
+		if strings.EqualFold(strings.TrimSpace(videoCategory), "ai_video") {
+			return "AI剧"
+		}
+		return "漫剧"
+	case 1007:
+		return "AI漫剧"
+	default:
+		return ""
+	}
 }
 
 // GetDramaPlay 取一部短剧的分集列表和某一集的播放地址。
@@ -297,10 +322,11 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 	}
 	videoID = strings.TrimSpace(videoID)
 	// 分集表、简介这些不会变：缓存起来，换集和回看同一部剧就不用再拉一次 520KB 的详情。
-	info, episodes, err := loadDramaDetail(api, seriesID, cookie)
+	detail, err := loadDramaDetail(api, seriesID, cookie)
 	if err != nil {
 		return nil, err
 	}
+	info, episodes := detail.info, detail.episodes
 
 	pick := ""
 	index := 0
@@ -330,9 +356,13 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 		}
 		return nil, fmt.Errorf("这部剧没有可直接播放的分集（可能整季都要解锁）")
 	}
-	play, err := loadDramaModel(api, pick, cookie)
-	if err != nil {
-		return nil, err
+	play := dramaURL{}
+	// 本地已经有转好的成品就不用再取一次播放地址：断网时换集也能直接播。
+	if _, ok := dramavid.LocalPath(filepath.Join(fcutil.DataDir(), "drama"), pick); !ok {
+		play, err = loadDramaModel(api, pick, cookie)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// 源是 HEVC + CENC 加密，浏览器既解不了 DRM 也基本不支持 HEVC；
 	// 统一走网关同源流，由网关解密转成 H.264 再喂 <video>。
@@ -362,6 +392,17 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 		"drm":          play.spadeA != "",
 		"codec":        play.codec,
 	}
+	if detail.book != nil {
+		out["book"] = detail.book
+	}
+	if id := fcutil.StrOf(at(info, "related_novel_book_id")); id != "" && id != "0" {
+		out["relatedNovelBookId"] = id
+	}
+	out["contentType"] = int(fcutil.Num(at(info, "content_type")))
+	out["videoCategory"] = fcutil.StrOf(at(info, "video_category_type"))
+	out["dramaType"] = classifyDrama(int(fcutil.Num(at(info, "content_type"))), fcutil.StrOf(at(info, "video_category_type")))
+	out["defaultResolution"] = play.quality
+	out["resolutions"] = play.resolutionList()
 	return out, nil
 }
 
@@ -393,11 +434,20 @@ func buildDramaEpisodes(info, dir any) []any {
 			"videoId":    vid,
 			"title":      fcutil.StrOf(at(it, "title")),
 			"duration":   fcutil.Num(at(it, "duration")), // 秒
-			"needUnlock": locked[vid],
+			"needUnlock": locked[vid] || fcutil.Truthy(at(it, "need_unlock")),
 			"cover":      fcutil.StrOf(at(it, "cover")),
 		})
 	}
 	return out
+}
+
+type dramaResolution struct {
+	label   string
+	width   int
+	height  int
+	bitrate int64
+	codec   string
+	url     string
 }
 
 type dramaURL struct {
@@ -413,6 +463,24 @@ type dramaURL struct {
 	size   int64
 	// duration 是源片时长（秒）。VVC 那条转码路要用它反算帧率，缺了就按 30fps 猜。
 	duration float64
+	// quality 是默认选的清晰度；resolutions 只用于前端展示，不暴露多路直链。
+	quality     string
+	resolutions []dramaResolution
+}
+
+func (u dramaURL) resolutionList() []any {
+	out := make([]any, 0, len(u.resolutions))
+	for _, r := range u.resolutions {
+		out = append(out, map[string]any{
+			"label":   r.label,
+			"width":   r.width,
+			"height":  r.height,
+			"bitrate": r.bitrate,
+			"codec":   r.codec,
+			"default": r.label == u.quality,
+		})
+	}
+	return out
 }
 
 // fetchDramaURL 取一集的 mp4 直链。data.video_model 是 JSON 字符串，必须二次解析。
@@ -441,25 +509,84 @@ func fetchDramaURL(api *appapi.AppApi, videoID, cookie string) (dramaURL, error)
 		}
 		model = inner
 	}
-	first := atIdx(at(model, "video_list"), 0)
-	out.url = fcutil.StrOf(at(first, "main_url"))
-	enc := at(first, "encrypt_info")
-	if fcutil.Truthy(at(enc, "encrypt")) {
-		out.spadeA = fcutil.StrOf(at(enc, "spade_a"))
-		out.kid = fcutil.StrOf(at(enc, "kid"))
+	list, _ := at(model, "video_list").([]any)
+	for _, rawItem := range list {
+		meta := at(rawItem, "video_meta")
+		height := int(fcutil.Num(at(meta, "vheight")))
+		label := strings.TrimSpace(fcutil.StrOf(at(meta, "definition")))
+		if label == "" && height > 0 {
+			label = fmt.Sprintf("%dp", height)
+		}
+		url := fcutil.StrOf(at(rawItem, "main_url"))
+		if url == "" {
+			continue
+		}
+		out.resolutions = append(out.resolutions, dramaResolution{
+			label:   label,
+			width:   int(fcutil.Num(at(meta, "vwidth"))),
+			height:  height,
+			bitrate: int64(fcutil.Num(at(meta, "bitrate"))),
+			codec:   fcutil.StrOf(at(meta, "codec_type")),
+			url:     url,
+		})
 	}
-	meta := at(first, "video_meta")
-	out.codec = fcutil.StrOf(at(meta, "codec_type"))
-	out.size = int64(fcutil.Num(at(meta, "size")))
-	out.backup = fcutil.StrOf(at(first, "backup_url"))
-	if out.url == "" {
+	if len(out.resolutions) == 0 {
 		return out, fmt.Errorf("这一集没给主链（可能要解锁）")
+	}
+	pick := pickDramaResolution(out.resolutions)
+	chosen := out.resolutions[pick]
+	out.url = chosen.url
+	out.width = chosen.width
+	out.height = chosen.height
+	out.codec = chosen.codec
+	out.quality = chosen.label
+	for _, rawItem := range list {
+		if fcutil.StrOf(at(rawItem, "main_url")) != chosen.url {
+			continue
+		}
+		enc := at(rawItem, "encrypt_info")
+		if fcutil.Truthy(at(enc, "encrypt")) {
+			out.spadeA = fcutil.StrOf(at(enc, "spade_a"))
+			out.kid = fcutil.StrOf(at(enc, "kid"))
+		}
+		meta := at(rawItem, "video_meta")
+		out.size = int64(fcutil.Num(at(meta, "size")))
+		out.backup = fcutil.StrOf(at(rawItem, "backup_url"))
+		break
 	}
 	out.expireAt = int64(fcutil.Num(at(model, "url_expire")))
 	out.duration = fcutil.Num(at(model, "video_duration"))
-	out.width = int(fcutil.Num(at(data, "video_width")))
-	out.height = int(fcutil.Num(at(data, "video_height")))
+	if out.width <= 0 {
+		out.width = int(fcutil.Num(at(data, "video_width")))
+	}
+	if out.height <= 0 {
+		out.height = int(fcutil.Num(at(data, "video_height")))
+	}
 	return out, nil
+}
+
+// pickDramaResolution 默认 720p，正好是现有转码链路的档位；没有 720p 就选不高于
+// 720p 的最高档，最后才退回最高档。1080p 不默认用，避免首次转码更慢、占更多磁盘。
+func pickDramaResolution(list []dramaResolution) int {
+	best := -1
+	for i, r := range list {
+		if r.label == "720p" {
+			return i
+		}
+		if r.height > 0 && r.height <= 720 && (best < 0 || r.height > list[best].height) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		return best
+	}
+	best = 0
+	for i, r := range list {
+		if r.height > list[best].height {
+			best = i
+		}
+	}
+	return best
 }
 
 // 详情（分集表 + 简介）和每集的播放地址都缓存一份：详情按 seriesID 存 30 分钟，
@@ -474,6 +601,7 @@ const (
 type dramaDetailEntry struct {
 	info     any
 	episodes []any
+	book     any
 	at       time.Time
 }
 
@@ -491,34 +619,84 @@ var (
 
 // loadDramaDetail 拿分集表和简介，命中缓存就不再发那 520KB 的详情请求。
 // 注意：缓存按 seriesID 存，请求里的 from_video_id 只是个推荐上下文提示，不影响分集本身。
-func loadDramaDetail(api *appapi.AppApi, seriesID, cookie string) (any, []any, error) {
+func loadDramaDetail(api *appapi.AppApi, seriesID, cookie string) (dramaDetailEntry, error) {
 	dramaDetailMu.Lock()
 	if e, ok := dramaDetails[seriesID]; ok && time.Since(e.at) < dramaDetailTTL {
 		dramaDetailMu.Unlock()
-		return e.info, e.episodes, nil
+		return e, nil
 	}
 	dramaDetailMu.Unlock()
 
-	raw, err := api.VideoSeries(seriesID, "", cookie)
+	raw, err := api.VideoSeriesV2(seriesID, "", 0, cookie)
 	if err != nil {
-		return nil, nil, err
+		raw, err = api.VideoSeries(seriesID, "", cookie)
+	}
+	if err != nil {
+		return dramaDetailEntry{}, err
 	}
 	v, err := decodeStrict([]byte(raw))
 	if err != nil {
-		return nil, nil, err
+		return dramaDetailEntry{}, err
 	}
 	if code := fcutil.Num(at(v, "code")); code != 0 {
-		return nil, nil, fmt.Errorf("短剧详情接口返回 code=%d %s", int(code), fcutil.StrOf(at(v, "message")))
+		return dramaDetailEntry{}, fmt.Errorf("短剧详情接口返回 code=%d %s", int(code), fcutil.StrOf(at(v, "message")))
 	}
 	data := at(v, "data")
 	info := at(data, "video_data")
+	if !fcutil.Truthy(info) {
+		return dramaDetailEntry{}, fmt.Errorf("短剧详情没有 video_data")
+	}
 	episodes := buildDramaEpisodes(info, at(data, "dir_data"))
+	book := normalizeDramaBook(at(at(data, "video_relate_book"), "book_info"), fcutil.StrOf(at(info, "related_novel_book_id")))
+	entry := dramaDetailEntry{info: info, episodes: episodes, book: book, at: time.Now()}
 
 	dramaDetailMu.Lock()
-	dramaDetails[seriesID] = dramaDetailEntry{info: info, episodes: episodes, at: time.Now()}
+	dramaDetails[seriesID] = entry
 	dropStaleDramaDetailsLocked()
 	dramaDetailMu.Unlock()
-	return info, episodes, nil
+	return entry, nil
+}
+
+// normalizeDramaBook 把新版详情的 video_relate_book.book_info 整形成前端 Book。
+// 这个字段是短剧 → 原著的唯一稳定入口；老详情接口完全不返回。
+func normalizeDramaBook(v any, fallbackID string) any {
+	if !fcutil.Truthy(v) {
+		return nil
+	}
+	id := firstNonEmpty(fcutil.StrOf(at(v, "book_id")), strings.TrimSpace(fallbackID))
+	if id == "" || id == "0" {
+		return nil
+	}
+	status := "连载中"
+	if s := fcutil.StrOf(at(v, "creation_status")); s == "0" {
+		status = "已完结"
+	}
+	category := ""
+	for _, it := range arrAtValue(at(v, "secondary_info")) {
+		if int(fcutil.Num(at(it, "data_type"))) == 1 {
+			category = fcutil.StrOf(at(it, "content"))
+			break
+		}
+	}
+	out := map[string]any{
+		"id":          id,
+		"title":       fcutil.StrOf(at(v, "book_name")),
+		"author":      fcutil.StrOf(at(v, "author")),
+		"cover":       fcutil.StrOf(at(v, "thumb_url")),
+		"description": fcutil.StrOf(at(v, "abstract")),
+		"category":    category,
+		"tags":        fcutil.StrOf(at(v, "tags")),
+		"status":      status,
+	}
+	if n := fcutil.Num(at(v, "read_count")); n > 0 {
+		out["readCount"] = fcutil.NumJSON(n)
+	}
+	return out
+}
+
+func arrAtValue(v any) []any {
+	a, _ := v.([]any)
+	return a
 }
 
 func dropStaleDramaDetailsLocked() {

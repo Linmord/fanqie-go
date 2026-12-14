@@ -1,6 +1,7 @@
 package appapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -62,6 +63,99 @@ func (a *AppApi) DramaDanmaku(videoID, seriesID string, startOffsetMS, durationM
 		return nil, err
 	}
 	return flattenDramaDanmaku(data), nil
+}
+
+// DramaComments 取一部短剧的评论（不是弹幕）。短剧评论挂在剧集 series_id 下，
+// server_channel=34 是 App 内评论列表，33 是详情页外层列表，46 是评论板。
+func (a *AppApi) DramaComments(seriesID string, count int, channel int, cursor, cookie string) (any, error) {
+	data, err := a.dramaCommentsData(seriesID, count, channel, cursor, cookie)
+	if err != nil {
+		return nil, err
+	}
+	return flattenDramaComments(data), nil
+}
+
+func (a *AppApi) dramaCommentsData(seriesID string, count int, channel int, cursor, cookie string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, errors.New("series_id 不能为空")
+	}
+	if count <= 0 {
+		count = 20
+	}
+	if channel <= 0 {
+		channel = 34
+	}
+	body := map[string]any{
+		"comment_source": 1,
+		"comment_type":   2,
+		"count":          count,
+		"group_id":       seriesID,
+		"group_type":     1,
+		"server_channel": channel,
+		"sort":           1,
+		"business_param": map[string]any{
+			"book_id":    seriesID,
+			"need_count": false,
+		},
+	}
+	if cursor = strings.TrimSpace(cursor); cursor != "" {
+		body["cursor"] = cursor
+	}
+	return a.commentCall(
+		fmt.Sprintf("/comment/list/%s/v1/", url.PathEscape(seriesID)),
+		marshalBody(body),
+		false,
+		DANMAKU_COMMENT_BASE,
+		cookie,
+	)
+}
+
+// DramaCommentsJSON 供诊断工具输出原始 data。
+func (a *AppApi) DramaCommentsJSON(seriesID string, count, channel int, cursor, cookie string) (string, error) {
+	data, err := a.dramaCommentsData(seriesID, count, channel, cursor, cookie)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(data)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// flattenDramaComments 把短剧评论列表转成前端结构；短剧评论是挂在 series_id 下的
+// 书籍评论，不是带时间轴的弹幕。
+func flattenDramaComments(data any) any {
+	items := []any{}
+	for _, row := range arrAt(data, "data_list") {
+		comment := at(row, "comment")
+		if !fcutil.Truthy(comment) {
+			continue
+		}
+		flat, _ := flattenComment(comment, false).(map[string]any)
+		if flat == nil || strings.TrimSpace(fcutil.StrOf(flat["text"])) == "" {
+			continue
+		}
+		if n := fcutil.Num(at(comment, "expand", "score")); n > 0 {
+			flat["score"] = fcutil.NumJSON(n)
+			if s := fcutil.StrOf(at(comment, "expand", "score_suffix_text")); s != "" {
+				flat["scoreSuffix"] = s
+			}
+		}
+		items = append(items, flat)
+	}
+	info := at(data, "common_list_info")
+	hasMore := fcutil.Truthy(at(info, "has_more"))
+	if at(info, "has_more") == nil {
+		hasMore = fcutil.Truthy(at(data, "has_more"))
+	}
+	return map[string]any{
+		"items":   items,
+		"cursor":  fcutil.StrOf(at(info, "cursor")),
+		"hasMore": hasMore,
+		"total":   fcutil.NumJSON(fcutil.Num(at(info, "total"))),
+	}
 }
 
 // flattenDramaDanmaku 把服务端弹幕结构转成播放器直接可用的扁平结构。

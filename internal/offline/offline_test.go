@@ -17,6 +17,10 @@ func resetOffline(t *testing.T) {
 	tasks = map[string]*task{}
 	loaded = true
 	mu.Unlock()
+	dramaManifestMu.Lock()
+	dramaManifestCache = map[string]DramaMeta{}
+	dramaManifestLoaded = false
+	dramaManifestMu.Unlock()
 }
 
 func TestStartRejectsEmpty(t *testing.T) {

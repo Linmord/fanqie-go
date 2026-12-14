@@ -151,6 +151,17 @@ func CachedPath(dir, videoID string) (string, bool) {
 	return p, true
 }
 
+// LocalPath 只看文件是否真实存在，不套转码缓存的 72 小时过期策略。
+// 离线下载的剧集必须一直可用，清理交给设置页的缓存管理。
+func LocalPath(dir, videoID string) (string, bool) {
+	p := PathOf(dir, videoID)
+	st, err := os.Stat(p)
+	if err != nil || st.Size() == 0 {
+		return "", false
+	}
+	return p, true
+}
+
 // job 是一次正在进行的转码，同一集并发进来只做一份。
 type job struct {
 	done chan struct{}

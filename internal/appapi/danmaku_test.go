@@ -92,3 +92,51 @@ func TestFlattenDramaDanmakuDropsNearDuplicates(t *testing.T) {
 		t.Fatalf("later repeated line should remain: %#v", items)
 	}
 }
+
+func TestFlattenDramaComments(t *testing.T) {
+	data := map[string]any{
+		"data_list": []any{
+			map[string]any{"comment": map[string]any{
+				"comment_id": "c1",
+				"common": map[string]any{
+					"content":          map[string]any{"text": "人物形象不错"},
+					"create_timestamp": json.Number("1796530792"),
+					"service_id":       json.Number("2"),
+					"user_info": map[string]any{
+						"base_info": map[string]any{"user_name": "观众甲", "user_avatar": "http://img/a.png"},
+						"user_tag":  map[string]any{"is_author": false},
+					},
+				},
+				"stat":   map[string]any{"digg_count": json.Number("7"), "reply_count": json.Number("1")},
+				"expand": map[string]any{"score": json.Number("10"), "score_suffix_text": "观看15小时后点评"},
+			}},
+			map[string]any{"comment": map[string]any{
+				"comment_id": "empty",
+				"common":     map[string]any{"content": map[string]any{"text": "   "}},
+			}},
+		},
+		"common_list_info": map[string]any{
+			"cursor":   `{"session_id":"s","offset":400}`,
+			"has_more": false,
+			"total":    json.Number("1"),
+		},
+	}
+	got, ok := flattenDramaComments(data).(map[string]any)
+	if !ok || got["total"] != json.Number("1") || got["hasMore"] != false {
+		t.Fatalf("评论分页字段不对：%#v", got)
+	}
+	items, _ := got["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("评论条数 = %d，想要 1", len(items))
+	}
+	first := items[0].(map[string]any)
+	if first["id"] != "c1" || first["text"] != "人物形象不错" || first["userName"] != "观众甲" {
+		t.Fatalf("评论字段不对：%#v", first)
+	}
+	if first["avatar"] != "https://img/a.png" || first["diggCount"] != json.Number("7") {
+		t.Fatalf("头像/点赞不对：%#v", first)
+	}
+	if first["score"] != json.Number("10") || first["scoreSuffix"] != "观看15小时后点评" {
+		t.Fatalf("评分字段不对：%#v", first)
+	}
+}

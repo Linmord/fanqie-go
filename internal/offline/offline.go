@@ -59,6 +59,12 @@ type Item struct {
 	Category string `json:"category,omitempty"`
 	// Cover 只在离线页显示用
 	Cover string `json:"cover,omitempty"`
+	// 短剧离线聚合：bookId / seriesId 都是剧集 id，Episodes 是全剧集数，
+	// Done / Cached 才是已落盘的集数。
+	Drama    bool   `json:"drama,omitempty"`
+	SeriesID string `json:"seriesId,omitempty"`
+	Episodes int    `json:"episodes,omitempty"`
+	Bytes    int64  `json:"bytes,omitempty"`
 }
 
 // record 落盘的索引结构
@@ -572,6 +578,9 @@ func List() []Item {
 		}
 		out = append(out, it)
 	}
+	for _, drama := range DramaList() {
+		out = append(out, drama.Item())
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if (out[i].State == StateDownloading) != (out[j].State == StateDownloading) {
 			return out[i].State == StateDownloading
@@ -616,7 +625,9 @@ func inferComicLayout(chapterIDs []string) string {
 		if tall*2 >= len(d.Images) {
 			return appapi.ComicLayoutVertical
 		}
-		return appapi.ComicLayoutAll
+		// 仅凭图片比例无法可靠区分「支持横竖」与「普通漫画」，
+		// 不再猜成 all，交给前端只显示「漫」角标，等详情接口补真实排版。
+		return ""
 	}
 	return ""
 }
@@ -626,6 +637,8 @@ func inferComicLayout(chapterIDs []string) string {
 // 以前只删索引文件，章节和图片留在公共缓存里，于是「历史里删除已缓存数据」
 // 看起来完全没生效——再进阅读页还是那份旧内容（要是那份内容是坏的就更明显）。
 func Remove(bookID string) error {
+	_, dramaErr := removeDramaSeries(bookID)
+
 	mu.Lock()
 	ensureLoaded()
 	t, ok := tasks[bookID]
@@ -671,7 +684,7 @@ func Remove(bookID string) error {
 	if err := os.Remove(indexPath(bookID)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	return nil
+	return dramaErr
 }
 
 // ProtectedIDs 所有离线书的章节 id，Prune 清理缓存时跳过这些文件
@@ -691,6 +704,9 @@ func ProtectedIDs() map[string]struct{} {
 			out[id] = struct{}{}
 		}
 		t.mu.Unlock()
+	}
+	for videoID := range mappedDramaEpisodes() {
+		out[videoID] = struct{}{}
 	}
 	return out
 }

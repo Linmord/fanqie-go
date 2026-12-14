@@ -13,11 +13,18 @@ const BookstoreTabTypeDrama = 8
 const (
 	// VideoDetailPath 短剧详情 + 分集列表。
 	VideoDetailPath = "/bookapi/video_tab/video_detail/v1/"
+	// VideoDetailPathV2 新版短剧详情，返回 video_relate_book（原著）等老接口没有的字段。
+	VideoDetailPathV2 = "/novel/player/video_detail/v1/"
 	// VideoModelPath 单集播放信息（mp4 直链藏在 data.video_model 这个 JSON 字符串里）。
 	VideoModelPath = "/bookapi/video_tab/video_model/v1/"
+	// VideoModelPathV2 新版单集播放信息，支持 need_all_video_definition 请求多档清晰度。
+	VideoModelPathV2 = "/novel/player/video_model/v1/"
 	// VideoContentTypeDrama 短剧的内容类型，App 端固定 1004。
 	VideoContentTypeDrama = 1004
 )
+
+// PLAYER_HOST 新版播放 RPC 的部署域名；a/b/c 三个入口实测都可用，固定 b 减少漂移。
+const PLAYER_HOST = "https://api5-normal-sinfonlineb.fqnovel.com"
 
 // IsDramaInfo 判断一份书目数据其实是短剧，而不是可阅读的小说。
 //
@@ -89,11 +96,66 @@ func (a *AppApi) VideoSeries(seriesID, fromVID, cookie string) (string, error) {
 	return a.CellChange(VideoDetailPath, extra, cookie)
 }
 
+// VideoSeriesV2 用新版 POST 接口取短剧详情。contentType 为空时按真人剧 1 请求；
+// 漫剧/AI 剧应传卡片上的 content_type（目前实测 1004）。
+func (a *AppApi) VideoSeriesV2(seriesID, fromVID string, contentType int, cookie string) (string, error) {
+	return a.VideoSeriesV2Host(seriesID, fromVID, contentType, PLAYER_HOST, cookie)
+}
+
+// VideoSeriesV2Host 允许临时指定 host，便于确认新版 RPC 的部署域名。
+func (a *AppApi) VideoSeriesV2Host(seriesID, fromVID string, contentType int, host, cookie string) (string, error) {
+	if contentType <= 0 {
+		contentType = 1
+	}
+	body := map[string]any{
+		"series_id":    seriesID,
+		"content_type": contentType,
+		"biz_param": map[string]any{
+			"video_id_type":             1,
+			"source":                    5,
+			"detail_page_version":       1,
+			"disable_video_relate_book": false,
+		},
+	}
+	if fromVID != "" {
+		body["biz_param"].(map[string]any)["from_video_id"] = fromVID
+	}
+	if host == "" {
+		host = PLAYER_HOST
+	}
+	return a.PostAPPBase(host, VideoDetailPathV2, nil, marshalBody(body), cookie)
+}
+
 // VideoPlay 取某一集的播放信息。返回的 data.video_model 是 JSON 字符串，调用方要二次解析。
 func (a *AppApi) VideoPlay(videoID, cookie string) (string, error) {
 	extra := [][2]string{
 		{"video_id", videoID},
 		{"content_type", strconv.Itoa(VideoContentTypeDrama)},
+		// 不带这个开关只回一路 720p；带上才会给 360/480/540/720/1080 全档。
+		{"need_all_video_definition", "1"},
 	}
 	return a.CellChange(VideoModelPath, extra, cookie)
+}
+
+// VideoPlayV2Host 用新版 POST 接口取播放信息。allDefinitions=true 时请求全部清晰度，
+// 用于确认 App 是否真的下发多路；实际更新后的片源仍只取首选一路。
+func (a *AppApi) VideoPlayV2Host(videoID string, contentType int, allDefinitions bool, host, cookie string) (string, error) {
+	body := map[string]any{
+		"video_id": videoID,
+		"biz_param": map[string]any{
+			"video_platform":            3,
+			"need_all_video_definition": allDefinitions,
+			"need_mp4_align":            allDefinitions,
+			"use_os_player":             false,
+			"video_id_type":             0,
+			"device_level":              3,
+		},
+	}
+	if contentType > 0 {
+		body["content_type"] = contentType
+	}
+	if host == "" {
+		return a.PostAPP(VideoModelPathV2, nil, marshalBody(body), cookie)
+	}
+	return a.PostAPPBase(host, VideoModelPathV2, nil, marshalBody(body), cookie)
 }

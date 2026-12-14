@@ -306,11 +306,26 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["dramaPlay"] = func(p map[string]any) (any, error) {
 		return svc.DramaPlay(pickS(p, "seriesId", "series_id"), pickS(p, "videoId", "video_id"))
 	}
+	// dramaComments(seriesId, count, channel, cursor) → 短剧评论列表
+	m["dramaComments"] = func(p map[string]any) (any, error) {
+		return svc.DramaComments(
+			pickS(p, "seriesId", "series_id"),
+			pickN(p, "count"),
+			pickN(p, "channel", "serverChannel", "server_channel"),
+			pickS(p, "cursor"),
+		)
+	}
 	m["dramaCached"] = func(p map[string]any) (any, error) {
 		return svc.CachedDramaVideos(pickStrings(p, "videoIds", "video_ids")), nil
 	}
 	m["dramaDownload"] = func(p map[string]any) (any, error) {
-		return svc.StartDramaDownload(pickS(p, "videoId", "video_id"))
+		return svc.StartDramaDownload(pickS(p, "videoId", "video_id"), offline.DramaMeta{
+			SeriesID:     pickS(p, "seriesId", "series_id"),
+			Title:        pickS(p, "title"),
+			Cover:        pickS(p, "cover"),
+			EpisodeCount: pickN(p, "episodeCount", "episode_count"),
+			Index:        pickN(p, "index"),
+		})
 	}
 	m["dramaDownloadStatus"] = func(p map[string]any) (any, error) {
 		return svc.DramaDownloadStatus(pickS(p, "videoId", "video_id"))
@@ -561,12 +576,17 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 
 	// offlineList() → OfflineItem[]：全部离线记录，正在下载的排最前
 	m["offlineList"] = func(map[string]any) (any, error) {
-		items := offline.List()
+		items := svc.OfflineItems()
 		out := make([]any, 0, len(items))
 		for _, it := range items {
 			out = append(out, offlineItem(it))
 		}
 		return out, nil
+	}
+
+	// offlineDramaEnriching() → bool：书架短剧分集表是否仍在后台补全
+	m["offlineDramaEnriching"] = func(map[string]any) (any, error) {
+		return svc.DramaOfflineEnriching(), nil
 	}
 
 	// offlineStatus(bookId) → OfflineItem|null
@@ -723,6 +743,11 @@ func offlineItem(it offline.Item) map[string]any {
 		"cover":    it.Cover,
 		"author":   it.Author,
 		"category": it.Category,
+		// 短剧离线条目：按剧集聚合，episodes 是全剧集数，done/cached 是已落盘集数，bytes 是真实文件占用
+		"drama":    it.Drama,
+		"seriesId": it.SeriesID,
+		"episodes": it.Episodes,
+		"bytes":    it.Bytes,
 	}
 }
 

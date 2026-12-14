@@ -558,6 +558,53 @@ func (a *AppApi) cellChangeOnce(path string, extra [][2]string, cookie string) (
 	return string(res.Body), nil
 }
 
+// PostAPP 走 App 签名通道发 JSON POST。正文接口（如新版短剧详情）用 POST，
+// 签名覆盖 URL 和 body，公共参数仍放在 query 里。
+func (a *AppApi) PostAPP(path string, extra [][2]string, body []byte, cookie string) (string, error) {
+	return a.PostAPPBase(APP_BASE, path, extra, body, cookie)
+}
+
+// PostAPPBase 同 PostAPP，但允许指定 host（部分 RPC 在 fqnovel 域）。
+func (a *AppApi) PostAPPBase(base, path string, extra [][2]string, body []byte, cookie string) (string, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return "", err
+	}
+	a.throttle()
+	u := strings.TrimRight(base, "/") + path + "?" + buildQuery(rd.Device, extra)
+	req := fcutil.Get(u).
+		Headers(signHeaders(u, body)).
+		Header("User-Agent", APP_UA).
+		Header("Accept", "*/*").
+		Header("Content-Type", "application/json; charset=utf-8").
+		Timeout(TIMEOUT).
+		Post(body)
+	if cookie != "" {
+		req = req.Header("Cookie", cookie)
+	}
+	res, err := req.Send()
+	if err != nil {
+		return "", err
+	}
+	a.lastMu.Lock()
+	a.lastRequest = time.Now()
+	a.lastMu.Unlock()
+	if res.Status != 200 {
+		return "", fmt.Errorf("APP 接口返回 HTTP %d", res.Status)
+	}
+	if len(res.Body) == 0 {
+		return "", errEmptyBody
+	}
+	payload, err := parseJSON(res.Body)
+	if err != nil {
+		return "", err
+	}
+	if code := fcutil.Num(at(payload, "code")); code != 0 {
+		return "", fmt.Errorf("APP 接口错误 %v：%s", code, fcutil.StrOf(at(payload, "message")))
+	}
+	return string(res.Body), nil
+}
+
 // commentCall 段评统一请求（对应 appapi.rs comment_call）：
 // 读接口签名只覆盖 URL；写接口把 body 一起签且必须带 Cookie
 func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie string) (any, error) {

@@ -1,0 +1,256 @@
+package offline
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func writeDramaTestFile(t *testing.T, name string, size int) string {
+	t.Helper()
+	if err := os.MkdirAll(dramaDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dramaDir(), name)
+	if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDramaManifestAggregatesRealFiles(t *testing.T) {
+	resetOffline(t)
+
+	first := writeDramaTestFile(t, "drama-video-1.mp4", 100)
+	second := writeDramaTestFile(t, "drama-video-2.mp4", 200)
+	writeDramaTestFile(t, "drama-video-zero.mp4", 0)
+	writeDramaTestFile(t, "drama-video-part.part.mp4", 300)
+	old := time.Unix(1_700_000_000, 0)
+	newer := time.Unix(1_700_000_100, 0)
+	if err := os.Chtimes(first, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(second, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+
+	meta := DramaMeta{
+		SeriesID:     "drama-series-1",
+		Title:        "测试短剧",
+		Cover:        "https://cover/1",
+		EpisodeCount: 12,
+	}
+	for _, videoID := range []string{"drama-video-1", "drama-video-2", "drama-video-zero", "drama-video-part"} {
+		if err := RecordDramaEpisode(videoID, meta); err != nil {
+			t.Fatalf("记录 manifest 失败：%v", err)
+		}
+	}
+
+	got := DramaList()
+	if len(got) != 1 {
+		t.Fatalf("应聚合成 1 部短剧，实际 %#v", got)
+	}
+	item := got[0]
+	if item.SeriesID != meta.SeriesID || item.Title != meta.Title || item.Cover != meta.Cover {
+		t.Fatalf("短剧元数据不符：%#v", item)
+	}
+	if item.EpisodeCount != 12 || item.Cached != 2 || item.Bytes != 300 {
+		t.Fatalf("集数 / 已下载 / 字节数不符：%#v", item)
+	}
+	if item.UpdatedAt != newer.UnixMilli() {
+		t.Fatalf("更新时间应取最新文件 mtime，得到 %d，想要 %d", item.UpdatedAt, newer.UnixMilli())
+	}
+
+	list := List()
+	if len(list) != 1 {
+		t.Fatalf("离线列表应带上短剧聚合，实际 %#v", list)
+	}
+	offline := list[0]
+	if offline.BookID != meta.SeriesID || !offline.Drama || offline.SeriesID != meta.SeriesID {
+		t.Fatalf("短剧离线条目映射不符：%#v", offline)
+	}
+	if offline.Total != 12 || offline.Done != 2 || offline.Chapters != 12 || offline.Cached != 2 {
+		t.Fatalf("短剧进度字段不符：%#v", offline)
+	}
+	if offline.Episodes != 12 || offline.Bytes != 300 || offline.State != StateDone {
+		t.Fatalf("短剧文件统计不符：%#v", offline)
+	}
+}
+
+func TestDramaListIgnoresSeriesWithoutFiles(t *testing.T) {
+	resetOffline(t)
+	if err := RecordDramaEpisode("missing-video", DramaMeta{
+		SeriesID: "missing-series", Title: "没有文件", EpisodeCount: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := DramaList(); len(got) != 0 {
+		t.Fatalf("没有真实 mp4 时不应出现在离线列表：%#v", got)
+	}
+	if got := List(); len(got) != 0 {
+		t.Fatalf("没有真实 mp4 时 List 也不应追加：%#v", got)
+	}
+}
+
+func TestRecordDramaEpisodesPersistsAllMappings(t *testing.T) {
+	resetOffline(t)
+	err := RecordDramaEpisodes(map[string]DramaMeta{
+		"batch-video-1": {SeriesID: "batch-series", Title: "批量短剧", EpisodeCount: 8, Index: 1},
+		"batch-video-2": {SeriesID: "batch-series", Title: "批量短剧", EpisodeCount: 8, Index: 2},
+	})
+	if err != nil {
+		t.Fatalf("批量写入 manifest 失败：%v", err)
+	}
+	text, err := os.ReadFile(dramaManifestPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]DramaMeta
+	if err := json.Unmarshal(text, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest) != 2 || manifest["batch-video-2"].Index != 2 {
+		t.Fatalf("批量写入结果不符：%#v", manifest)
+	}
+}
+
+func TestDramaCatalogDerivedMappings(t *testing.T) {
+	resetOffline(t)
+	if err := os.MkdirAll(catalogDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeCatalog := func(name string, value map[string]any) {
+		t.Helper()
+		text, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(catalogDir(), name+".json"), text, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeCatalog("episode-series", map[string]any{
+		"book": map[string]any{
+			"id": "episode-series", "title": "按章节推断的短剧",
+			"cover": "https://cover/episode", "wordCount": 0, "latestChapter": "第2集",
+		},
+		"chapters": []any{
+			map[string]any{"id": "episode-video-1", "title": "第1集", "index": 0},
+			map[string]any{"id": "episode-video-2", "title": "第2集", "index": 1},
+		},
+	})
+	writeCatalog("explicit-series", map[string]any{
+		"book": map[string]any{
+			"id": "explicit-series", "seriesId": "explicit-series", "drama": true,
+			"title": "显式短剧", "cover": "https://cover/explicit", "episodeCount": 5,
+		},
+		"chapters": []any{
+			map[string]any{"id": "explicit-video-1", "title": "第一集", "index": 0},
+		},
+	})
+	writeCatalog("normal-novel", map[string]any{
+		"book": map[string]any{
+			"id": "normal-novel", "title": "普通小说", "wordCount": 5000, "latestChapter": "第2章",
+		},
+		"chapters": []any{
+			map[string]any{"id": "novel-chapter-1", "title": "第1章", "index": 0},
+			map[string]any{"id": "novel-chapter-2", "title": "第2章", "index": 1},
+		},
+	})
+
+	writeDramaTestFile(t, "episode-video-1.mp4", 10)
+	writeDramaTestFile(t, "episode-video-2.mp4", 20)
+	writeDramaTestFile(t, "explicit-video-1.mp4", 30)
+	writeDramaTestFile(t, "novel-chapter-1.mp4", 40)
+
+	got := DramaList()
+	if len(got) != 2 {
+		t.Fatalf("应从 catalog 推出 2 部短剧，实际 %#v", got)
+	}
+	byID := map[string]DramaItem{}
+	for _, item := range got {
+		byID[item.SeriesID] = item
+	}
+	inferred, ok := byID["episode-series"]
+	if !ok {
+		t.Fatalf("未识别 wordCount=0 + 集标题的短剧：%#v", got)
+	}
+	if inferred.Title != "按章节推断的短剧" || inferred.EpisodeCount != 2 || inferred.Cached != 2 || inferred.Bytes != 30 {
+		t.Fatalf("catalog 推断结果不符：%#v", inferred)
+	}
+	explicit, ok := byID["explicit-series"]
+	if !ok || explicit.Title != "显式短剧" || explicit.EpisodeCount != 5 || explicit.Bytes != 30 {
+		t.Fatalf("显式 drama 快照识别不符：%#v", explicit)
+	}
+	if _, ok := byID["normal-novel"]; ok {
+		t.Fatalf("普通小说不应被识别成短剧：%#v", got)
+	}
+}
+
+func TestRemoveDramaSeriesDeletesFilesAndManifest(t *testing.T) {
+	resetOffline(t)
+	removeVideo := writeDramaTestFile(t, "remove-video-1.mp4", 11)
+	keepVideo := writeDramaTestFile(t, "keep-video-1.mp4", 22)
+	unmappedVideo := writeDramaTestFile(t, "unmapped-video-1.mp4", 33)
+
+	if err := RecordDramaEpisode("remove-video-1", DramaMeta{
+		SeriesID: "remove-series", Title: "要删除的短剧", EpisodeCount: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordDramaEpisode("keep-video-1", DramaMeta{
+		SeriesID: "keep-series", Title: "要保留的短剧", EpisodeCount: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tk := &task{cancel: make(chan struct{})}
+	tk.rec = record{Item: Item{BookID: "unrelated-book", Title: "小说", State: StateDone}}
+	mu.Lock()
+	tasks["unrelated-book"] = tk
+	mu.Unlock()
+	save(tk)
+
+	protected := ProtectedIDs()
+	if _, ok := protected["remove-video-1"]; !ok {
+		t.Fatal("短剧分集 id 应在 ProtectedIDs 中")
+	}
+
+	if err := Remove("remove-series"); err != nil {
+		t.Fatalf("删除短剧失败：%v", err)
+	}
+	if _, err := os.Stat(removeVideo); !os.IsNotExist(err) {
+		t.Fatal("删除短剧后 mp4 应消失")
+	}
+	if _, err := os.Stat(keepVideo); err != nil {
+		t.Fatalf("不能删除其他短剧的文件：%v", err)
+	}
+	if _, err := os.Stat(unmappedVideo); err != nil {
+		t.Fatalf("不能删除未映射的文件：%v", err)
+	}
+	if _, err := os.Stat(indexPath("unrelated-book")); err != nil {
+		t.Fatalf("不能删除无关小说记录：%v", err)
+	}
+	if _, ok := Status("unrelated-book"); !ok {
+		t.Fatal("无关小说的内存记录也应保留")
+	}
+
+	text, err := os.ReadFile(dramaManifestPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]DramaMeta
+	if err := json.Unmarshal(text, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manifest["remove-video-1"]; ok {
+		t.Fatalf("manifest 仍留着已删除分集：%#v", manifest)
+	}
+	if _, ok := manifest["keep-video-1"]; !ok {
+		t.Fatalf("manifest 误删其他分集：%#v", manifest)
+	}
+}
