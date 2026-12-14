@@ -73,6 +73,7 @@ func (s *Service) Search(query string) (any, error) {
 	v, err := s.api.SearchBooks(q)
 	if err == nil {
 		if books := BookList(v); len(books) > 0 {
+			s.enrichComicCandidates(books)
 			return map[string]any{"source": "app", "count": len(books), "books": books}, nil
 		}
 	}
@@ -82,6 +83,68 @@ func (s *Service) Search(query string) (any, error) {
 		"result": web,
 		"note":   "APP 搜索未命中，以下是网页端兜底结果",
 	}, nil
+}
+
+// comicCandidateWorkers 搜索回填详情时的并发上限。搜索一次最多 10 条，
+// 候选通常只有一两条；限并发是为了不把 App 接口的节流队列挤爆。
+const comicCandidateWorkers = 3
+
+// enrichComicCandidates 搜索列表只有 genre 能提示漫画，必须再用详情严格复核。
+// 详情失败就静默保留普通书目，不影响搜索结果本身；最后统一删掉内部候选标记。
+func (s *Service) enrichComicCandidates(books []any) {
+	candidates := make([]map[string]any, 0, len(books))
+	for _, raw := range books {
+		m, ok := raw.(map[string]any)
+		if !ok || m["comicCandidate"] != true {
+			continue
+		}
+		candidates = append(candidates, m)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	sem := make(chan struct{}, comicCandidateWorkers)
+	var wg sync.WaitGroup
+	for _, entry := range candidates {
+		id := fcutil.StrOf(entry["id"])
+		if id == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(entry map[string]any, id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			detail, err := s.BookDetailCached(id)
+			if err != nil {
+				return
+			}
+			applyComicDetail(entry, detail)
+		}(entry, id)
+	}
+	wg.Wait()
+	for _, entry := range candidates {
+		delete(entry, "comicCandidate")
+	}
+}
+
+// applyComicDetail 把详情里的漫画结论回填到搜索条目；非漫画保持原样。
+func applyComicDetail(entry map[string]any, detail any) {
+	d, ok := detail.(map[string]any)
+	if !ok {
+		return
+	}
+	if d["comic"] != true && !appapi.IsComicInfoStrict(d) {
+		return
+	}
+	entry["comic"] = true
+	layout := fcutil.StrOf(d["comicLayout"])
+	if layout == "" {
+		layout = appapi.ComicLayout(d)
+	}
+	if layout != "" {
+		entry["comicLayout"] = layout
+	}
 }
 
 // BookDetail 取书籍详情。
@@ -483,6 +546,43 @@ func (s *Service) DramaPlay(seriesID, videoID string) (any, error) {
 	return v, nil
 }
 
+// DramaDanmaku 取某一集的弹幕；startOffsetMS 是当前播放进度（毫秒），durationSec 是单集时长（秒）。
+func (s *Service) DramaDanmaku(seriesID, videoID string, startOffsetMS, durationSec int64, cursor string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	videoID = strings.TrimSpace(videoID)
+	if seriesID == "" {
+		return nil, errors.New("series_id 不能为空")
+	}
+	if videoID == "" {
+		return nil, errors.New("video_id 不能为空")
+	}
+	if !dramavid.ValidID(seriesID) {
+		return nil, errors.New("series_id 格式不正确")
+	}
+	if !dramavid.ValidID(videoID) {
+		return nil, errors.New("video_id 格式不正确")
+	}
+	if startOffsetMS < 0 {
+		startOffsetMS = 0
+	}
+	if durationSec < 0 {
+		durationSec = 0
+	}
+
+	v, err := s.api.DramaDanmaku(
+		videoID,
+		seriesID,
+		startOffsetMS,
+		durationSec*1000,
+		strings.TrimSpace(cursor),
+		account.GetCookieHeader(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("取短剧弹幕失败: %w", err)
+	}
+	return v, nil
+}
+
 // warmDrama 后台预热当前集和下一集：一次性任务，失败只记日志，不影响这次返回。
 // 下一集也备好是为了连播——播完一集切过去不用重新等转码。
 func (s *Service) warmDrama(play map[string]any) {
@@ -571,9 +671,25 @@ func (s *Service) Recommend() (any, error) {
 }
 
 // AudioPlay 取某章某音色的音频地址（普通 HTTP 音频流，无需解密）。
+// audioProxyVersion 变了就换 URL，避免浏览器继续命中旧版坏音频的 HTTP 缓存。
+const audioProxyVersion = "2"
+
 func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	if strings.TrimSpace(itemID) == "" || strings.TrimSpace(toneID) == "" {
 		return nil, errors.New("item_id 与 tone_id 都不能为空")
+	}
+	id := strings.TrimSpace(itemID)
+	tone := strings.TrimSpace(toneID)
+	// 已缓存就直接返回本地代理地址，不再请求上游；断网时听书仍能续播。
+	if _, ok := audiodrm.Cached(id, tone); ok {
+		proxy := "/audio/" + id + "?tone=" + tone + "&v=" + audioProxyVersion
+		return map[string]any{
+			"url":       proxy,
+			"backupUrl": "",
+			"encrypted": false,
+			"proxyUrl":  proxy,
+			"cached":    true,
+		}, nil
 	}
 	v, err := s.api.AudioPlayInfo(strings.TrimSpace(itemID), strings.TrimSpace(toneID))
 	if err != nil {
@@ -584,7 +700,7 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	if m != nil {
 		// 音频 CDN 挑 TLS 指纹，而且 mdat 是 CENC 密文，浏览器拿到也播不了。
 		// 统一走网关的 /audio/ 代理：那边负责下载、解密、转 AAC。
-		m["proxyUrl"] = "/audio/" + strings.TrimSpace(itemID) + "?tone=" + strings.TrimSpace(toneID)
+		m["proxyUrl"] = "/audio/" + strings.TrimSpace(itemID) + "?tone=" + strings.TrimSpace(toneID) + "&v=" + audioProxyVersion
 		key, _ := m["encryptionKey"].(string)
 		delete(m, "encryptionKey")
 		// 前端拿到地址马上就要播，先转好，请求过来时多半直接命中成品

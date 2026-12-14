@@ -425,39 +425,63 @@ func (a *AppApi) searchBooksOnce(query string) (any, error) {
 		if len(bd) == 0 {
 			continue
 		}
-		b := bd[0]
-		// book_type 为 1 的是有声书，没有文字正文
-		if !fcutil.Truthy(at(b, "book_id")) || fcutil.StrOf(at(b, "book_type")) == "1" {
-			continue
+		if entry := normalizeSearchBook(bd[0]); entry != nil {
+			books = append(books, entry)
 		}
-		status := "连载中"
-		if fcutil.StrOf(at(b, "creation_status")) == "0" {
-			status = "已完结"
-		}
-		entry := map[string]any{
-			"id":            fcutil.StrOf(at(b, "book_id")),
-			"title":         fcutil.StrOf(at(b, "book_name")),
-			"author":        fcutil.StrOf(at(b, "author")),
-			"cover":         fcutil.StrOf(at(b, "thumb_url")),
-			"description":   fcutil.StrOf(at(b, "abstract")),
-			"category":      fcutil.StrOf(at(b, "category")),
-			"wordCount":     fcutil.NumJSON(fcutil.Num(at(b, "word_number"))),
-			"status":        status,
-			"latestChapter": fcutil.StrOf(at(b, "last_chapter_title")),
-		}
-		if m, ok := b.(map[string]any); ok && IsComicInfo(m) {
-			entry["comic"] = true
-			if layout := ComicLayout(m); layout != "" {
-				entry["comicLayout"] = layout
-			}
-		}
-		books = append(books, entry)
 	}
 	return map[string]any{
 		"books":   books,
 		"total":   len(books),
 		"hasMore": fcutil.Truthy(at(payload, "has_more")),
 	}, nil
+}
+
+func normalizeSearchBook(v any) map[string]any {
+	m, ok := v.(map[string]any)
+	if !ok || !fcutil.Truthy(at(m, "book_id")) {
+		return nil
+	}
+	status := "连载中"
+	if fcutil.StrOf(at(m, "creation_status")) == "0" {
+		status = "已完结"
+	}
+	entry := map[string]any{
+		"id":            fcutil.StrOf(at(m, "book_id")),
+		"title":         fcutil.StrOf(at(m, "book_name")),
+		"author":        fcutil.StrOf(at(m, "author")),
+		"cover":         fcutil.StrOf(at(m, "thumb_url")),
+		"description":   fcutil.StrOf(at(m, "abstract")),
+		"category":      fcutil.StrOf(at(m, "category")),
+		"wordCount":     fcutil.NumJSON(fcutil.Num(at(m, "word_number"))),
+		"status":        status,
+		"latestChapter": fcutil.StrOf(at(m, "last_chapter_title")),
+	}
+	if bookType := fcutil.StrOf(at(m, "book_type")); bookType != "" {
+		entry["bookType"] = bookType
+		if bookType == "1" {
+			entry["audio"] = true
+		}
+	}
+	if IsComicInfoStrict(m) {
+		entry["comic"] = true
+		if layout := ComicLayout(m); layout != "" {
+			entry["comicLayout"] = layout
+		}
+	} else if isSearchComicCandidate(m) {
+		// 搜索列表只有 genre 能提示漫画，但 genre 本身不可靠：
+		// 交给 service 用详情严格复核后再回填 comic/comicLayout。
+		entry["comicCandidate"] = true
+	}
+	return entry
+}
+
+// isSearchComicCandidate 搜索条目里的漫画候选：只认 genre="1"。
+// genre="6" 实测可能是小说（《丰乳肥臀》），不能当候选；有声书也排除。
+func isSearchComicCandidate(m map[string]any) bool {
+	if fcutil.StrOf(at(m, "book_type")) == "1" {
+		return false
+	}
+	return strings.TrimSpace(fcutil.StrOf(at(m, "genre"))) == "1"
 }
 
 // CellChange 走 App 签名通道取一个书城 cell（榜单等）：path 以 /bookapi/ 开头，
@@ -826,7 +850,47 @@ func (a *AppApi) AudioTones(bookID string) (any, error) {
 			"description": fcutil.StrOf(at(t, "description")),
 		})
 	}
+	// 有些书只返回真人主播、不带 tts_tones，但同一章的 AI 音色其实可用。
+	// 补一套官方常用音色，主播缺章时前端才能自动切过去。
+	if !hasKind(out, "tts") {
+		out = append(out, defaultTTSTones()...)
+	}
 	return out, nil
+}
+
+func hasKind(list []any, kind string) bool {
+	for _, item := range list {
+		if fcutil.StrOf(at(item, "kind")) == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultTTSTones() []any {
+	type tone struct {
+		id, title, desc string
+	}
+	list := []tone{
+		{"97", "升级版（自然流畅）多角色", "自然流畅"},
+		{"51", "经典版（很多人听）多角色", "很多人听"},
+		{"74", "成熟大叔音升级版", "超自然"},
+		{"64", "成熟大叔音", "经典"},
+		{"115", "从容淑女音", "自然清晰"},
+		{"1", "甜美少女音", "感染力"},
+		{"100", "俏皮御姐音", "灵慧之声"},
+		{"5", "开朗青年音", "轻快"},
+		{"2", "清亮青叔音", "活力"},
+		{"6", "温柔淑女音", "温暖"},
+		{"29", "儒雅大叔音", "自然"},
+	}
+	out := make([]any, 0, len(list))
+	for _, t := range list {
+		out = append(out, map[string]any{
+			"key": t.id, "kind": "tts", "title": t.title, "description": t.desc,
+		})
+	}
+	return out
 }
 
 // AudioPlayInfo 一章的音频地址（mp3，24 小时有效）（对应 appapi.rs audio_play_info）

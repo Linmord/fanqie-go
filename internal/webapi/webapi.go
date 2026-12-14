@@ -148,7 +148,7 @@ func normalizeWebBook(raw any) (any, bool) {
 		"status":        status,
 		"latestChapter": fcutil.StrOf(fcutil.Or(at(raw, "lastChapterTitle"), at(raw, "last_chapter_title"), nil)),
 	}
-	if m, ok := raw.(map[string]any); ok && appapi.IsComicInfo(m) {
+	if m, ok := raw.(map[string]any); ok && appapi.IsComicInfoStrict(m) {
 		out["comic"] = true
 		if layout := appapi.ComicLayout(m); layout != "" {
 			out["comicLayout"] = layout

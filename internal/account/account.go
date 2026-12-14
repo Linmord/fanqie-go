@@ -3,7 +3,7 @@
 //
 // 登录走字节 passport 网页扫码流程，拿到 sessionid 等 Cookie；
 // 书架与进度走官方 reading/bookapi 接口（fanqienovel.com 域，只认 Cookie，不需要签名）。
-// Cookie 存在应用数据目录的 data/account.json（仅当前用户可读）。
+// Cookie 存在固定配置目录的 account.json（仅当前用户可读）。
 // 全局单账号状态用包级 mutex 变量实现（对应 Rust 的 static ACCOUNT: Mutex<Option<Account>>）。
 package account
 
@@ -95,7 +95,7 @@ func withAcc(f func(a *accState)) {
 
 // loadAccountFile 首次访问时从 account.json 恢复（进程内只读一次）
 func loadAccountFile() {
-	text, err := os.ReadFile(filepath.Join(fcutil.DataDir(), "account.json"))
+	text, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "account.json"))
 	if err != nil {
 		return
 	}
@@ -137,7 +137,7 @@ func persist() {
 	withAcc(func(a *accState) {
 		text = marshalCompact(map[string]any{"jar": a.jar, "user": a.user})
 	})
-	dir := fcutil.DataDir()
+	dir := fcutil.ConfigDir()
 	_ = os.MkdirAll(dir, 0o755)
 	file := filepath.Join(dir, "account.json")
 	if err := os.WriteFile(file, []byte(text), 0o644); err == nil && runtime.GOOS != "windows" {
@@ -150,7 +150,7 @@ func clear() {
 		a.jar = map[string]string{}
 		a.user = nil
 	})
-	_ = os.Remove(filepath.Join(fcutil.DataDir(), "account.json"))
+	_ = os.Remove(filepath.Join(fcutil.ConfigDir(), "account.json"))
 }
 
 // ---------------------------------------------------------------- HTTP

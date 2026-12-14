@@ -103,9 +103,15 @@ func NormalizeBook(m map[string]any) map[string]any {
 	if n := fcutil.Num(at(m, "content_chapter_number")); n > 0 {
 		out["chapterCount"] = fcutil.NumJSON(n)
 	}
+	if bookType := fcutil.StrOf(at(m, "book_type")); bookType != "" {
+		out["bookType"] = bookType
+		if bookType == "1" {
+			out["audio"] = true
+		}
+	}
 	// 漫画标记：书架 / 历史 / 离线三处靠它显示封面角标。
 	// comicLayout 决定客户端允不允许左右翻页（空串＝交给前端按图片高宽比判断）。
-	if IsComicInfo(m) {
+	if IsComicInfoStrict(m) {
 		out["comic"] = true
 		if layout := ComicLayout(m); layout != "" {
 			out["comicLayout"] = layout

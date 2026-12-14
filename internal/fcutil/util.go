@@ -51,8 +51,92 @@ func rootDir() string {
 	return filepath.Join(os.TempDir(), "fanqie-desktop")
 }
 
-// DataDir 书架、设置、设备信息、账号
+// DataDir 缓存数据根目录（正文、图片、音频、短剧、字体文件等）
 func DataDir() string { return filepath.Join(rootDir(), "data") }
+
+// ConfigDir 固定的用户配置目录：书架、设置、登录态、设备信息等小文件都放这里。
+// 默认是 <UserConfigDir>/fanqie-go/config，可用 FANQIE_CONFIG_DIR 覆盖；
+// 不受 SetRoot（数据目录迁移）影响。每次调用都重新计算，测试改环境变量不会串目录。
+func ConfigDir() string {
+	if dir := strings.TrimSpace(os.Getenv("FANQIE_CONFIG_DIR")); dir != "" {
+		return dir
+	}
+	if cfg, err := os.UserConfigDir(); err == nil && cfg != "" {
+		return filepath.Join(cfg, "fanqie-go", "config")
+	}
+	return filepath.Join(os.TempDir(), "fanqie-go", "config")
+}
+
+// legacyConfigFiles 是旧版本放在 <数据根>/data 下、现在固定放 ConfigDir 的小文件。
+var legacyConfigFiles = [...]string{
+	"account.json",
+	"device.json",
+	"bookshelf.json",
+	"shelf_groups.json",
+	"settings.json",
+	"appearance.json",
+	"bookmarks.json",
+	"fonts.json",
+	"app-config.json",
+}
+
+// MigrateLegacyConfig 把旧数据根里的配置/登录态/设备态文件一次性补到 ConfigDir。
+// 只补目标不存在的文件，不覆盖新配置；源文件保留，迁移数据目录时再统一清理。
+func MigrateLegacyConfig(legacyRoot string) error {
+	if strings.TrimSpace(legacyRoot) == "" {
+		return nil
+	}
+	dest := ConfigDir()
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		return err
+	}
+	var firstErr error
+	record := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, name := range legacyConfigFiles {
+		record(copyFileIfMissing(filepath.Join(legacyRoot, "data", name), filepath.Join(dest, name)))
+	}
+	// external.json 旧版在数据根本身，现在也放到固定配置目录。
+	record(copyFileIfMissing(filepath.Join(legacyRoot, "external.json"), filepath.Join(dest, "external.json")))
+	return firstErr
+}
+
+// copyFileIfMissing 流式复制文件；目标已存在或源不存在时直接跳过。
+func copyFileIfMissing(src, dst string) error {
+	in, err := os.Open(src)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if os.IsExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
+}
 
 // ChapterCacheDir 章节正文缓存
 func ChapterCacheDir() string { return filepath.Join(rootDir(), "cache", "chapters") }

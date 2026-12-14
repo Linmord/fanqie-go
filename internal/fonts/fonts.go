@@ -1,6 +1,7 @@
 // Package fonts 用户导入的阅读字体。
 //
-// 文件复制到 <data>/fonts/ 下，清单存在 <data>/fonts.json：[{ id, name, file }]。
+// 文件复制到 <data>/fonts/ 下（跟随数据目录迁移），清单存在固定配置目录的
+// fonts.json：[{ id, name, file }]。
 // 上游是 Tauri 命令（选择框、字节流走 IPC）；这里没有系统选择框，
 // 导入改为前端把文件字节传上来（fontImport 带 name + data），其余语义一致。
 package fonts
@@ -30,7 +31,7 @@ func dir() string {
 }
 
 func indexFile() string {
-	return filepath.Join(fcutil.DataDir(), "fonts.json")
+	return filepath.Join(fcutil.ConfigDir(), "fonts.json")
 }
 
 type item struct {
@@ -60,7 +61,7 @@ func writeIndex(list []item) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(fcutil.DataDir(), 0o755); err != nil {
+	if err := os.MkdirAll(fcutil.ConfigDir(), 0o755); err != nil {
 		return err
 	}
 	return os.WriteFile(indexFile(), raw, 0o644)

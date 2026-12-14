@@ -150,7 +150,7 @@ type deviceCacheFile struct {
 	UpdatedAt  uint64 `json:"updated_at"`
 }
 
-func cachePath() string { return filepath.Join(fcutil.DataDir(), "device.json") }
+func cachePath() string { return filepath.Join(fcutil.ConfigDir(), "device.json") }
 
 // loadCache reads device.json; a missing cdid means an old-profile device
 // that can't use the new signature, so drop it and re-register.

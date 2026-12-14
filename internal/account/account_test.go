@@ -16,12 +16,13 @@ import (
 func TestAccountCookieState(t *testing.T) {
 	root := t.TempDir()
 	fcutil.InitRoot(root)
+	t.Setenv("FANQIE_CONFIG_DIR", t.TempDir())
 
-	if err := os.MkdirAll(fcutil.DataDir(), 0o755); err != nil {
+	if err := os.MkdirAll(fcutil.ConfigDir(), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	saved := "{\"jar\":{\"sessionid\":\"s1\",\"sid_tt\":\"t1\",\"zzz\":\"z\"},\"user\":{\"id\":\"9\",\"name\":\"旧名\"}}"
-	if err := os.WriteFile(filepath.Join(fcutil.DataDir(), "account.json"), []byte(saved), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(fcutil.ConfigDir(), "account.json"), []byte(saved), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -47,7 +48,7 @@ func TestAccountCookieState(t *testing.T) {
 
 	// persist 落盘内容
 	persist()
-	data, err := os.ReadFile(filepath.Join(fcutil.DataDir(), "account.json"))
+	data, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "account.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,18 +63,21 @@ func TestAccountCookieState(t *testing.T) {
 	if _, ok := savedMap["user"]; !ok {
 		t.Fatal("落盘应含 user 字段")
 	}
+	if _, err := os.Stat(filepath.Join(fcutil.DataDir(), "account.json")); !os.IsNotExist(err) {
+		t.Fatal("account.json 不应写到数据目录")
+	}
 
 	// clear：内存清空 + 文件删除 → 未登录返回空串
 	clear()
 	if got := GetCookieHeader(); got != "" {
 		t.Fatalf("clear 后 GetCookieHeader = %q, want 空串", got)
 	}
-	if _, err := os.Stat(filepath.Join(fcutil.DataDir(), "account.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(fcutil.ConfigDir(), "account.json")); !os.IsNotExist(err) {
 		t.Fatal("clear 后 account.json 应被删除")
 	}
 
 	// user 为 null 的存档：Cookie 恢复、user 保持 nil
-	if err := os.WriteFile(filepath.Join(fcutil.DataDir(), "account.json"), []byte("{\"jar\":{\"sessionid_ss\":\"ss\"},\"user\":null}"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(fcutil.ConfigDir(), "account.json"), []byte("{\"jar\":{\"sessionid_ss\":\"ss\"},\"user\":null}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	withAcc(func(a *accState) { a.loaded = false }) // 模拟进程重启后的首次加载

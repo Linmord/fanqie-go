@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"fanqie-go/internal/fcutil"
 )
 
 // Source 是转码一集需要的全部输入。
@@ -543,6 +545,7 @@ func ffmpegCandidates() []string {
 }
 
 var (
+	ffMu   sync.Mutex
 	ffOnce sync.Once
 	ffPath string
 	ffErr  error
@@ -550,6 +553,8 @@ var (
 
 // FindFFmpeg 找到可用的 ffmpeg。先看 FANQIE_FFMPEG，再看 PATH，最后几个常见安装位置。
 func FindFFmpeg() (string, error) {
+	ffMu.Lock()
+	defer ffMu.Unlock()
 	ffOnce.Do(func() {
 		if env := strings.TrimSpace(os.Getenv("FANQIE_FFMPEG")); env != "" {
 			if st, err := os.Stat(env); err == nil && !st.IsDir() {
@@ -578,19 +583,19 @@ func FindFFmpeg() (string, error) {
 	return ffPath, ffErr
 }
 
-// externalFFmpeg 读数据根目录下的 external.json 里配置的 ffmpeg 路径
+// ResetFFmpegCache 清掉 ffmpeg 路径缓存，让设置页改完立即生效。
+func ResetFFmpegCache() {
+	ffMu.Lock()
+	defer ffMu.Unlock()
+	ffOnce = sync.Once{}
+	ffPath = ""
+	ffErr = nil
+}
+
+// externalFFmpeg 读固定配置目录下的 external.json 里配置的 ffmpeg 路径
 // （设置页可改，优先级低于环境变量 FANQIE_FFMPEG）。
 func externalFFmpeg() string {
-	root := os.Getenv("FANQIE_DATA_DIR")
-	if root == "" {
-		if home, err := os.UserConfigDir(); err == nil {
-			root = filepath.Join(home, "fanqie-go")
-		}
-	}
-	if root == "" {
-		return ""
-	}
-	data, err := os.ReadFile(filepath.Join(root, "external.json"))
+	data, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "external.json"))
 	if err != nil {
 		return ""
 	}

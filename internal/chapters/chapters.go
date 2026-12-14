@@ -457,7 +457,9 @@ func Prune() {
 		}
 	}
 	sort.SliceStable(kept, func(i, j int) bool { return kept[i].t.Before(kept[j].t) })
-	excess := len(kept) - DISK_SIZE
+	// 上限按磁盘上的总文件数算：受保护章节占的名额由未保护的最旧章节让出，
+	// 否则一边保护一边超限，缓存会无限增长。
+	excess := len(files) - DISK_SIZE
 	for i := 0; i < excess && i < len(kept); i++ {
 		_ = os.Remove(kept[i].p)
 	}

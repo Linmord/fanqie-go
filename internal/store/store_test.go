@@ -10,9 +10,10 @@ import (
 )
 
 func TestStore(t *testing.T) {
-	// InitRoot 只认第一次调用，本包所有子测试共用一个数据根
+	// 数据根只用于缓存；配置文件固定写到隔离后的 ConfigDir。
 	root := t.TempDir()
 	fcutil.InitRoot(root)
+	t.Setenv("FANQIE_CONFIG_DIR", t.TempDir())
 
 	t.Run("BookshelfRoundTrip", func(t *testing.T) {
 		b1 := map[string]any{"book": map[string]any{"id": "b1", "title": "书一"}}
@@ -51,7 +52,7 @@ func TestStore(t *testing.T) {
 			t.Fatal("更新应写入 updatedAt")
 		}
 		// 文件往返校验
-		data, err := os.ReadFile(filepath.Join(fcutil.DataDir(), "bookshelf.json"))
+		data, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "bookshelf.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,6 +63,9 @@ func TestStore(t *testing.T) {
 		if len(fileShelf.([]any)) != 1 {
 			t.Fatalf("落盘书架长度 = %d", len(fileShelf.([]any)))
 		}
+		if _, err := os.Stat(filepath.Join(fcutil.DataDir(), "bookshelf.json")); !os.IsNotExist(err) {
+			t.Fatal("bookshelf.json 不应写到数据目录")
+		}
 		if miss := UpdateBookshelfItem("nope", map[string]any{"x": json.Number("1")}).([]any); len(miss) != 1 {
 			t.Fatal("更新不存在的书不应改变书架")
 		}
@@ -69,7 +73,7 @@ func TestStore(t *testing.T) {
 
 	t.Run("ReplaceBookshelf", func(t *testing.T) {
 		ReplaceBookshelf("weird")
-		raw, err := os.ReadFile(filepath.Join(fcutil.DataDir(), "bookshelf.json"))
+		raw, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "bookshelf.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,12 +112,12 @@ func TestStore(t *testing.T) {
 			t.Fatalf("分组成员读回不符: %v", got)
 		}
 		// 形状不对的文件要回退成空
-		_ = os.WriteFile(filepath.Join(fcutil.DataDir(), "shelf_groups.json"), []byte(`"weird"`), 0o644)
+		_ = os.WriteFile(filepath.Join(fcutil.ConfigDir(), "shelf_groups.json"), []byte(`"weird"`), 0o644)
 		if got := GetShelfGroups().(map[string]any); len(got["groups"].([]any)) != 0 || len(got["books"].(map[string]any)) != 0 {
 			t.Fatalf("非法文件应回退为空, got %v", got)
 		}
 		// groups 不是数组、books 不是对象时同样回退
-		_ = os.WriteFile(filepath.Join(fcutil.DataDir(), "shelf_groups.json"),
+		_ = os.WriteFile(filepath.Join(fcutil.ConfigDir(), "shelf_groups.json"),
 			[]byte(`{"groups": "x", "books": [1,2]}`), 0o644)
 		if got := GetShelfGroups().(map[string]any); len(got["groups"].([]any)) != 0 || len(got["books"].(map[string]any)) != 0 {
 			t.Fatalf("形状不对应回退为空, got %v", got)
@@ -151,7 +155,7 @@ func TestStore(t *testing.T) {
 		if got := GetBookmarks("bk1").([]any); len(got) != 0 {
 			t.Fatalf("空列表应删除键, got %v", got)
 		}
-		raw, err := os.ReadFile(filepath.Join(fcutil.DataDir(), "bookmarks.json"))
+		raw, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "bookmarks.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,7 +184,7 @@ func TestStore(t *testing.T) {
 		if got, err := SaveAppearance("bogus"); err != nil || got != "system" {
 			t.Fatalf("非法值应回退 system, got %q %v", got, err)
 		}
-		raw, err := os.ReadFile(filepath.Join(fcutil.DataDir(), "appearance.json"))
+		raw, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "appearance.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -191,7 +195,7 @@ func TestStore(t *testing.T) {
 
 	t.Run("MigrateLegacy", func(t *testing.T) {
 		// 迁移的触发条件是数据目录里没有 bookshelf.json
-		if err := os.Remove(filepath.Join(fcutil.DataDir(), "bookshelf.json")); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(fcutil.ConfigDir(), "bookshelf.json")); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
 		oldDir := t.TempDir()
@@ -205,7 +209,7 @@ func TestStore(t *testing.T) {
 			}
 		}
 		MigrateLegacy(oldDir)
-		data, err := os.ReadFile(filepath.Join(fcutil.DataDir(), "settings.json"))
+		data, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "settings.json"))
 		if err != nil {
 			t.Fatalf("settings.json 未迁移: %v", err)
 		}
@@ -213,15 +217,15 @@ func TestStore(t *testing.T) {
 		if err != nil || fcutil.StrOf(at(v, "fontSize")) != "22" {
 			t.Fatalf("迁移内容不符（应为上次保存的 22）: %v %v", v, err)
 		}
-		if _, err := os.Stat(filepath.Join(fcutil.DataDir(), "device.json")); err != nil {
+		if _, err := os.Stat(filepath.Join(fcutil.ConfigDir(), "device.json")); err != nil {
 			t.Fatal("device.json 未迁移")
 		}
-		if _, err := os.Stat(filepath.Join(fcutil.DataDir(), "bookmarks.json")); err != nil {
+		if _, err := os.Stat(filepath.Join(fcutil.ConfigDir(), "bookmarks.json")); err != nil {
 			t.Fatal("bookmarks.json 未迁移")
 		}
 		// 再次迁移：目标文件已存在 → 不覆盖
 		MigrateLegacy(oldDir)
-		data2, _ := os.ReadFile(filepath.Join(fcutil.DataDir(), "settings.json"))
+		data2, _ := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "settings.json"))
 		v2, _ := decodeStrict(data2)
 		if fcutil.StrOf(at(v2, "fontSize")) != "22" {
 			t.Fatal("重复迁移不应覆盖已有文件（应仍为 22）")

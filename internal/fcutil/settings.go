@@ -3,6 +3,7 @@ package fcutil
 // 设置页用到的数据目录信息：当前目录、各缓存子目录的占用。
 // 数据目录由 fanqie-server 启动时确定（用户配置目录下的 fanqie-go，或 -data-dir / FANQIE_DATA_DIR），
 // 设置页读取它展示；迁移数据目录后 SetRoot 让后续读写落到新目录。
+// 配置/登录态/设备态等小文件固定放在 ConfigDir，不随数据目录迁移。
 
 import (
 	"encoding/json"
@@ -41,7 +42,7 @@ func Paths() AppPaths {
 		Drama:      filepath.Join(data, "drama"),
 		Fonts:      filepath.Join(data, "fonts"),
 		Log:        filepath.Join(data, "audio.log"),
-		ConfigFile: filepath.Join(data, "app-config.json"),
+		ConfigFile: filepath.Join(ConfigDir(), "app-config.json"),
 	}
 }
 

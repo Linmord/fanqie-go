@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,6 +20,7 @@ import (
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/chapters"
+	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/fonts"
 	"fanqie-go/internal/netstate"
@@ -899,61 +901,117 @@ func removeDirContents(dir string) (int, int64, error) {
 	return removed, freed, nil
 }
 
-// setDataDir 迁移数据目录：把旧目录里的内容搬到新目录并切换根目录。
-// 迁移前先把设置配置记到新目录，保证重启后配置不丢。
+// setDataDir 迁移数据目录：把旧目录里的内容合并复制到新目录，全部成功后再切换根目录。
+// 只迁移 cache/offline/data 三块缓存；固定 ConfigDir 里的配置文件不受影响。
 func (g *gateway) mSetDataDir(p map[string]any) (any, error) {
 	newRoot := pickS(p, "dir")
 	if newRoot == "" {
 		return nil, errors.New("缺少新数据目录")
 	}
 	if abs, err := filepath.Abs(newRoot); err == nil {
-		newRoot = abs
+		newRoot = filepath.Clean(abs)
 	}
 	old := fcutil.Paths()
 	if newRoot == old.Root {
-		return map[string]any{"moved": 0, "root": newRoot}, nil
+		return map[string]any{"moved": 0, "files": 0, "bytes": 0, "root": newRoot}, nil
+	}
+
+	parts := []struct {
+		name string
+		src  string
+		dst  string
+	}{
+		{"cache", filepath.Join(old.Root, "cache"), filepath.Join(newRoot, "cache")},
+		{"offline", filepath.Join(old.Root, "offline"), filepath.Join(newRoot, "offline")},
+		{"data", filepath.Join(old.Root, "data"), filepath.Join(newRoot, "data")},
+	}
+	// ConfigDir 必须在待删除的旧目录之外，否则迁移完会把配置一起删掉。
+	cfgDir := fcutil.ConfigDir()
+	for _, part := range parts {
+		if pathWithin(cfgDir, part.src) {
+			return nil, fmt.Errorf("配置目录 %s 位于旧缓存目录 %s 内，拒绝迁移；请把 FANQIE_CONFIG_DIR 指到数据目录之外", cfgDir, part.src)
+		}
+	}
+	// 新目录不能落在要复制的源目录里，否则 WalkDir 会边复制边遍历，甚至递归。
+	for _, part := range parts {
+		if pathWithin(newRoot, part.src) {
+			return nil, fmt.Errorf("新数据目录不能位于旧缓存目录 %s 内", part.src)
+		}
+	}
+
+	if err := fcutil.MigrateLegacyConfig(old.Root); err != nil {
+		return nil, fmt.Errorf("迁移旧配置到 %s 失败: %w", cfgDir, err)
 	}
 	if err := os.MkdirAll(newRoot, 0o755); err != nil {
 		return nil, err
 	}
-	// 迁移各缓存子目录
+
 	moved := 0
-	for _, sub := range []struct{ src, name string }{
-		{filepath.Join(old.Root, "cache"), "cache"},
-		{filepath.Join(old.Root, "offline"), "offline"},
-		{filepath.Join(old.Root, "data"), "data"},
-	} {
-		src := sub.src
-		dst := filepath.Join(newRoot, sub.name)
-		if _, err := os.Stat(src); err != nil {
+	files := 0
+	var bytes int64
+	for _, part := range parts {
+		info, err := os.Stat(part.src)
+		if os.IsNotExist(err) {
 			continue
 		}
-		if err := copyTree(src, dst); err != nil {
-			return nil, fmt.Errorf("迁移 %s 失败: %w", sub.name, err)
+		if err != nil {
+			return nil, fmt.Errorf("检查 %s 失败: %w", part.name, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%s 不是目录: %s", part.name, part.src)
+		}
+		n, size, err := copyTree(part.src, part.dst)
+		if err != nil {
+			return nil, fmt.Errorf("迁移 %s 失败: %w", part.name, err)
 		}
 		moved++
+		files += n
+		bytes += size
 	}
-	// 切换根目录（后续读写都落新目录）
-	fcutil.SetRoot(newRoot)
+
+	// 先记下选择再切根：记录失败时保持原目录不动，避免重启后找不到新数据。
 	if err := fcutil.SaveDataDirChoice(newRoot); err != nil {
-		// 记录失败不影响已迁移的数据，仅日志
-		fmt.Fprintf(os.Stderr, "记录数据目录选择失败: %v\n", err)
+		return nil, fmt.Errorf("记录数据目录选择失败: %w", err)
 	}
-	return map[string]any{"moved": moved, "root": newRoot}, nil
+	fcutil.SetRoot(newRoot)
+
+	// 复制全部成功后旧目录才清掉；旧根本身保留（里面有 ws-token.txt 等）。
+	for _, part := range parts {
+		if err := os.RemoveAll(part.src); err != nil {
+			fmt.Fprintf(os.Stderr, "清理旧缓存目录 %s 失败: %v\n", part.src, err)
+		}
+	}
+	return map[string]any{"moved": moved, "files": files, "bytes": bytes, "root": newRoot}, nil
 }
 
-// copyTree 把 src 目录整体复制到 dst（已存在则跳过）。
-func copyTree(src, dst string) error {
-	if _, err := os.Stat(dst); err == nil {
-		return nil // 已迁移过
+// pathWithin 判断 child 是否等于 parent 或位于 parent 目录树内。
+func pathWithin(child, parent string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
 	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// copyTree 把 src 目录合并复制到 dst：目标已存在也逐文件覆盖/补齐，保留目标里的额外文件。
+// 返回复制的文件数与字节数；大文件用 io.Copy 流式搬运。
+func copyTree(src, dst string) (int, int64, error) {
 	info, err := os.Stat(src)
-	if err != nil || !info.IsDir() {
-		return nil
+	if os.IsNotExist(err) {
+		return 0, 0, nil
 	}
-	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
+	if err != nil {
+		return 0, 0, err
+	}
+	if !info.IsDir() {
+		return 0, 0, fmt.Errorf("不是目录: %s", src)
+	}
+
+	files := 0
+	var bytes int64
+	err = filepath.WalkDir(src, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		rel, err := filepath.Rel(src, p)
 		if err != nil {
@@ -963,35 +1021,71 @@ func copyTree(src, dst string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		data, err := os.ReadFile(p)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		n, err := copyFileStream(p, target)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(target, data, 0o644)
+		files++
+		bytes += n
+		return nil
 	})
+	return files, bytes, err
+}
+
+// copyFileStream 流式复制单个文件并尽量保留权限位。
+func copyFileStream(src, dst string) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+
+	info, err := in.Stat()
+	if err != nil {
+		return 0, err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(out, in)
+	if err != nil {
+		_ = out.Close()
+		return n, err
+	}
+	if err := out.Close(); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 // setFFmpegPath 设置外部组件（ffmpeg）路径，写入配置文件供下次启动使用。
 func (g *gateway) mSetFFmpeg(p map[string]any) (any, error) {
-	path := pickS(p, "path")
+	path := strings.TrimSpace(pickS(p, "path"))
 	if path == "" {
 		return nil, errors.New("缺少路径")
 	}
-	if _, err := os.Stat(path); err != nil {
+	info, err := os.Stat(path)
+	if err != nil {
 		return nil, errors.New("路径不存在: " + path)
 	}
-	// 清掉 dramavid / audiodrm 的进程内缓存（按包级变量无法直接清，
-	// 这里只写配置文件；运行中的进程下次启动生效）
+	if info.IsDir() {
+		return nil, errors.New("路径不是文件: " + path)
+	}
 	if err := saveExternalConfig(map[string]string{"ffmpeg": path}); err != nil {
 		return nil, err
 	}
+	// dramavid.FindFFmpeg 有包级缓存；audiodrm 直接复用它，清一次两边都立即生效。
+	dramavid.ResetFFmpegCache()
 	return map[string]any{"ok": true}, nil
 }
 
-// saveExternalConfig 把外部组件路径写到数据根目录下的 external.json。
+// saveExternalConfig 把外部组件路径写到固定配置目录下的 external.json。
 func saveExternalConfig(cfg map[string]string) error {
-	root := fcutil.Paths()
-	path := filepath.Join(root.Root, "external.json")
+	path := filepath.Join(fcutil.ConfigDir(), "external.json")
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -1002,8 +1096,7 @@ func saveExternalConfig(cfg map[string]string) error {
 
 // getExternalConfig 读取外部组件路径配置（ffmpeg / ffprobe）。
 func getExternalConfig() map[string]string {
-	root := fcutil.Paths()
-	path := filepath.Join(root.Root, "external.json")
+	path := filepath.Join(fcutil.ConfigDir(), "external.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return map[string]string{}
@@ -1017,8 +1110,13 @@ func getExternalConfig() map[string]string {
 
 // ---- 短剧：弹幕 / 播放控制（gateway 侧新端点） ----
 
-// dramaDanmaku 取某一集的弹幕（当前实现为占位：番茄 App 的弹幕接口未打通，
-// 返回空列表；播放器侧按「暂无弹幕」展示）。
+// dramaDanmaku 取某一集的弹幕；startOffsetTime 是毫秒，durationSeconds 是单集秒数。
 func (g *gateway) mDramaDanmaku(p map[string]any) (any, error) {
-	return map[string]any{"items": []any{}}, nil
+	return g.svc.DramaDanmaku(
+		pickS(p, "seriesId", "series_id"),
+		pickS(p, "videoId", "video_id"),
+		int64(pickN(p, "startOffsetTime", "start_offset_time")),
+		int64(pickN(p, "durationSeconds", "duration_seconds", "duration")),
+		pickS(p, "cursor"),
+	)
 }

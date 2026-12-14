@@ -19,7 +19,7 @@ import (
 // newTestServer 起一个只用内存数据目录的网关。
 func newTestServer(t *testing.T, token string) *httptest.Server {
 	t.Helper()
-	fcutil.InitRoot(t.TempDir())
+	isolateSettingsDirs(t)
 	g := newGateway()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", g.handleWS(token))
@@ -350,7 +350,7 @@ func TestParamGuards(t *testing.T) {
 
 // TestSettingsMethods 覆盖设置页相关方法：appPaths/cacheStats/clearCache/setDataDir/setFFmpeg/getExternal。
 func TestSettingsMethods(t *testing.T) {
-	fcutil.InitRoot(t.TempDir())
+	isolateSettingsDirs(t)
 	g := newGateway()
 
 	t.Run("appPaths", func(t *testing.T) {

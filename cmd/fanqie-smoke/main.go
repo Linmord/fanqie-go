@@ -266,7 +266,7 @@ func main() {
 			}
 			if cur.State != "downloading" {
 				fmt.Printf("== 结束 %s: %d/%d 章, 图 %d/%d, 失败 %d 章, err=%q\n",
-					cur.State, cur.Done, cur.Total, cur.ImagesDone, cur.Images, cur.Missing, cur.Error)
+					cur.State, cur.Done, cur.Total, cur.ImagesDone, cur.Images, len(cur.Missing), cur.Error)
 				break
 			}
 		}

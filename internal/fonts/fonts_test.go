@@ -10,6 +10,7 @@ import (
 
 func TestFonts(t *testing.T) {
 	fcutil.InitRoot(t.TempDir())
+	t.Setenv("FANQIE_CONFIG_DIR", t.TempDir())
 
 	if got := List(); len(got) != 0 {
 		t.Fatalf("默认清单应为空，得到 %v", got)
@@ -41,6 +42,12 @@ func TestFonts(t *testing.T) {
 	list := List()
 	if len(list) != 1 || list[0]["id"] != id || list[0]["name"] != "霞鹜文楷" {
 		t.Fatalf("清单不符: %v", list)
+	}
+	if _, err := os.Stat(filepath.Join(fcutil.ConfigDir(), "fonts.json")); err != nil {
+		t.Fatalf("字体清单应在配置目录: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(fcutil.DataDir(), "fonts.json")); !os.IsNotExist(err) {
+		t.Fatal("字体清单不应写到数据目录")
 	}
 	// 清单里不暴露文件名
 	if _, ok := list[0]["file"]; ok {

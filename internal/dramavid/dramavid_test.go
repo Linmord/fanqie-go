@@ -1,6 +1,77 @@
 package dramavid
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func writeFakeFFmpeg(t *testing.T, name string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte("fake ffmpeg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeExternalFFmpeg(t *testing.T, cfgDir, ffmpeg string) {
+	t.Helper()
+	data, err := json.Marshal(map[string]string{"ffmpeg": ffmpeg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "external.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExternalFFmpegPriorityAndReset(t *testing.T) {
+	cfgDir := t.TempDir()
+	t.Setenv("FANQIE_CONFIG_DIR", cfgDir)
+	t.Setenv("FANQIE_FFMPEG", "")
+	ResetFFmpegCache()
+	t.Cleanup(ResetFFmpegCache)
+
+	ffA := writeFakeFFmpeg(t, "ffmpeg-a.exe")
+	ffB := writeFakeFFmpeg(t, "ffmpeg-b.exe")
+	ffC := writeFakeFFmpeg(t, "ffmpeg-c.exe")
+
+	// 配置文件里的路径排在 PATH 前面。
+	writeExternalFFmpeg(t, cfgDir, ffA)
+	if got := externalFFmpeg(); got != ffA {
+		t.Fatalf("externalFFmpeg() = %q, want %q", got, ffA)
+	}
+	got, err := FindFFmpeg()
+	if err != nil || got != ffA {
+		t.Fatalf("FindFFmpeg() = %q, %v; want %q", got, err, ffA)
+	}
+
+	// 没 Reset 时继续用缓存，改了 external.json 也不会变。
+	writeExternalFFmpeg(t, cfgDir, ffB)
+	got, err = FindFFmpeg()
+	if err != nil || got != ffA {
+		t.Fatalf("缓存应继续返回 %q，得到 %q, %v", ffA, got, err)
+	}
+
+	ResetFFmpegCache()
+	got, err = FindFFmpeg()
+	if err != nil || got != ffB {
+		t.Fatalf("Reset 后 FindFFmpeg() = %q, %v; want %q", got, err, ffB)
+	}
+
+	// FANQIE_FFMPEG 优先级最高，盖过配置目录里的文件。
+	t.Setenv("FANQIE_FFMPEG", ffC)
+	ResetFFmpegCache()
+	got, err = FindFFmpeg()
+	if err != nil || got != ffC {
+		t.Fatalf("环境变量优先级不符: got %q, %v; want %q", got, err, ffC)
+	}
+}
 
 func TestKeyHex(t *testing.T) {
 	// 真实样片（api/fplaytest/model.json 里那一集的 spade_a）

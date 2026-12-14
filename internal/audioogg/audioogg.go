@@ -12,7 +12,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 )
+
+// ErrNotOpus 表示源音频不是 Opus（番茄有一部分音源是 AAC/M4A）。
+// 调用方应改走 ffmpeg 解密转码，而不是把 AAC 帧硬封成 Ogg Opus。
+var ErrNotOpus = errors.New("音频不是 Opus 编码")
 
 type stscEntry struct{ first, spc, desc uint32 }
 
@@ -22,6 +27,10 @@ type track struct {
 	stsc      []stscEntry
 	ivs       [][]byte
 	ivSize    int
+	senc      []byte
+	tencFound bool
+	constIV   []byte
+	codec     string
 	dops      []byte
 	stts      []uint32
 	timescale uint32
@@ -113,19 +122,29 @@ func parseTrack(data []byte) (*track, error) {
 					t.stsc = append(t.stsc, stscEntry{u32(body[8+i*12:]), u32(body[12+i*12:]), u32(body[16+i*12:])})
 				}
 			case "senc":
-				n := int(u32(body[4:]))
-				off := 8
-				t.ivs = make([][]byte, n)
-				for i := 0; i < n; i++ {
-					if off+8 > len(body) {
-						return
-					}
-					t.ivs[i] = append([]byte(nil), body[off:off+8]...)
-					off += 8
-				}
+				// tenc 可能还没走到，先存下原始 body，等整棵树走完再按
+				// iv_size 解析（8/16 字节，或 0 表示常量 IV）。
+				t.senc = append([]byte(nil), body...)
 			case "tenc":
 				if len(body) >= 8 {
+					t.tencFound = true
 					t.ivSize = int(body[7])
+					// version 0: [4]reserved [5]pattern [6]isProtected
+					// [7]ivSize [8:24]KID [24]constIVSize [25:]constIV
+					if t.ivSize == 0 && body[6] != 0 && len(body) >= 25 {
+						n := int(body[24])
+						if 25+n <= len(body) {
+							t.constIV = append([]byte(nil), body[25:25+n]...)
+						}
+					}
+				}
+			case "frma":
+				if len(body) >= 4 {
+					t.codec = string(body[:4])
+				}
+			case "enca", "mp4a", "Opus", "alac", "ac-3", "ec-3":
+				if t.codec == "" {
+					t.codec = typ
 				}
 			case "dOps":
 				t.dops = append([]byte(nil), body...)
@@ -163,13 +182,59 @@ func parseTrack(data []byte) (*track, error) {
 	if len(t.sizes) == 0 {
 		return nil, errors.New("音频里没有样本表")
 	}
-	if len(t.ivs) != len(t.sizes) {
+	if len(t.senc) >= 8 {
+		if err := parseSenc(t); err != nil {
+			return nil, err
+		}
+	}
+	if len(t.ivs) > 0 && len(t.ivs) != len(t.sizes) {
 		return nil, fmt.Errorf("IV 数量与样本数不一致：%d vs %d", len(t.ivs), len(t.sizes))
+	}
+	if len(t.ivs) == 0 && len(t.constIV) == 0 {
+		return nil, fmt.Errorf("音频缺少解密 IV（senc=%d tenc=%v ivSize=%d）", len(t.senc), t.tencFound, t.ivSize)
 	}
 	if len(t.chunks) == 0 || len(t.stsc) == 0 {
 		return nil, errors.New("音频缺少 chunk 映射")
 	}
 	return t, nil
+}
+
+// parseSenc 按 tenc 里的 iv_size 解析 senc。没找到 tenc 时按历史行为用 8 字节。
+// 兼容 senc 带 subsample 的情况（音频一般没有，但 flags 里可能标了）。
+func parseSenc(t *track) error {
+	b := t.senc
+	n := int(u32(b[4:]))
+	if n < 0 {
+		return errors.New("senc 样本数不合法")
+	}
+	flags := uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	ivSize := t.ivSize
+	if !t.tencFound {
+		ivSize = 8
+	}
+	off := 8
+	ivs := make([][]byte, 0, n)
+	for i := 0; i < n; i++ {
+		if ivSize > 0 {
+			if off+ivSize > len(b) {
+				return fmt.Errorf("senc 第 %d 个 IV 越界", i)
+			}
+			ivs = append(ivs, append([]byte(nil), b[off:off+ivSize]...))
+			off += ivSize
+		}
+		if flags&0x2 != 0 {
+			if off+2 > len(b) {
+				return fmt.Errorf("senc 第 %d 个 subsample 越界", i)
+			}
+			c := int(binary.BigEndian.Uint16(b[off:]))
+			off += 2 + 6*c
+			if off > len(b) {
+				return fmt.Errorf("senc 第 %d 个 subsample 表越界", i)
+			}
+		}
+	}
+	t.ivs = ivs
+	return nil
 }
 
 // sampleOffsets 按 stsc/stco 算出每个样本在文件里的绝对偏移。
@@ -299,6 +364,13 @@ func Convert(src []byte, key []byte, onProgress func(done, total int)) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
+	codec := t.codec
+	if codec == "" {
+		codec = "unknown"
+	}
+	if !strings.EqualFold(codec, "Opus") || len(t.dops) == 0 {
+		return nil, fmt.Errorf("%w（%s）", ErrNotOpus, codec)
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -326,7 +398,11 @@ func Convert(src []byte, key []byte, onProgress func(done, total int)) ([]byte, 
 		}
 		ct := src[offs[i]:end]
 		iv := make([]byte, 16)
-		copy(iv, t.ivs[i])
+		if len(t.ivs) > 0 {
+			copy(iv, t.ivs[i])
+		} else {
+			copy(iv, t.constIV)
+		}
 		plain := make([]byte, len(ct))
 		cipher.NewCTR(block, iv).XORKeyStream(plain, ct)
 		dur := uint32(960)

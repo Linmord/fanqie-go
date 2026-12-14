@@ -41,8 +41,17 @@ var safe = regexp.MustCompile(`^[0-9A-Za-z_-]{1,40}$`)
 // ValidID 章节 id / 音色 id 只允许这些字符，防止拼路径时被塞东西。
 func ValidID(id string) bool { return safe.MatchString(strings.TrimSpace(id)) }
 
+// oggFormatVersion 是纯 Go 成品的格式版本。1.5.12 及以前会把 AAC 音源
+// 误当 Opus 封装，产出无法解码的 .ogg；换文件名可直接跳过这批坏缓存。
+const oggFormatVersion = "v2"
+
 // PathOf 纯 Go 路径的成品：Ogg Opus，浏览器原生支持。
 func PathOf(itemID, toneID string) string {
+	return filepath.Join(Dir(), itemID+"-"+toneID+"."+oggFormatVersion+".ogg")
+}
+
+// legacyPathOf 是 1.5.12 及以前的 Ogg 缓存路径，只用于清理。
+func legacyPathOf(itemID, toneID string) string {
 	return filepath.Join(Dir(), itemID+"-"+toneID+".ogg")
 }
 
@@ -57,6 +66,10 @@ const audioMinBytes = 1 << 20
 // Cached 报成品是否已在本地，优先 Ogg。文件必须存在且够大——截断的输入
 // 照样能解出半个文件，只查存在性会把坏缓存当好的。
 func Cached(itemID, toneID string) (string, bool) {
+	// 旧 .ogg 可能是 AAC 被误封成 Opus 的坏文件，一律清掉重做。
+	if st, err := os.Stat(legacyPathOf(itemID, toneID)); err == nil && st.Size() >= audioMinBytes {
+		_ = os.Remove(legacyPathOf(itemID, toneID))
+	}
 	for _, p := range []string{PathOf(itemID, toneID), PathOfM4A(itemID, toneID)} {
 		st, err := os.Stat(p)
 		if err != nil {

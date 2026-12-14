@@ -1,10 +1,152 @@
 package appapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"testing"
 )
+
+func TestNormalizeSearchBookAudiobook(t *testing.T) {
+	book := map[string]any{
+		"book_id":            json.Number("7088215107158690853"),
+		"book_name":          "我在精神病院学斩神",
+		"author":             "三九音域",
+		"thumb_url":          "https://example.com/cover.jpg",
+		"abstract":           "简介",
+		"category":           "都市",
+		"book_type":          json.Number("1"),
+		"creation_status":    json.Number("0"),
+		"last_chapter_title": "第1766章",
+	}
+	got := normalizeSearchBook(book)
+	if got == nil {
+		t.Fatal("有声书不应被过滤")
+	}
+	if got["id"] != "7088215107158690853" || got["audio"] != true || got["bookType"] != "1" {
+		t.Fatalf("有声书字段不符：%#v", got)
+	}
+	if got["status"] != "已完结" {
+		t.Fatalf("完结状态不符：%#v", got["status"])
+	}
+}
+
+func TestNormalizeSearchBookComicLayout(t *testing.T) {
+	got := normalizeSearchBook(map[string]any{
+		"book_id":         json.Number("1"),
+		"comic_book_type": json.Number("1"),
+	})
+	if got == nil || got["comic"] != true || got["comicLayout"] != ComicLayoutVertical {
+		t.Fatalf("竖屏漫画字段不符：%#v", got)
+	}
+	if _, ok := got["comicCandidate"]; ok {
+		t.Fatalf("严格判定的漫画不应再留候选标记：%#v", got)
+	}
+}
+
+func TestIsComicInfoStrictIgnoresGenre(t *testing.T) {
+	cases := []struct {
+		name string
+		m    map[string]any
+		want bool
+	}{
+		{
+			name: "genre=6 的小说不是漫画",
+			m: map[string]any{
+				"genre": json.Number("6"), "word_number": json.Number("700000"), "serial_count": json.Number("100"),
+			},
+			want: false,
+		},
+		{
+			name: "genre=1 但无漫画专有字段，只能当候选",
+			m: map[string]any{
+				"genre": json.Number("1"), "word_number": json.Number("1838222"), "serial_count": json.Number("540"),
+			},
+			want: false,
+		},
+		{
+			name: "comic_book_type 有值",
+			m:    map[string]any{"comic_book_type": json.Number("2")},
+			want: true,
+		},
+		{
+			name: "img_number 大于 0",
+			m:    map[string]any{"img_number": json.Number("5552")},
+			want: true,
+		},
+		{
+			name: "每章平均字数低于阈值",
+			m:    map[string]any{"word_number": json.Number("140"), "serial_count": json.Number("10")},
+			want: true,
+		},
+		{
+			name: "有声书字数低但不是漫画",
+			m: map[string]any{
+				"book_type": json.Number("1"), "word_number": json.Number("20265"), "serial_count": json.Number("118"),
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		if got := IsComicInfoStrict(tc.m); got != tc.want {
+			t.Fatalf("%s: IsComicInfoStrict = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestNormalizeSearchBookGenreCandidates(t *testing.T) {
+	novel := normalizeSearchBook(map[string]any{
+		"book_id":      json.Number("7352804755527191614"),
+		"book_name":    "丰乳肥臀",
+		"genre":        json.Number("6"),
+		"word_number":  json.Number("700000"),
+		"serial_count": json.Number("100"),
+	})
+	if novel == nil || novel["comic"] != nil || novel["comicCandidate"] != nil {
+		t.Fatalf("genre=6 的小说不能标漫画或候选：%#v", novel)
+	}
+
+	comic := normalizeSearchBook(map[string]any{
+		"book_id":      json.Number("7012223492590406663"),
+		"book_name":    "我的微信连三界",
+		"genre":        json.Number("1"),
+		"word_number":  json.Number("1838222"),
+		"serial_count": json.Number("540"),
+	})
+	if comic == nil || comic["comicCandidate"] != true || comic["comic"] != nil {
+		t.Fatalf("搜索里的 genre=1 应只当漫画候选：%#v", comic)
+	}
+}
+
+func TestNormalizeSearchBookSkipsMissingID(t *testing.T) {
+	if got := normalizeSearchBook(map[string]any{"book_name": "无 id"}); got != nil {
+		t.Fatalf("没有 book_id 的结果应跳过：%#v", got)
+	}
+}
+
+func TestNormalizeBookAudiobook(t *testing.T) {
+	got := NormalizeBook(map[string]any{
+		"book_id":   json.Number("7088215107158690853"),
+		"book_name": "我在精神病院学斩神",
+		"book_type": json.Number("1"),
+	})
+	if got == nil || got["audio"] != true || got["bookType"] != "1" {
+		t.Fatalf("详情有声书字段不符：%#v", got)
+	}
+}
+
+func TestNormalizeBookGenreSixNotComic(t *testing.T) {
+	got := NormalizeBook(map[string]any{
+		"book_id":      json.Number("7352804755527191614"),
+		"book_name":    "丰乳肥臀",
+		"genre":        json.Number("6"),
+		"word_number":  json.Number("700000"),
+		"serial_count": json.Number("100"),
+	})
+	if got == nil || got["comic"] != nil {
+		t.Fatalf("genre=6 的小说详情不能标漫画：%#v", got)
+	}
+}
 
 func TestParseChapterXhtmlBasic(t *testing.T) {
 	x := `<html><head><style type="text/css">p { color: red; }</style></head><body>` +

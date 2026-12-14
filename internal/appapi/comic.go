@@ -242,6 +242,30 @@ func IsComicInfo(m map[string]any) bool {
 	return IsComicBook(fcutil.Num(at(m, "word_number")), fcutil.Num(at(m, "serial_count")))
 }
 
+// IsComicInfoStrict 只按书目详情里的漫画专有信号判断，供搜索、详情与网页书目整形使用。
+//
+// 与 IsComicInfo 的区别是不看 genre：搜索列表里 genre="1" 只能说明「可能是漫画」，
+// genre="6" 也可能是普通小说（实测《丰乳肥臀》详情 genre=6），直接拿来判会大面积误伤。
+// 书架/历史仍用宽松的 IsComicInfo，因为 multidetail 不返回 comic_book_type，
+// 那些条目只能靠 genre 兜底。
+func IsComicInfoStrict(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	// 有声书（book_type=1）的 word_number 往往只是朗读稿字数，按「每章平均字数」
+	// 判漫画会把《白鹿原》这类出版小说误伤，必须先排除。
+	if strings.TrimSpace(fcutil.StrOf(at(m, "book_type"))) == "1" {
+		return false
+	}
+	if strings.TrimSpace(fcutil.StrOf(at(m, "comic_book_type"))) != "" {
+		return true
+	}
+	if intOf(at(m, "img_number")) > 0 {
+		return true
+	}
+	return IsComicBook(fcutil.Num(at(m, "word_number")), fcutil.Num(at(m, "serial_count")))
+}
+
 // ComicLayout 返回这本书允许的阅读模式：
 //
 //	comic_book_type == "1" → ComicLayoutVertical（只能上下，条漫）

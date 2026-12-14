@@ -145,7 +145,7 @@ func newGateway() *gateway {
 	g.methods["setDataDir"] = g.mSetDataDir
 	g.methods["setFFmpeg"] = g.mSetFFmpeg
 	g.methods["getExternal"] = func(p map[string]any) (any, error) { return getExternalConfig(), nil }
-	// 短剧弹幕（占位）
+	// 短剧弹幕（复用评论列表接口）
 	g.methods["dramaDanmaku"] = g.mDramaDanmaku
 	return g
 }
@@ -211,6 +211,7 @@ func main() {
 		root = filepath.Join(cfg, "fanqie-go")
 	}
 	fcutil.InitRoot(root)
+	migrateLegacyConfig(root)
 
 	// 离线下载的章节不能被缓存淘汰清掉，先把保护名单接上再清理一次旧缓存
 	chapters.SetProtectFn(offline.ProtectedIDs)
@@ -317,6 +318,26 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+	}
+}
+
+// migrateLegacyConfig 把旧数据根（以及默认用户数据根）里的小配置文件补到固定
+// ConfigDir。只补缺失文件，不覆盖新配置；失败只记日志，不阻塞服务启动。
+func migrateLegacyConfig(root string) {
+	roots := []string{root}
+	if cfg, err := os.UserConfigDir(); err == nil && cfg != "" {
+		roots = append(roots, filepath.Join(cfg, "fanqie-go"))
+	}
+	seen := map[string]bool{}
+	for _, legacyRoot := range roots {
+		key := filepath.Clean(legacyRoot)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if err := fcutil.MigrateLegacyConfig(legacyRoot); err != nil {
+			fmt.Fprintf(os.Stderr, "迁移旧配置到 %s 失败: %v\n", fcutil.ConfigDir(), err)
+		}
 	}
 }
 

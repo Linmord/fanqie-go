@@ -1,5 +1,5 @@
 // Package store 本地书架与设置的 JSON 存储（移植自 fanqie-desktop 的 store.rs）。
-// 所有数据文件存放在 fcutil.DataDir() 下；写文件语义与 Rust 一致：
+// 所有配置文件存放在固定的 fcutil.ConfigDir() 下；写文件语义与 Rust 一致：
 // 两空格缩进的 pretty JSON、不转义 HTML 字符、对象键按字典序输出。
 package store
 
@@ -44,7 +44,7 @@ func decodeStrict(data []byte) (any, error) {
 var storeMu sync.Mutex // 多个命令可能同时读写同一个文件
 
 func readJSON(name string, fallback any) any {
-	data, err := os.ReadFile(filepath.Join(fcutil.DataDir(), name))
+	data, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), name))
 	if err != nil {
 		return fallback
 	}
@@ -68,7 +68,7 @@ func marshalPretty(v any) (string, error) {
 }
 
 func writeJSON(name string, data any) {
-	dir := fcutil.DataDir()
+	dir := fcutil.ConfigDir()
 	_ = os.MkdirAll(dir, 0o755)
 	if text, err := marshalPretty(data); err == nil {
 		_ = os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644)
@@ -260,7 +260,7 @@ func SaveAppearance(mode string) (string, error) {
 // MigrateLegacy 首次启动时把旧版（Electron）数据目录里的书架、设置、设备信息拷过来。
 // 云登录态是加密存的，带不过来，需重新扫码。
 func MigrateLegacy(oldDir string) {
-	dir := fcutil.DataDir()
+	dir := fcutil.ConfigDir()
 	if _, err := os.Stat(filepath.Join(dir, "bookshelf.json")); err == nil {
 		return
 	}
