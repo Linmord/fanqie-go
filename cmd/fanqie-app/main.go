@@ -57,6 +57,8 @@ func main() {
 	w.SetSize(1280, 820, webview.HintNone)
 	// webview 建窗口时用的是系统默认图标，得自己发 WM_SETICON 换掉
 	applyWindowIcon(w)
+	// 真全屏：把窗口切进系统级全屏的绑定，必须在 Navigate 之前挂上
+	installShell(w)
 	w.Navigate(url)
 	w.Run()
 }

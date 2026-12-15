@@ -2,6 +2,7 @@ package appapi
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 
 	"fanqie-go/internal/fcutil"
@@ -43,18 +44,121 @@ func (a *AppApi) EmoticonList(bookID, cookie string) (string, error) {
 	return a.CellChange("/ugc/comment/emoticon/v", extra, cookie)
 }
 
+// 短剧相关枚举（APK 7.3.9.32 com/dragon/read/saas/ugc/model/ 实测）：
+//
+//	UgcRelativeType          Book=1, SeriesVideo=30
+//	UgcCommentGroupTypeOutter Book=2, FakeBook=3, Danmaku=20
+//	UgcNovelCommentType      UserActualComment=0
+//	UgcCommentCommitSourceEnum NovelPlayletCommentAdd=12, NovelPlayletReplyAdd=13, NovelItemDanmakuAdd=1500
+//
+// 注意短剧评论的 group_type 是 Book(1)，不是 SeriesVideo(30)：官方客户端把
+// 短剧当成一本「假书」，用 data_type=3(FakeBook) 区分。此前按 30/4/4/3 组装，
+// 服务端一律返回「参数错误」。
+
+// dramaSharkParam 短剧评论的场景标记，官方客户端每条都带。
+func dramaSharkParam() map[string]any {
+	return map[string]any{"type": "short_play", "aid": AID}
+}
+
+// dramaCommentBody 组装短剧评论请求体。纯函数，便于单测覆盖。
+// kind: "series" 剧评（挂 seriesId，带 score）/ "ep" 集评（挂 videoId）。
+// watchSeconds 是观看秒数，官方以字符串放进 trans_param.watch_duration。
+//
+// 剧评与集评只有 data_type / commit_source 不同，均已线上实测通过：
+//
+//	剧评：data_type=3(FakeBook)  commit_source=12(NovelPlayletCommentAdd)
+//	集评：data_type=4(NewItem)   commit_source=3 (NovelItemCommentAdd)
+//
+// 两者 group_type 都是 1(Book)，group_id 分别是 seriesId / videoId，
+// business_param.book_id 都填 seriesId。
+func dramaCommentBody(targetID, kind, seriesID, text string, score, watchSeconds int) map[string]any {
+	groupID := strings.TrimSpace(targetID)
+	bookID := strings.TrimSpace(seriesID)
+	if bookID == "" {
+		bookID = groupID
+	}
+	if watchSeconds < 0 {
+		watchSeconds = 0
+	}
+	business := map[string]any{
+		"book_id":     bookID,
+		"trans_param": map[string]any{"watch_duration": strconv.Itoa(watchSeconds)},
+		"shark_param": dramaSharkParam(),
+	}
+	dataType, commitSource := 3, 12
+	if kind == "ep" {
+		dataType, commitSource = 4, 3
+	}
+	body := map[string]any{
+		"text":          text,
+		"group_id":      groupID,
+		"group_type":    1, // UgcRelativeType.Book
+		"data_type":     dataType,
+		"comment_type":  0, // UgcNovelCommentType.UserActualComment
+		"commit_source": commitSource,
+	}
+	if kind != "ep" {
+		// 剧评：group_id 就是 seriesId，分数放 business_param 里（不是顶层）。
+		if score > 0 {
+			business["score"] = score
+		}
+	}
+	body["business_param"] = business
+	return body
+}
+
+// dramaDanmakuBody 组装弹幕请求体：group_id 是单集 videoId，offset 毫秒。
+func dramaDanmakuBody(videoID, seriesID, text string, offsetMS int64) map[string]any {
+	groupID := strings.TrimSpace(videoID)
+	bookID := strings.TrimSpace(seriesID)
+	if bookID == "" {
+		bookID = groupID
+	}
+	if offsetMS < 0 {
+		offsetMS = 0
+	}
+	return map[string]any{
+		"text":          text,
+		"group_id":      groupID,
+		"group_type":    30,   // UgcRelativeType.SeriesVideo
+		"data_type":     20,   // UgcCommentGroupTypeOutter.Danmaku
+		"comment_type":  0,    // UgcNovelCommentType.UserActualComment
+		"commit_source": 1500, // NovelItemDanmakuAdd
+		"business_param": map[string]any{
+			"book_id":     bookID,
+			"offset":      offsetMS,
+			"shark_param": dramaSharkParam(),
+		},
+	}
+}
+
+// dramaReplyBody 组装短剧楼中楼回复请求体。
+//
+// group_id 与 business_param.book_id 是同一个值（官方 AddReplyRequest 里都取
+// 同一个字段），要跟随「被回复评论所在的列表」：剧评列表传 seriesId，
+// 集评列表传 videoId。两者不一致时服务端找不到父评论。
+func dramaReplyBody(groupID, rootID, toUserID, toReplyID, text string) map[string]any {
+	bookID := strings.TrimSpace(groupID)
+	body := map[string]any{
+		"text":                text,
+		"group_id":            bookID,
+		"group_type":          1,  // Book
+		"data_type":           2,  // Book（回复沿用评论的 data_type）
+		"comment_type":        0,  // UserActualComment
+		"commit_source":       13, // NovelPlayletReplyAdd
+		"reply_to_comment_id": strings.TrimSpace(rootID),
+		"reply_to_userid":     strings.TrimSpace(toUserID),
+		"business_param":      map[string]any{"book_id": bookID},
+	}
+	if id := strings.TrimSpace(toReplyID); id != "" {
+		body["reply_to_replyid"] = id
+	}
+	return body
+}
+
 // DramaCommentAdd 发短剧评论。kind: "series" 剧评 / "ep" 集评。
-//
-// 段评（小说正文）走 CommentAdd：group_type=15、commit_source=2。
-// 短剧集评沿用评论域但换整套枚举：group_type=30（SeriesVideo）、
-// comment_source=4（NovelItemComment）、comment_type=4（NewItem）、
-// commit_source=3（NovelItemCommentAdd）。
-// 剧评用书评口径：group_type=1、comment_source=1、comment_type=2、commit_source=2，
-// 并带 score（10 分制，前端星级 ×2）。
-//
-// 剧评的「观看满 5 分钟」是服务端校验，不满足会返回业务错误码，
-// 这里原样上抛，由前端把错误文案回显，不做本地拦截。
-func (a *AppApi) DramaCommentAdd(targetID, kind, seriesID, text string, score int, cookie string) (any, error) {
+// score 为 10 分制（前端星级 ×2），只对剧评生效。
+func (a *AppApi) DramaCommentAdd(targetID, kind, seriesID, text string, score, watchSeconds int, cookie string) (any, error) {
 	id := strings.TrimSpace(targetID)
 	if id == "" {
 		return nil, errors.New("目标 ID 不能为空")
@@ -62,31 +166,7 @@ func (a *AppApi) DramaCommentAdd(targetID, kind, seriesID, text string, score in
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("评论内容不能为空")
 	}
-	body := map[string]any{
-		"text":      text,
-		"group_id":  id,
-		"data_type": 1,
-	}
-	if kind == "ep" {
-		body["group_type"] = 30
-		body["comment_source"] = 4
-		body["comment_type"] = 4
-		body["commit_source"] = 3
-		bookID := strings.TrimSpace(seriesID)
-		if bookID == "" {
-			bookID = id
-		}
-		body["business_param"] = map[string]any{"book_id": bookID, "need_count": false}
-	} else {
-		body["group_type"] = 1
-		body["comment_source"] = 1
-		body["comment_type"] = 2
-		body["commit_source"] = 2
-		if score > 0 {
-			body["score"] = score
-		}
-		body["business_param"] = map[string]any{"book_id": id, "need_count": false}
-	}
+	body := dramaCommentBody(id, kind, seriesID, text, score, watchSeconds)
 	data, err := a.commentCall("/comment/add/v1/", marshalBody(body), true, COMMENT_BASE, cookie)
 	if err != nil {
 		return nil, err
@@ -99,4 +179,55 @@ func (a *AppApi) DramaCommentAdd(targetID, kind, seriesID, text string, score in
 		return nil, errors.New("番茄没有确认评论发送结果，请稍后刷新查看")
 	}
 	return flattenComment(c, false), nil
+}
+
+// DramaDanmakuAdd 发一条弹幕。offsetMS 是相对本集开头的毫秒数。
+func (a *AppApi) DramaDanmakuAdd(videoID, seriesID, text string, offsetMS int64, cookie string) (any, error) {
+	if strings.TrimSpace(videoID) == "" {
+		return nil, errors.New("video_id 不能为空")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("弹幕内容不能为空")
+	}
+	body := dramaDanmakuBody(videoID, seriesID, text, offsetMS)
+	// 弹幕与弹幕列表同域：官方客户端在 b 域发，走 c 域会被判参数错误。
+	data, err := a.commentCall("/comment/add/v1/", marshalBody(body), true, DANMAKU_COMMENT_BASE, cookie)
+	if err != nil {
+		return nil, err
+	}
+	c := at(data, "comment_info")
+	if !fcutil.Truthy(c) {
+		c = at(data, "comment")
+	}
+	if !fcutil.Truthy(c) {
+		return nil, errors.New("番茄没有确认弹幕发送结果，请稍后刷新查看")
+	}
+	return flattenComment(c, false), nil
+}
+
+// DramaReplyAdd 回一条短剧评论（楼中楼）。groupID 是被回复评论所在的 group_id
+// （剧评传 seriesId、集评传 videoId），toReplyID 只在回复「回复」时才传。
+func (a *AppApi) DramaReplyAdd(groupID, rootID, toUserID, toReplyID, text, cookie string) (any, error) {
+	if strings.TrimSpace(groupID) == "" {
+		return nil, errors.New("group_id 不能为空")
+	}
+	if strings.TrimSpace(rootID) == "" || strings.TrimSpace(toUserID) == "" {
+		return nil, errors.New("被回复的评论与用户都不能为空")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("回复内容不能为空")
+	}
+	body := dramaReplyBody(groupID, rootID, toUserID, toReplyID, text)
+	data, err := a.commentCall("/reply/add/v1/", marshalBody(body), true, COMMENT_BASE, cookie)
+	if err != nil {
+		return nil, err
+	}
+	r := at(data, "reply")
+	if !fcutil.Truthy(r) {
+		r = at(data, "reply_info")
+	}
+	if !fcutil.Truthy(r) {
+		return nil, errors.New("番茄没有确认回复发送结果，请稍后刷新查看")
+	}
+	return flattenComment(r, true), nil
 }

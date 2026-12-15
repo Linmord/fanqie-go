@@ -406,6 +406,38 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 	return out, nil
 }
 
+// DramaSeriesInfo 是给「这本书有没有改编短剧」用的轻量探活：
+// 只读短剧详情（自带 TTL 缓存），不取播放地址、不预热、不触发转码。
+// 正文里的「剧」入口先用它确认，避免没有改编剧的书点进去报 101121。
+func DramaSeriesInfo(api *appapi.AppApi, seriesID, cookie string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, fmt.Errorf("series_id 不能为空")
+	}
+	if api == nil {
+		return nil, fmt.Errorf("短剧需要 APP 通道，客户端未初始化")
+	}
+	detail, err := loadDramaDetail(api, seriesID, cookie)
+	if err != nil {
+		return nil, err
+	}
+	info := detail.info
+	count := int(fcutil.Num(at(info, "episode_cnt")))
+	if count == 0 {
+		count = len(detail.episodes)
+	}
+	out := map[string]any{
+		"seriesId":     seriesID,
+		"title":        fcutil.StrOf(at(info, "series_title")),
+		"episodeCount": count,
+		"playable":     len(detail.episodes) > 0,
+	}
+	if id := fcutil.StrOf(at(info, "related_novel_book_id")); id != "" && id != "0" {
+		out["relatedNovelBookId"] = id
+	}
+	return out, nil
+}
+
 // buildDramaEpisodes 拼分集：分集本体在 video_data.video_list，解锁标记在 dir_data.item_list。
 func buildDramaEpisodes(info, dir any) []any {
 	locked := make(map[string]bool)

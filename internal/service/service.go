@@ -1057,6 +1057,24 @@ func (s *Service) DramaCommentFeed(targetID, kind string, count int, cursor stri
 	return decodeRawJSON(raw), nil
 }
 
+// DramaProbe 轻量探活：这部短剧到底能不能打开。
+// 只读短剧详情（自带 TTL 缓存），不取播放地址、不预热、不触发转码，
+// 正文里的「剧」入口先问它，避免没有改编剧的书点进去报 101121。
+func (s *Service) DramaProbe(seriesID string) (any, error) {
+	sid := strings.TrimSpace(seriesID)
+	if sid == "" {
+		return nil, errors.New("series_id 不能为空")
+	}
+	if !dramavid.ValidID(sid) {
+		return nil, errors.New("series_id 格式不正确")
+	}
+	v, err := webapi.DramaSeriesInfo(s.api, sid, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("探活短剧失败: %w", err)
+	}
+	return v, nil
+}
+
 // DramaReplyFeed 取某条短剧评论下的回复（楼中楼）。
 // comment_source 必须是 504（NovelItemReply），4 或 501 直接参数错误。
 func (s *Service) DramaReplyFeed(commentID, groupID string, count int, cursor string) (any, error) {
@@ -1115,8 +1133,9 @@ func decodeRawJSON(raw string) any {
 	return v
 }
 
-// DramaCommentAdd 发短剧评论。kind: "series" 剧评 / "ep" 集评；score 为 10 分制（前端星级 ×2）。
-func (s *Service) DramaCommentAdd(targetID, kind, seriesID, text string, score int) (any, error) {
+// DramaCommentAdd 发短剧评论。kind: "series" 剧评 / "ep" 集评；score 为 10 分制（前端星级 ×2），
+// watchSeconds 是本次观看秒数（服务端用来校验「观看满 5 分钟」等规则）。
+func (s *Service) DramaCommentAdd(targetID, kind, seriesID, text string, score, watchSeconds int) (any, error) {
 	id := strings.TrimSpace(targetID)
 	if id == "" {
 		return nil, errors.New("目标 ID 不能为空")
@@ -1130,9 +1149,62 @@ func (s *Service) DramaCommentAdd(targetID, kind, seriesID, text string, score i
 	if len([]rune(text)) > 1000 {
 		return nil, errors.New("评论内容超过 1000 字")
 	}
-	v, err := s.api.DramaCommentAdd(id, kind, seriesID, text, score, account.GetCookieHeader())
+	if watchSeconds < 0 {
+		watchSeconds = 0
+	}
+	v, err := s.api.DramaCommentAdd(id, kind, seriesID, text, score, watchSeconds, account.GetCookieHeader())
 	if err != nil {
 		return nil, fmt.Errorf("发短剧评论失败: %w", err)
+	}
+	return v, nil
+}
+
+// DramaDanmakuAdd 发一条弹幕。offsetMS 是相对本集开头的毫秒数。
+func (s *Service) DramaDanmakuAdd(videoID, seriesID, text string, offsetMS int64) (any, error) {
+	vid := strings.TrimSpace(videoID)
+	sid := strings.TrimSpace(seriesID)
+	if vid == "" || sid == "" {
+		return nil, errors.New("video_id 与 series_id 都不能为空")
+	}
+	if !dramavid.ValidID(vid) || !dramavid.ValidID(sid) {
+		return nil, errors.New("video_id 或 series_id 格式不正确")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("弹幕内容不能为空")
+	}
+	if len([]rune(text)) > 100 {
+		return nil, errors.New("弹幕内容超过 100 字")
+	}
+	v, err := s.api.DramaDanmakuAdd(vid, sid, text, offsetMS, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("发弹幕失败: %w", err)
+	}
+	return v, nil
+}
+
+// DramaReplyAdd 回一条短剧评论（楼中楼）。groupID 是被回复评论所在的 group_id
+// （剧评列表传 seriesId、集评列表传 videoId），rootID 是被回复的一级评论，
+// toReplyID 只在回复「回复」时才传。
+func (s *Service) DramaReplyAdd(groupID, rootID, toUserID, toReplyID, text string) (any, error) {
+	gid := strings.TrimSpace(groupID)
+	if gid == "" || !dramavid.ValidID(gid) {
+		return nil, errors.New("group_id 不能为空或格式不正确")
+	}
+	if strings.TrimSpace(rootID) == "" {
+		return nil, errors.New("被回复的评论不能为空")
+	}
+	if strings.TrimSpace(toUserID) == "" {
+		return nil, errors.New("被回复的用户不能为空")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("回复内容不能为空")
+	}
+	if len([]rune(text)) > 1000 {
+		return nil, errors.New("回复内容超过 1000 字")
+	}
+	v, err := s.api.DramaReplyAdd(gid, rootID, toUserID, toReplyID, text, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("回复短剧评论失败: %w", err)
 	}
 	return v, nil
 }

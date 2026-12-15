@@ -342,7 +342,12 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["dramaEmoticon"] = func(p map[string]any) (any, error) {
 		return svc.DramaEmoticon(pickS(p, "bookId", "book_id"))
 	}
-	// dramaCommentAdd(targetId, kind, seriesId, text, score): post a drama comment.
+	// dramaProbe(seriesId): 轻量探活，只读短剧详情缓存，确认这本书有没有可播放的改编剧。
+	m["dramaProbe"] = func(p map[string]any) (any, error) {
+		return svc.DramaProbe(pickS(p, "seriesId", "series_id", "id"))
+	}
+	// dramaCommentAdd(targetId, kind, seriesId, text, score, watchSeconds): post a drama comment.
+	// watchSeconds 是本次观看秒数，服务端用它校验「观看满 N 分钟」类规则。
 	m["dramaCommentAdd"] = func(p map[string]any) (any, error) {
 		return svc.DramaCommentAdd(
 			pickS(p, "targetId", "target_id", "id"),
@@ -350,6 +355,29 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			pickS(p, "seriesId", "series_id"),
 			pickS(p, "text"),
 			pickN(p, "score"),
+			pickN(p, "watchSeconds", "watch_seconds"),
+		)
+	}
+	// dramaDanmakuAdd(videoId, seriesId, text, offsetMs): post one danmaku.
+	m["dramaDanmakuAdd"] = func(p map[string]any) (any, error) {
+		return svc.DramaDanmakuAdd(
+			pickS(p, "videoId", "video_id"),
+			pickS(p, "seriesId", "series_id"),
+			pickS(p, "text"),
+			int64(pickN(p, "offsetMs", "offset_ms", "offset")),
+		)
+	}
+	// dramaReplyAdd(groupId, rootId, toUserId, toReplyId, text): reply to a drama comment.
+	// groupId 是被回复评论所在的 group_id（剧评传 seriesId、集评传 videoId），必填。
+	// 这里不接受 seriesId 回退：集评的 group_id 必须是 vid，回退成 seriesId 会静默发到错误的组，
+	// 宁可直接报「group_id 不能为空」。
+	m["dramaReplyAdd"] = func(p map[string]any) (any, error) {
+		return svc.DramaReplyAdd(
+			pickS(p, "groupId", "group_id"),
+			pickS(p, "rootId", "root_id", "commentId", "comment_id"),
+			pickS(p, "toUserId", "to_user_id", "userId", "user_id"),
+			pickS(p, "toReplyId", "to_reply_id"),
+			pickS(p, "text"),
 		)
 	}
 	m["dramaCached"] = func(p map[string]any) (any, error) {
