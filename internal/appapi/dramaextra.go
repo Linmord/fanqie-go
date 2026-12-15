@@ -29,7 +29,9 @@ func (a *AppApi) VideoTimePoint(bookID, cookie string) (string, error) {
 	if id == "" {
 		return "", errors.New("book_id 不能为空")
 	}
-	return a.GetAPPBase(APP_BASE, "/reader/video/timepoint/", [][2]string{{"book_id", id}}, cookie)
+	// 走 CellChange 而不是 GetAPPBase：CellChange 带设备作废检测与自动恢复，
+	// GetAPPBase 拿到空 body 直接透传，前端只会看到 "null"。
+	return a.CellChange("/reader/video/timepoint/", [][2]string{{"book_id", id}}, cookie)
 }
 
 // EmoticonList 取 App 侧表情包。book_id 可选，不带时服务端返回空列表。
@@ -38,7 +40,7 @@ func (a *AppApi) EmoticonList(bookID, cookie string) (string, error) {
 	if id := strings.TrimSpace(bookID); id != "" {
 		extra = append(extra, [2]string{"book_id", id})
 	}
-	return a.GetAPPBase(APP_BASE, "/ugc/comment/emoticon/v", extra, cookie)
+	return a.CellChange("/ugc/comment/emoticon/v", extra, cookie)
 }
 
 // DramaCommentAdd 发短剧评论。kind: "series" 剧评 / "ep" 集评。
