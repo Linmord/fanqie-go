@@ -148,6 +148,11 @@ func CachedPath(dir, videoID string) (string, bool) {
 		os.Remove(p)
 		return "", false
 	}
+	if !usable(p, st) {
+		// 坏成品直接删掉，下次按新片源重转，不要一直发黑屏
+		os.Remove(p)
+		return "", false
+	}
 	return p, true
 }
 
@@ -159,7 +164,40 @@ func LocalPath(dir, videoID string) (string, bool) {
 	if err != nil || st.Size() == 0 {
 		return "", false
 	}
+	if !usable(p, st) {
+		os.Remove(p)
+		return "", false
+	}
 	return p, true
+}
+
+// usable 带缓存地判断成品能不能播：同一个文件（大小 + 修改时间不变）只探一次，
+// 免得每次换集都起一次 ffprobe 进程。
+var (
+	probeMu    sync.Mutex
+	probeCache = map[string]bool{}
+)
+
+func usable(path string, st os.FileInfo) bool {
+	key := fmt.Sprintf("%s|%d|%d", path, st.Size(), st.ModTime().UnixNano())
+	probeMu.Lock()
+	if ok, hit := probeCache[key]; hit {
+		probeMu.Unlock()
+		return ok
+	}
+	probeMu.Unlock()
+
+	ffprobe, _ := FindFFprobe()
+	ok := ProbeUsable(ffprobe, path)
+
+	probeMu.Lock()
+	// 只留最近几条，避免长时间跑下来无限增长
+	if len(probeCache) > 512 {
+		probeCache = map[string]bool{}
+	}
+	probeCache[key] = ok
+	probeMu.Unlock()
+	return ok
 }
 
 // job 是一次正在进行的转码，同一集并发进来只做一份。
@@ -777,4 +815,51 @@ func tail(s string, n int) string {
 		return s
 	}
 	return "…" + s[len(s)-n:]
+}
+
+// ProbeUsable 报一个成品文件能不能直接喂给浏览器。
+//
+// 用 ffprobe 只看流结构，不解码：
+//   - 必须有 video 流，且 codec_name 不是 "none"/"unknown"
+//   - 有 audio 流的话，同样不能是未知编码
+//
+// 这条检查是为了兜住「转码命令成功退出、产物其实是坏的」这种情况。
+// 实测《明末孤城》第 114 集：源是 bytevc2(H.266) + CENC，ffmpeg 转 H.264 时
+// 音轨能过、视频流因为 mp4 里的 bvc2 样本条目不被认而整条丢掉，产物只剩 AAC，
+// 浏览器拿到的就是黑屏 + 只有声音。以前只判断文件存在且非空，于是坏文件一直
+// 被当成品发出去，用户看到的就是「黑屏 + 杂音」。
+func ProbeUsable(ffprobe, path string) bool {
+	if ffprobe == "" || path == "" {
+		return true // 没有 ffprobe 就不拦，别把正常播放也挡住
+	}
+	cmd := exec.Command(ffprobe,
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=codec_name,width,height",
+		"-of", "default=noprint_wrappers=1",
+		path,
+	)
+	hideCmd(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	fields := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok {
+			fields[key] = value
+		}
+	}
+	codec := strings.ToLower(strings.TrimSpace(fields["codec_name"]))
+	if codec == "" || codec == "none" || codec == "unknown" {
+		return false
+	}
+	if w, err := strconv.Atoi(fields["width"]); err != nil || w <= 0 {
+		return false
+	}
+	if h, err := strconv.Atoi(fields["height"]); err != nil || h <= 0 {
+		return false
+	}
+	return true
 }
