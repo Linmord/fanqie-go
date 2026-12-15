@@ -46,3 +46,8 @@ glass*.png
 # 探查用临时运行目录
 .runtime2/
 
+
+# apimine 探针原始响应（含带签名的媒体 URL，不入库）
+.apimine/
+cmd/apimine/
+
