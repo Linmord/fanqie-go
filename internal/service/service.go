@@ -1054,7 +1054,7 @@ func (s *Service) DramaCommentFeed(targetID, kind string, count int, cursor stri
 	if err != nil {
 		return nil, fmt.Errorf("取短剧评论失败: %w", err)
 	}
-	return raw, nil
+	return decodeRawJSON(raw), nil
 }
 
 // DramaReplyFeed 取某条短剧评论下的回复（楼中楼）。
@@ -1075,7 +1075,7 @@ func (s *Service) DramaReplyFeed(commentID, groupID string, count int, cursor st
 	if err != nil {
 		return nil, fmt.Errorf("取回复失败: %w", err)
 	}
-	return raw, nil
+	return decodeRawJSON(raw), nil
 }
 
 // DramaTimePoint 取剧集与原著章节的映射。
@@ -1088,7 +1088,7 @@ func (s *Service) DramaTimePoint(bookID string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("取剧集原著映射失败: %w", err)
 	}
-	return raw, nil
+	return decodeRawJSON(raw), nil
 }
 
 // DramaEmoticon 取 App 侧表情包。
@@ -1097,7 +1097,22 @@ func (s *Service) DramaEmoticon(bookID string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("取表情失败: %w", err)
 	}
-	return raw, nil
+	return decodeRawJSON(raw), nil
+}
+
+// decodeRawJSON 把 App 接口原样返回的 JSON 文本解析成对象。
+// 前端按字段取值，拿到字符串只会解析失败、渲染成空白；解析不了时退回原文，
+// 至少把服务端原文暴露出来，而不是让整个接口报错。
+func decodeRawJSON(raw string) any {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return raw
+	}
+	v, err := fcutil.DecodeJSON([]byte(text))
+	if err != nil {
+		return raw
+	}
+	return v
 }
 
 // DramaCommentAdd 发短剧评论。kind: "series" 剧评 / "ep" 集评；score 为 10 分制（前端星级 ×2）。
