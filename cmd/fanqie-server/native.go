@@ -342,6 +342,16 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["dramaEmoticon"] = func(p map[string]any) (any, error) {
 		return svc.DramaEmoticon(pickS(p, "bookId", "book_id"))
 	}
+	// dramaCommentAdd(targetId, kind, seriesId, text, score): post a drama comment.
+	m["dramaCommentAdd"] = func(p map[string]any) (any, error) {
+		return svc.DramaCommentAdd(
+			pickS(p, "targetId", "target_id", "id"),
+			pickS(p, "kind"),
+			pickS(p, "seriesId", "series_id"),
+			pickS(p, "text"),
+			pickN(p, "score"),
+		)
+	}
 	m["dramaCached"] = func(p map[string]any) (any, error) {
 		return svc.CachedDramaVideos(pickStrings(p, "videoIds", "video_ids")), nil
 	}

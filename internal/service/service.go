@@ -1100,6 +1100,28 @@ func (s *Service) DramaEmoticon(bookID string) (any, error) {
 	return raw, nil
 }
 
+// DramaCommentAdd 发短剧评论。kind: "series" 剧评 / "ep" 集评；score 为 10 分制（前端星级 ×2）。
+func (s *Service) DramaCommentAdd(targetID, kind, seriesID, text string, score int) (any, error) {
+	id := strings.TrimSpace(targetID)
+	if id == "" {
+		return nil, errors.New("目标 ID 不能为空")
+	}
+	if !dramavid.ValidID(id) {
+		return nil, errors.New("目标 ID 格式不正确")
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("评论内容不能为空")
+	}
+	if len([]rune(text)) > 1000 {
+		return nil, errors.New("评论内容超过 1000 字")
+	}
+	v, err := s.api.DramaCommentAdd(id, kind, seriesID, text, score, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("发短剧评论失败: %w", err)
+	}
+	return v, nil
+}
+
 func (s *Service) warmDrama(play map[string]any) {
 	cur := fcutil.StrOf(play["videoId"])
 	if !dramavid.ValidID(cur) {
