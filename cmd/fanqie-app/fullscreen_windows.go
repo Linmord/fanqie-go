@@ -37,9 +37,9 @@ const (
 	fqWSMaxBox     = 0x00010000
 	fqWSSysMenu    = 0x00080000
 
-	fqSWPNoZOrder    = 0x0004
+	fqSWPNoZOrder     = 0x0004
 	fqSWPFrameChanged = 0x0020
-	fqSWShow         = 5
+	fqSWShow          = 5
 
 	fqMonitorDefault = 0x00000002
 )
