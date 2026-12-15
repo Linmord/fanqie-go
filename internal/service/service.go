@@ -1031,6 +1031,75 @@ func (s *Service) DramaComments(seriesID string, count, channel int, cursor stri
 
 // warmDrama 后台预热当前集和下一集：一次性任务，失败只记日志，不影响这次返回。
 // 下一集也备好是为了连播——播完一集切过去不用重新等转码。
+// DramaCommentFeed 取短剧评论。kind: "series" 剧评 / "ep" 集评。
+// 剧评挂 series_id（source=1,type=2,group=1,ch=34）；
+// 集评挂 vid（source=4,type=4,group=30,ch=50），后者是 App 里
+// 「第一集评论 289」的真实来源，四个枚举缺一不可。
+func (s *Service) DramaCommentFeed(targetID, kind string, count int, cursor string) (any, error) {
+	id := strings.TrimSpace(targetID)
+	if id == "" {
+		return nil, errors.New("目标 ID 不能为空")
+	}
+	if !dramavid.ValidID(id) {
+		return nil, errors.New("目标 ID 格式不正确")
+	}
+	if count <= 0 || count > 100 {
+		count = 100
+	}
+	source, ctype, gtype, channel := 1, 2, 1, 34
+	if kind == "ep" {
+		source, ctype, gtype, channel = 4, 4, 30, 50
+	}
+	raw, err := s.api.RawComments(id, source, ctype, gtype, channel, count, strings.TrimSpace(cursor), account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取短剧评论失败: %w", err)
+	}
+	return raw, nil
+}
+
+// DramaReplyFeed 取某条短剧评论下的回复（楼中楼）。
+// comment_source 必须是 504（NovelItemReply），4 或 501 直接参数错误。
+func (s *Service) DramaReplyFeed(commentID, groupID string, count int, cursor string) (any, error) {
+	cid := strings.TrimSpace(commentID)
+	if cid == "" {
+		return nil, errors.New("comment_id 不能为空")
+	}
+	gid := strings.TrimSpace(groupID)
+	if gid == "" {
+		return nil, errors.New("group_id 不能为空")
+	}
+	if count <= 0 {
+		count = 20
+	}
+	raw, err := s.api.RawReplies(cid, gid, 504, 4, 30, 50, count, strings.TrimSpace(cursor), account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取回复失败: %w", err)
+	}
+	return raw, nil
+}
+
+// DramaTimePoint 取剧集与原著章节的映射。
+func (s *Service) DramaTimePoint(bookID string) (any, error) {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return nil, errors.New("book_id 不能为空")
+	}
+	raw, err := s.api.VideoTimePoint(id, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取剧集原著映射失败: %w", err)
+	}
+	return raw, nil
+}
+
+// DramaEmoticon 取 App 侧表情包。
+func (s *Service) DramaEmoticon(bookID string) (any, error) {
+	raw, err := s.api.EmoticonList(strings.TrimSpace(bookID), account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取表情失败: %w", err)
+	}
+	return raw, nil
+}
+
 func (s *Service) warmDrama(play map[string]any) {
 	cur := fcutil.StrOf(play["videoId"])
 	if !dramavid.ValidID(cur) {

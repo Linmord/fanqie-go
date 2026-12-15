@@ -126,6 +126,99 @@ func (a *AppApi) DramaCommentsJSON(seriesID string, count, channel int, cursor, 
 
 // flattenDramaComments 把短剧评论列表转成前端结构；短剧评论是挂在 series_id 下的
 // 书籍评论，不是带时间轴的弹幕。
+// RawComments is the generic comment call: source/type/group/channel are all
+// caller-supplied, for episode-level playlet comments (NovelItemComment=4).
+func (a *AppApi) RawComments(itemID string, source, ctype, gtype, channel, count int, cursor, cookie string) (string, error) {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return "", errors.New("item_id empty")
+	}
+	if count <= 0 {
+		count = 20
+	}
+	if channel <= 0 {
+		channel = 34
+	}
+	body := map[string]any{
+		"comment_source": source,
+		"comment_type":   ctype,
+		"count":          count,
+		"group_id":       itemID,
+		"group_type":     gtype,
+		"server_channel": channel,
+		"sort":           1,
+		"business_param": map[string]any{
+			"book_id":    itemID,
+			"need_count": false,
+		},
+	}
+	if cursor = strings.TrimSpace(cursor); cursor != "" {
+		body["cursor"] = cursor
+	}
+	data, err := a.commentCall(
+		fmt.Sprintf("/comment/list/%s/v1/", url.PathEscape(itemID)),
+		marshalBody(body),
+		false,
+		DANMAKU_COMMENT_BASE,
+		cookie,
+	)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(data)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// RawReplies is the reply-list counterpart of RawComments
+// (POST /novel/commentapi/reply/list/<comment_id>/v1/).
+func (a *AppApi) RawReplies(commentID, groupID string, source, ctype, gtype, channel, count int, cursor, cookie string) (string, error) {
+	commentID = strings.TrimSpace(commentID)
+	if commentID == "" {
+		return "", errors.New("comment_id empty")
+	}
+	if count <= 0 {
+		count = 20
+	}
+	if channel <= 0 {
+		channel = 50
+	}
+	body := map[string]any{
+		"comment_id":     commentID,
+		"group_id":       groupID,
+		"comment_source": source,
+		"comment_type":   ctype,
+		"group_type":     gtype,
+		"server_channel": channel,
+		"count":          count,
+		"sort":           1,
+		"business_param": map[string]any{
+			"book_id":    groupID,
+			"need_count": false,
+		},
+	}
+	if cursor = strings.TrimSpace(cursor); cursor != "" {
+		body["cursor"] = cursor
+	}
+	data, err := a.commentCall(
+		fmt.Sprintf("/reply/list/%s/v1/", url.PathEscape(commentID)),
+		marshalBody(body),
+		false,
+		DANMAKU_COMMENT_BASE,
+		cookie,
+	)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(data)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 func flattenDramaComments(data any) any {
 	items := []any{}
 	for _, row := range arrAt(data, "data_list") {

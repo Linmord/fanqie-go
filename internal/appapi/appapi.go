@@ -607,6 +607,35 @@ func (a *AppApi) PostAPPBase(base, path string, extra [][2]string, body []byte, 
 
 // commentCall 段评统一请求（对应 appapi.rs comment_call）：
 // 读接口签名只覆盖 URL；写接口把 body 一起签且必须带 Cookie
+// GetAPPBase is GET-with-host: same query/signature path as PostAPPBase but no body.
+func (a *AppApi) GetAPPBase(base, path string, extra [][2]string, cookie string) (string, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return "", err
+	}
+	a.throttle()
+	u := strings.TrimRight(base, "/") + path + "?" + buildQuery(rd.Device, extra)
+	req := fcutil.Get(u).
+		Headers(signHeaders(u, nil)).
+		Header("User-Agent", APP_UA).
+		Header("Accept", "*/*").
+		Timeout(TIMEOUT)
+	if cookie != "" {
+		req = req.Header("Cookie", cookie)
+	}
+	res, err := req.Send()
+	if err != nil {
+		return "", err
+	}
+	if res.Status != 200 {
+		return "", fmt.Errorf("APP http %d", res.Status)
+	}
+	if len(res.Body) == 0 {
+		return "", errEmptyBody
+	}
+	return string(res.Body), nil
+}
+
 func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie string) (any, error) {
 	rd, err := a.ready()
 	if err != nil {

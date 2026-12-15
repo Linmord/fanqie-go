@@ -315,6 +315,33 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			pickS(p, "cursor"),
 		)
 	}
+	// dramaCommentFeed(targetId, kind, count, cursor): short-drama comments.
+	// kind = "series" (series-level) or "ep" (episode-level), max 100 per call.
+	m["dramaCommentFeed"] = func(p map[string]any) (any, error) {
+		return svc.DramaCommentFeed(
+			pickS(p, "targetId", "target_id", "id"),
+			pickS(p, "kind"),
+			pickN(p, "count"),
+			pickS(p, "cursor"),
+		)
+	}
+	// dramaReplyFeed(commentId, groupId, count, cursor): threaded replies.
+	m["dramaReplyFeed"] = func(p map[string]any) (any, error) {
+		return svc.DramaReplyFeed(
+			pickS(p, "commentId", "comment_id"),
+			pickS(p, "groupId", "group_id"),
+			pickN(p, "count"),
+			pickS(p, "cursor"),
+		)
+	}
+	// dramaTimePoint(bookId): episode-to-chapter mapping.
+	m["dramaTimePoint"] = func(p map[string]any) (any, error) {
+		return svc.DramaTimePoint(pickS(p, "bookId", "book_id"))
+	}
+	// dramaEmoticon(bookId): app-side emoji pack.
+	m["dramaEmoticon"] = func(p map[string]any) (any, error) {
+		return svc.DramaEmoticon(pickS(p, "bookId", "book_id"))
+	}
 	m["dramaCached"] = func(p map[string]any) (any, error) {
 		return svc.CachedDramaVideos(pickStrings(p, "videoIds", "video_ids")), nil
 	}
