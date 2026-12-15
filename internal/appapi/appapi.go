@@ -86,6 +86,8 @@ type AppApi struct {
 	st          appState
 	lastMu      sync.Mutex
 	lastRequest time.Time
+	recoverMu   sync.Mutex
+	lastRecover time.Time
 	narrationMu sync.Mutex
 	narration   map[string]narrationCatalog
 }
@@ -232,7 +234,9 @@ func (a *AppApi) fetchOne(rd Ready, itemID, bookID string) (any, error) {
 		return nil, fmt.Errorf("章节接口返回 HTTP %d", res.Status)
 	}
 	if len(res.Body) == 0 {
-		return nil, errors.New("章节接口返回空响应（设备可能被作废）")
+		// 必须包住 errEmptyBody：恢复流程靠 errors.Is 认这个信号，
+		// 以前这里另造一个同义错误串，导致正文通道从来没走过恢复。
+		return nil, fmt.Errorf("章节接口%w", errEmptyBody)
 	}
 	payload, err := parseJSON(res.Body)
 	if err != nil {
@@ -316,26 +320,15 @@ func (a *AppApi) FetchChapters(itemIDs []string, bookID string, maxRounds int) (
 			if err != nil {
 				return nil, err
 			}
-			got, err := a.fetchOne(rd, itemID, bookID)
+			got, err := a.fetchChapterOne(itemID, bookID)
 			if err != nil {
-				if strings.Contains(err.Error(), "作废") {
+				if errors.Is(err, errEmptyBody) {
 					// 设备被作废：已经拿到的先带回去，没拿到的下一轮再取
 					if len(result) > 0 {
 						break
 					}
-					time.Sleep(15 * time.Second)
-					if err2 := a.recoverDevice(); err2 != nil {
-						return nil, err2
-					}
-					rd, err = a.ready()
-					if err != nil {
-						return nil, err
-					}
-					got, err = a.fetchOne(rd, itemID, bookID)
 				}
-				if err != nil {
-					return nil, err
-				}
+				return nil, err
 			}
 			if got == nil {
 				stillMissing = append(stillMissing, itemID)
@@ -370,6 +363,39 @@ func (a *AppApi) FetchChapters(itemIDs []string, bookID string, maxRounds int) (
 	return result, nil
 }
 
+// fetchChapterOne 取一章，空响应按「先退避、再换设备」恢复。
+// 以前这里一遇空响应就换设备、换不出东西就直接把错误抛给用户，
+// 结果一次限流就能把正文、短剧、漫画全带崩。
+func (a *AppApi) fetchChapterOne(itemID, bookID string) (any, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return nil, err
+	}
+	got, err := a.fetchOne(rd, itemID, bookID)
+	if err == nil {
+		a.markSuccess()
+		return got, nil
+	}
+	if !errors.Is(err, errEmptyBody) {
+		return got, err
+	}
+	time.Sleep(emptyRetryDelay)
+	if got, err = a.fetchOne(rd, itemID, bookID); err == nil {
+		return got, nil
+	}
+	if rerr := a.recoverDeviceThrottled(); rerr != nil && !errors.Is(rerr, errRecoverCooldown) {
+		return nil, rerr
+	}
+	if rd, err = a.ready(); err != nil {
+		return nil, err
+	}
+	time.Sleep(emptyRetryDelay)
+	if got, err = a.fetchOne(rd, itemID, bookID); err == nil {
+		return got, nil
+	}
+	return nil, err
+}
+
 // marshalBody 序列化请求体（值均为 JSON 安全类型，不会失败）
 func marshalBody(v any) []byte {
 	b, _ := json.Marshal(v)
@@ -386,8 +412,11 @@ func (a *AppApi) SearchBooks(query string) (any, error) {
 		return v, nil
 	}
 	if strings.Contains(err.Error(), "空响应") {
-		time.Sleep(3 * time.Second)
-		if rerr := a.recoverDevice(); rerr == nil {
+		time.Sleep(emptyRetryDelay)
+		if v, err2 := a.searchBooksOnce(query); err2 == nil {
+			return v, nil
+		}
+		if rerr := a.recoverDeviceThrottled(); rerr == nil {
 			return a.searchBooksOnce(query)
 		}
 	}
@@ -412,7 +441,7 @@ func (a *AppApi) searchBooksOnce(query string) (any, error) {
 		return nil, fmt.Errorf("搜索接口返回 HTTP %d", res.Status)
 	}
 	if len(res.Body) == 0 {
-		return nil, errors.New("搜索接口返回空响应（设备可能被作废）")
+		return nil, fmt.Errorf("搜索接口%w", errEmptyBody)
 	}
 	payload, err := parseJSON(res.Body)
 	if err != nil {
@@ -498,22 +527,91 @@ func isSearchComicCandidate(m map[string]any) bool {
 // 这条通道与网页通道拿到的榜数据不同批次：网页通道是公共兜底榜，
 // 只有 App 签名通道才和 App 里看到的一致。
 func (a *AppApi) CellChange(path string, extra [][2]string, cookie string) (string, error) {
-	body, err := a.cellChangeOnce(path, extra, cookie)
+	return a.withEmptyRecovery(func() (string, error) { return a.cellChangeOnce(path, extra, cookie) })
+}
+
+// 空响应（HTTP 200 + 空 body）的统一恢复节奏。
+//
+// 服务端有两种完全不同的成因都长这样：设备被悄悄作废，以及短时间内请求太密
+// 被限流。以前一律「睡 3 秒换设备」，遇到限流时等于一口气把 3 台设备全烧光，
+// 之后这个进程就再也恢复不了，用户只能重启客户端。
+// 现在先原地退避重试同一台设备（限流几秒就散），仍然空才换设备，
+// 换完再退避一次；两次换设备之间还有冷却，避免一轮突发把配额吃干净。
+var (
+	emptyRetryDelay = 2 * time.Second
+	emptyFinalDelay = 5 * time.Second
+	recoverCooldown = 20 * time.Second
+)
+
+// withEmptyRecovery 给任意「可能返回空响应」的通道套上恢复流程。
+// 非空响应错误原样返回，不改语义。
+func (a *AppApi) withEmptyRecovery(fn func() (string, error)) (string, error) {
+	body, err := fn()
 	if err == nil {
+		a.markSuccess()
 		return body, nil
 	}
-	// 服务端会悄悄作废设备：状态码照样 200，body 却是空的。
-	// 设备作废后，正文（走另一条通道）还能读，但详情、目录这些全成了空响应，
-	// 用户看到的就是「所有书的详情都不存在」。换一次设备再试。
-	if errors.Is(err, errEmptyBody) {
-		time.Sleep(3 * time.Second)
-		if rerr := a.recoverDevice(); rerr == nil {
-			if body, err2 := a.cellChangeOnce(path, extra, cookie); err2 == nil {
-				return body, nil
-			}
+	if !errors.Is(err, errEmptyBody) {
+		return body, err
+	}
+	// ① 限流的可能性最大：同一台设备歇一下再来，不浪费设备配额
+	time.Sleep(emptyRetryDelay)
+	if body, err = fn(); err == nil {
+		a.markSuccess()
+		return body, nil
+	} else if !errors.Is(err, errEmptyBody) {
+		return body, err
+	}
+	// ② 还是空，才认为是设备被作废；换设备有冷却，防止突发请求把三台全换掉
+	if rerr := a.recoverDeviceThrottled(); rerr == nil {
+		if body, err = fn(); err == nil {
+			a.markSuccess()
+			return body, nil
+		}
+	} else if errors.Is(rerr, errRecoverCooldown) {
+		// 刚换过设备，多半是服务端还在限流：等冷却结束再试一次同一台
+		time.Sleep(emptyFinalDelay)
+		if body, err = fn(); err == nil {
+			a.markSuccess()
+			return body, nil
 		}
 	}
-	return "", err
+	time.Sleep(emptyFinalDelay)
+	if body, err = fn(); err == nil {
+		a.markSuccess()
+		return body, nil
+	}
+	return "", fmt.Errorf("APP 接口连续返回空响应（设备可能被作废，已自动重试）: %w", err)
+}
+
+// errRecoverCooldown 冷却期内不再换设备
+var errRecoverCooldown = errors.New("设备刚换过，冷却中")
+
+// markSuccess 任何一次成功响应都说明当前设备是好的，把「连续换设备次数」清零。
+// MAX_DEVICES 是防失控循环的闸，不是终身配额：以前只加不减，
+// 进程跑久了碰上两次限流就换满 3 台，之后所有请求直接报「已达上限」，
+// 用户只能重启客户端。
+func (a *AppApi) markSuccess() {
+	a.mu.Lock()
+	if a.st.devicesMade != 0 {
+		a.st.devicesMade = 0
+	}
+	a.mu.Unlock()
+}
+
+// recoverDeviceThrottled 带冷却的设备重生：一轮突发里只换一台
+func (a *AppApi) recoverDeviceThrottled() error {
+	a.recoverMu.Lock()
+	if !a.lastRecover.IsZero() {
+		gap := time.Since(a.lastRecover)
+		if gap < recoverCooldown {
+			a.recoverMu.Unlock()
+			return errRecoverCooldown
+		}
+	}
+	a.lastRecover = time.Now()
+	a.recoverMu.Unlock()
+	return a.recoverDevice()
 }
 
 // errEmptyBody 设备被作废时的特征错误（HTTP 200 + 空 body）
@@ -566,6 +664,13 @@ func (a *AppApi) PostAPP(path string, extra [][2]string, body []byte, cookie str
 
 // PostAPPBase 同 PostAPP，但允许指定 host（部分 RPC 在 fqnovel 域）。
 func (a *AppApi) PostAPPBase(base, path string, extra [][2]string, body []byte, cookie string) (string, error) {
+	return a.withEmptyRecovery(func() (string, error) {
+		return a.postAPPOnce(base, path, extra, body, cookie)
+	})
+}
+
+// postAPPOnce 发一次 POST，不做空响应恢复
+func (a *AppApi) postAPPOnce(base, path string, extra [][2]string, body []byte, cookie string) (string, error) {
 	rd, err := a.ready()
 	if err != nil {
 		return "", err
@@ -609,6 +714,13 @@ func (a *AppApi) PostAPPBase(base, path string, extra [][2]string, body []byte, 
 // 读接口签名只覆盖 URL；写接口把 body 一起签且必须带 Cookie
 // GetAPPBase is GET-with-host: same query/signature path as PostAPPBase but no body.
 func (a *AppApi) GetAPPBase(base, path string, extra [][2]string, cookie string) (string, error) {
+	return a.withEmptyRecovery(func() (string, error) {
+		return a.getAPPOnce(base, path, extra, cookie)
+	})
+}
+
+// getAPPOnce 发一次 GET，不做空响应恢复
+func (a *AppApi) getAPPOnce(base, path string, extra [][2]string, cookie string) (string, error) {
 	rd, err := a.ready()
 	if err != nil {
 		return "", err

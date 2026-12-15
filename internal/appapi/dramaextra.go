@@ -23,8 +23,23 @@ import (
 //	NovelToVideoMap         {item_id:  [NovelToVideoData]}
 //	TtvVideoToNovelMap      同上，ttv 版
 //
-// 匿名请求 has_ttv_info 实测为 false，只剩 match_video_id 可用；
-// 带登录 Cookie 再请求一次若仍为 false，说明该书的映射尚未生成。
+// req_type 决定服务端返哪张表（APK 7.3.9.32 VideoTimePointReqType 实测）：
+//
+//	1 MatchVideo              只给剧
+//	2 MatchMotionComic        只给漫剧
+//	3 MatchVideoAndMotionComic 剧 + 漫剧
+//	4 MatchNovel              只给原著
+//	5 MatchStoryVideo         故事剧
+//	6 MatchComicToStory       漫画转故事
+//
+// 传 req_type=4 时 book_id 要填**剧**的 series_id，服务端回的是
+// match_video_id=原著 id、video_cover_map 里是其他改编剧。
+//
+// 关键：逐集映射（NovelToVideoMap / VideoToNovelMap）只在 **7.3.x 以上**的
+// 客户端画像下才下发。公共参数默认是 7.0.1（听书/正文那几条通道要旧画像），
+// 用默认画像请求这里，永远只有 match_video_id + 封面表，has_ttv_info 恒 false，
+// 前端就只能「查看原著」跳到第一章——用户报的「本集原著一直跳第一章」就是这个。
+// 所以这里显式把版本参数抬到 7.3.9.32。
 func (a *AppApi) VideoTimePoint(bookID, cookie string) (string, error) {
 	id := strings.TrimSpace(bookID)
 	if id == "" {
@@ -32,7 +47,15 @@ func (a *AppApi) VideoTimePoint(bookID, cookie string) (string, error) {
 	}
 	// 走 CellChange 而不是 GetAPPBase：CellChange 带设备作废检测与自动恢复，
 	// GetAPPBase 拿到空 body 直接透传，前端只会看到 "null"。
-	return a.CellChange("/reader/video/timepoint/", [][2]string{{"book_id", id}}, cookie)
+	extra := [][2]string{
+		{"book_id", id},
+		{"version_code", "73932"},
+		{"version_name", "7.3.9.32"},
+		{"update_version_code", "73932"},
+		{"manifest_version_code", "73932"},
+		{"pv_player", "73932"},
+	}
+	return a.CellChange("/reader/video/timepoint/", extra, cookie)
 }
 
 // EmoticonList 取 App 侧表情包。book_id 可选，不带时服务端返回空列表。

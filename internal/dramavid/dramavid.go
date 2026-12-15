@@ -316,6 +316,16 @@ func buildWithProgress(dir string, src Source, logf func(string, ...any), progre
 		}
 	}
 	out := PathOf(dir, src.VideoID)
+	// 落盘前先验一遍：坏产物一旦改名成正式缓存，只有等下次读取才会被 usable() 发现。
+	// 两道：ffprobe 认结构，再抽几帧看亮度——结构合法但整片纯黑的情况真实存在。
+	if ffprobe, _ := FindFFprobe(); !ProbeUsable(ffprobe, tmp) {
+		os.Remove(tmp)
+		return "", fmt.Errorf("转码产物没有可播放的画面，已丢弃：%s", src.VideoID)
+	}
+	if !hasPicture(ff, tmp) {
+		os.Remove(tmp)
+		return "", fmt.Errorf("转码产物是黑屏（解码没出画面），已丢弃：%s", src.VideoID)
+	}
 	if err := os.Rename(tmp, out); err != nil {
 		os.Remove(tmp)
 		return "", err
@@ -406,7 +416,7 @@ func buildVVC(ff, key, enc, tmp string, src Source, logf func(string, ...any)) e
 		args = append(args, "-c:a", "aac", "-b:a", "96k")
 	}
 	args = append(args, "-movflags", "+faststart", tmp)
-	if err := runFF(ff, args); err != nil {
+	if err := runFFStrict(ff, args); err != nil {
 		return fmt.Errorf("VVC 转 H.264 失败：%w", err)
 	}
 	return nil
@@ -493,6 +503,49 @@ func runFF(ff string, args []string) error {
 			return fmt.Errorf("%v：%s", err, msg)
 		}
 		return err
+	}
+	return nil
+}
+
+// decodeErrorMarkers 是 ffmpeg 解坏帧时会吐、但退出码仍可能是 0 的措辞。
+// 实测：把 VVC 裸流截断一半再转，ffmpeg 报 "Decoding error" 后正常收尾，exit=0，
+// 产物里也有 h264 视频流——只看退出码和 ffprobe 都拦不住。
+// 只挑解码头/帧级的措辞，别用 "failed with" 这种泛词，免得编码器的无害告警误伤。
+var decodeErrorMarkers = []string{
+	"Decoding error",
+	"Error while decoding",
+	"Error submitting packet to decoder",
+	"Invalid data found when processing input",
+	"corrupt decoded frame",
+}
+
+// stderrHasDecodeError 判断 stderr 里有没有解坏帧的痕迹。
+func stderrHasDecodeError(msg string) bool {
+	for _, marker := range decodeErrorMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// runFFStrict 跟 runFF 一样，但额外把「退出码 0 却解出错」也算失败。
+// 正常转码在 -loglevel error 下 stderr 是空的，所以只在真有输出时才做匹配。
+func runFFStrict(ff string, args []string) error {
+	cmd := exec.Command(ff, args...)
+	hideCmd(cmd)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	runErr := cmd.Run()
+	msg := errBuf.String()
+	if runErr != nil {
+		if tailMsg := tail(msg, 400); tailMsg != "" {
+			return fmt.Errorf("%v：%s", runErr, tailMsg)
+		}
+		return runErr
+	}
+	if stderrHasDecodeError(msg) {
+		return fmt.Errorf("ffmpeg 解码出错：%s", tail(msg, 400))
 	}
 	return nil
 }
@@ -862,4 +915,95 @@ func ProbeUsable(ffprobe, path string) bool {
 		return false
 	}
 	return true
+}
+
+// sampleFrames 从成品里均匀取几帧，交给 analyze 判断。
+// 用 -ss 定位而不是整片解码：一集 1~2 分钟，取 5 帧不到 1 秒。
+func sampleFrames(ffmpeg, path string, count int) ([]string, error) {
+	if ffmpeg == "" || path == "" || count < 1 {
+		return nil, errors.New("没有 ffmpeg，跳过抽帧")
+	}
+	dur := probeDurationSec(ffmpeg, path)
+	if dur <= 0 {
+		return nil, errors.New("读不出时长")
+	}
+	out := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		at := dur * (float64(i) + 0.5) / float64(count)
+		cmd := exec.Command(ffmpeg,
+			"-hide_banner", "-nostats", "-loglevel", "info",
+			"-ss", strconv.FormatFloat(at, 'f', 2, 64),
+			"-i", path, "-frames:v", "1",
+			"-vf", "signalstats,metadata=print",
+			"-f", "null", "-",
+		)
+		hideCmd(cmd)
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		_ = cmd.Run()
+		out = append(out, buf.String())
+	}
+	return out, nil
+}
+
+// hasPicture 判断成品是不是「整片黑屏」。
+//
+// 用户报的《明末孤城》114 集：转码 exit=0、ffprobe 也认 h264 1280x720，
+// 但解出来的每一帧都是纯黑——VVC 的 SPS 里有几处字段没被解析对时就是这样，
+// 产物结构完全合法，只是画面全没了。只有真解几帧看亮度才能发现。
+func hasPicture(ffmpeg, path string) bool {
+	samples, err := sampleFrames(ffmpeg, path, 5)
+	if err != nil {
+		return true // 抽帧本身失败不拦，别把能播的挡掉
+	}
+	bright := 0
+	for _, s := range samples {
+		yavg, ok := statValue(s, "lavfi.signalstats.YAVG")
+		if !ok {
+			continue
+		}
+		if yavg > 24 { // 纯黑约 16，全黑+压缩噪声也不到 20
+			bright++
+		}
+	}
+	return bright*2 >= len(samples) // 至少一半采样点不是黑的
+}
+
+// statValue 从 signalstats 输出里取一个数值
+func statValue(text, key string) (float64, bool) {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		// metadata=print 的行带前缀：[Parsed_metadata_1 @ 0x...] lavfi.signalstats.YAVG=97.4
+		if i := strings.Index(line, key+"="); i >= 0 {
+			line = line[i:]
+		} else {
+			continue
+		}
+		v, err := strconv.ParseFloat(strings.TrimPrefix(line, key+"="), 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+// probeDurationSec 读成品时长（秒）
+func probeDurationSec(ffprobeOrFFmpeg, path string) float64 {
+	ffprobe, err := FindFFprobe()
+	if err != nil || ffprobe == "" {
+		return 0
+	}
+	cmd := exec.Command(ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path)
+	hideCmd(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil {
+		return 0
+	}
+	return v
 }

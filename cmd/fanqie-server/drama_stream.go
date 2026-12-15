@@ -13,7 +13,7 @@ import (
 //
 //	/drama-stream/<video_id>
 //
-// 番茄下发的片源是 bytevc1(HEVC) + CENC-AES-CTR 加密的，<video> 拿到只会黑屏。
+// 番茄下发的片源是 bytevc1(HEVC) / bytevc2(VVC) + CENC-AES-CTR 加密的，<video> 拿到只会黑屏。
 // 这里先看本地有没有转好的成品，没有就下载密文、用 spade_a 推密钥、ffmpeg 解密转
 // H.264/AAC 落盘，再按 Range 吐给前端。整段是阻塞的：首次点开要等十几秒，第二次
 // 起就是本地读文件。
