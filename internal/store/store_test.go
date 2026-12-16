@@ -170,6 +170,33 @@ func TestStore(t *testing.T) {
 		}
 	})
 
+	t.Run("BackgroundImage", func(t *testing.T) {
+		if got := GetBackgroundImage(); len(got) != 0 {
+			t.Fatalf("missing background should be empty, got %d bytes", len(got))
+		}
+		data := []byte("webp-background-bytes")
+		if err := SaveBackgroundImage(data); err != nil {
+			t.Fatalf("save background: %v", err)
+		}
+		got := GetBackgroundImage()
+		if string(got) != string(data) {
+			t.Fatalf("background mismatch: %q", got)
+		}
+		got[0] = 'X'
+		if string(GetBackgroundImage()) != string(data) {
+			t.Fatal("background read must return a copy")
+		}
+		if err := RemoveBackgroundImage(); err != nil {
+			t.Fatalf("remove background: %v", err)
+		}
+		if err := RemoveBackgroundImage(); err != nil {
+			t.Fatalf("second remove should be idempotent: %v", err)
+		}
+		if got := GetBackgroundImage(); len(got) != 0 {
+			t.Fatalf("removed background should be empty, got %d bytes", len(got))
+		}
+	})
+
 	t.Run("Bookmarks", func(t *testing.T) {
 		SaveBookmarks("bk1", []any{map[string]any{"page": json.Number("3")}})
 		if got := GetBookmarks("bk1").([]any); len(got) != 1 {
