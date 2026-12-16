@@ -223,17 +223,23 @@ func mappedDramaEpisodes() map[string]DramaMeta {
 	return out
 }
 
+// DramaSeriesID 返回一集已知的归属短剧，供新缓存按剧分目录。
+func DramaSeriesID(videoID string) string {
+	videoID = strings.TrimSpace(videoID)
+	if !validDramaFileID(videoID) {
+		return ""
+	}
+	meta, ok := mappedDramaEpisodes()[videoID]
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(meta.SeriesID)
+}
+
 func catalogDramaEpisodes() map[string]DramaMeta {
 	out := map[string]DramaMeta{}
-	entries, err := os.ReadDir(catalogDir())
-	if err != nil {
-		return out
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
-			continue
-		}
-		text, err := os.ReadFile(filepath.Join(catalogDir(), entry.Name()))
+	for _, catalog := range CatalogFiles() {
+		text, err := os.ReadFile(catalog.Path)
 		if err != nil {
 			continue
 		}
@@ -241,7 +247,7 @@ func catalogDramaEpisodes() map[string]DramaMeta {
 		if err := json.Unmarshal(text, &snapshot); err != nil {
 			continue
 		}
-		fallbackID := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		fallbackID := catalog.BookID
 		seriesID, ok := catalogDramaSeries(snapshot.Book, snapshot.Chapters, fallbackID)
 		if !ok {
 			continue
@@ -340,30 +346,32 @@ func DramaList() []DramaItem {
 	}
 	bySeries := map[string]*aggregate{}
 
-	entries, err := os.ReadDir(dramaDir())
-	if err != nil {
-		return []DramaItem{}
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+	_ = filepath.WalkDir(dramaDir(), func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return nil
 		}
 		name := entry.Name()
 		lower := strings.ToLower(name)
 		if !strings.HasSuffix(lower, ".mp4") || strings.HasSuffix(lower, ".part.mp4") {
-			continue
+			return nil
 		}
 		videoID := strings.TrimSuffix(name, filepath.Ext(name))
 		if !validDramaFileID(videoID) {
-			continue
+			return nil
 		}
 		meta, ok := mappings[videoID]
 		if !ok || meta.SeriesID == "" {
-			continue
+			parentDir := filepath.Dir(path)
+			parent := filepath.Base(parentDir)
+			if parentDir != filepath.Clean(dramaDir()) && parent != "_items" && validDramaFileID(parent) {
+				meta = DramaMeta{SeriesID: parent}
+			} else {
+				return nil
+			}
 		}
 		info, err := entry.Info()
 		if err != nil || info.Size() <= 0 {
-			continue
+			return nil
 		}
 		item := bySeries[meta.SeriesID]
 		if item == nil {
@@ -384,7 +392,8 @@ func DramaList() []DramaItem {
 		if updated := info.ModTime().UnixMilli(); updated > item.updatedAt {
 			item.updatedAt = updated
 		}
-	}
+		return nil
+	})
 
 	out := make([]DramaItem, 0, len(bySeries))
 	for seriesID, item := range bySeries {
@@ -420,6 +429,9 @@ func removeDramaSeries(seriesID string) (bool, error) {
 	if seriesID == "" {
 		return false, nil
 	}
+	if !validDramaFileID(seriesID) {
+		return false, errors.New("seriesId 不合法")
+	}
 	mapped := mappedDramaEpisodes()
 	videoIDs := make([]string, 0)
 	for videoID, meta := range mapped {
@@ -428,7 +440,7 @@ func removeDramaSeries(seriesID string) (bool, error) {
 		}
 	}
 	if len(videoIDs) == 0 {
-		return false, nil
+		return false, removeDramaSeriesDir(seriesID)
 	}
 
 	var firstErr error
@@ -436,11 +448,18 @@ func removeDramaSeries(seriesID string) (bool, error) {
 		for _, path := range []string{
 			filepath.Join(dramaDir(), videoID+".mp4"),
 			filepath.Join(dramaDir(), videoID+".part.mp4"),
+			filepath.Join(dramaDir(), "_items", videoID+".mp4"),
+			filepath.Join(dramaDir(), "_items", videoID+".part.mp4"),
+			filepath.Join(dramaDir(), seriesID, videoID+".mp4"),
+			filepath.Join(dramaDir(), seriesID, videoID+".part.mp4"),
 		} {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
 				firstErr = err
 			}
 		}
+	}
+	if err := removeDramaSeriesDir(seriesID); err != nil && firstErr == nil {
+		firstErr = err
 	}
 
 	dramaManifestMu.Lock()
@@ -459,4 +478,28 @@ func removeDramaSeries(seriesID string) (bool, error) {
 	}
 	dramaManifestMu.Unlock()
 	return true, firstErr
+}
+
+func removeDramaSeriesDir(seriesID string) error {
+	dir := filepath.Join(dramaDir(), seriesID)
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }

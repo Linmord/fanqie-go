@@ -208,6 +208,20 @@ func SaveSettings(settings any) any {
 	return settings
 }
 
+// GetAppState 客户端界面状态只存一份：下载任务、侧栏偏好、播放进度等不属于阅读器设置。
+func GetAppState() any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	return readJSON("app-state.json", map[string]any{})
+}
+
+func SaveAppState(state any) any {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	writeJSON("app-state.json", state)
+	return state
+}
+
 // GetBookmarks 书签只存本地：{ [bookId]: Bookmark[] }
 func GetBookmarks(bookID string) any {
 	storeMu.Lock()

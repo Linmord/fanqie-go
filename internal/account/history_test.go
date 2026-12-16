@@ -2,6 +2,7 @@ package account
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	"fanqie-go/internal/fcutil"
@@ -123,6 +124,89 @@ func TestBuildShelfItemAudiobookAndIllustratedNovel(t *testing.T) {
 	}
 	if _, ok := illustratedBook["comicLayout"]; ok {
 		t.Fatalf("图文读物不能带漫画排版：%#v", illustratedBook)
+	}
+}
+
+func TestBuildVideoHistoryItem(t *testing.T) {
+	raw := map[string]any{
+		"book_id_str":                  json.Number("714303354372669750"),
+		"vid":                          json.Number("730123456789012345"),
+		"vid_index":                    json.Number("7"),
+		"episode_cnt":                  json.Number("80"),
+		"current_play_position":        json.Number("123456"),
+		"player_accumulate_total_time": json.Number("9999999"),
+		"duration":                     json.Number("7200000"),
+		"read_timestamp_ms":            json.Number("1797000000000"),
+		"book_name":                    "穿越大唐成了太上皇",
+		"thumb_url":                    "https://p6-novel.byteimg.com/novel-pic/abc~tplv-x.image",
+	}
+	got, ok := buildVideoHistoryItem(raw)
+	if !ok {
+		t.Fatal("短剧历史条目被丢弃")
+	}
+	if got["lastReadChapterId"] != "730123456789012345" {
+		t.Fatalf("lastReadChapterId = %v", got["lastReadChapterId"])
+	}
+	if got["lastReadChapterTitle"] != "第7集" {
+		t.Fatalf("lastReadChapterTitle = %v", got["lastReadChapterTitle"])
+	}
+	if got["videoIndex"] != json.Number("7") || got["videoPositionMs"] != json.Number("123456") {
+		t.Fatalf("视频进度字段不符：%#v", got)
+	}
+	if got["videoDurationMs"] != json.Number("7200000") || got["videoCumulativeMs"] != json.Number("9999999") {
+		t.Fatalf("视频时长字段不符：%#v", got)
+	}
+	if progress, _ := got["progress"].(float64); math.Abs(progress-7.0/80.0) > 1e-9 {
+		t.Fatalf("progress = %v", got["progress"])
+	}
+	book, _ := got["book"].(map[string]any)
+	if book["drama"] != true || book["seriesId"] != "714303354372669750" {
+		t.Fatalf("book = %#v", book)
+	}
+	if book["episodeCount"] != json.Number("80") {
+		t.Fatalf("episodeCount = %v", book["episodeCount"])
+	}
+	if got["updatedAt"] != iso(1797000000000) {
+		t.Fatalf("updatedAt = %v", got["updatedAt"])
+	}
+}
+
+// 两个上报体的数字字段必须是 json.Number；一旦落成字符串，服务端返回 100103。
+func TestVideoProgressBodiesUseNumbers(t *testing.T) {
+	up := videoProgressUploadBody("714303354372669750", "730123456789012345", 7, 123456, 9999999, 1797000000000)
+	if up["write_mode"] != json.Number("1") {
+		t.Fatalf("write_mode = %#v", up["write_mode"])
+	}
+	books, _ := up["books"].([]any)
+	if len(books) != 1 {
+		t.Fatalf("books = %#v", up["books"])
+	}
+	row, _ := books[0].(map[string]any)
+	for _, key := range []string{
+		"book_type", "read_timestamp_ms", "current_play_time",
+		"player_cumulative_total_duration", "vid_index",
+	} {
+		if _, ok := row[key].(json.Number); !ok {
+			t.Errorf("upload %s 不是 json.Number：%#v", key, row[key])
+		}
+	}
+	if row["book_id"] != "714303354372669750" || row["item_id"] != "730123456789012345" {
+		t.Errorf("upload id 字段不符：%#v", row)
+	}
+
+	hist := videoHistoryUpdateBody(714303354372669750, 730123456789012345, 7, 123456, 9999999, 7200000, 80, 1797000000000)
+	datas, _ := hist["update_datas"].([]any)
+	if len(datas) != 1 {
+		t.Fatalf("update_datas = %#v", hist["update_datas"])
+	}
+	histRow, _ := datas[0].(map[string]any)
+	for _, key := range []string{
+		"book_id", "book_type", "read_timestamp_ms", "current_play_position",
+		"player_accumulate_total_time", "vid_index", "vid", "episode_cnt", "duration",
+	} {
+		if _, ok := histRow[key].(json.Number); !ok {
+			t.Errorf("history %s 不是 json.Number：%#v", key, histRow[key])
+		}
 	}
 }
 

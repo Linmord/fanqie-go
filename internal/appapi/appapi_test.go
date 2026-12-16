@@ -326,13 +326,52 @@ func TestMatchNarrationChapter(t *testing.T) {
 		{id: "a2", title: "002 开端的终结（二）", index: 2},
 		{id: "a3", title: "003 王都", index: 3},
 	}
-	body := narrationChapter{id: "b4", title: "第一章 开端的终结", index: 4}
+	body := narrationChapter{id: "b4", title: "第一章 开端的终结（一）", index: 4}
 	got, ok := matchNarrationChapter(body, []narrationChapter{body}, audio)
 	if !ok || got.id != "a1" {
 		t.Fatalf("正文第一章应匹配有声第一段：%#v %v", got, ok)
 	}
+	// 正文没写（一）/（二）时，有声侧两段都叫「开端的终结」，候选不唯一，
+	// 必须判为不支持而不是挑第一段。
+	ambiguous := narrationChapter{id: "b4x", title: "第一章 开端的终结", index: 4}
+	if _, ok := matchNarrationChapter(ambiguous, []narrationChapter{ambiguous}, audio); ok {
+		t.Fatal("候选不唯一时不应建立映射")
+	}
 	got, ok = matchNarrationChapter(narrationChapter{id: "b5", title: "第二章 王都"}, []narrationChapter{body}, audio)
 	if !ok || got.id != "a3" {
 		t.Fatalf("正文第二章应匹配王都：%#v %v", got, ok)
+	}
+}
+
+func TestMatchNarrationChapterRejectsDuplicateAudio(t *testing.T) {
+	bodyAll := []narrationChapter{
+		{id: "b1", title: "第1章 开端", index: 0},
+		{id: "b2", title: "第2章 开端", index: 1},
+	}
+	audio := []narrationChapter{{id: "a1", title: "001 开端", index: 0}}
+	if _, ok := matchNarrationChapter(bodyAll[0], bodyAll, audio); !ok {
+		t.Fatal("第一章应正常映射")
+	}
+	if _, ok := matchNarrationChapter(bodyAll[1], bodyAll, audio); ok {
+		t.Fatal("同一集主播音频不应被第二章重复占用")
+	}
+}
+
+func TestMatchNarrationChapterNoFuzzyFallback(t *testing.T) {
+	bodyAll := []narrationChapter{
+		{id: "b1", title: "第1章 每天一万潜能点", index: 0},
+		{id: "b2", title: "第2章 实验小队", index: 1},
+		{id: "b3", title: "第3章 大专生你当特种兵来训？", index: 2},
+	}
+	audio := []narrationChapter{
+		{id: "a1", title: "001 每天一万潜能点", index: 0},
+		{id: "a2", title: "002 大专生你当特种兵来训", index: 1},
+	}
+	if _, ok := matchNarrationChapter(bodyAll[1], bodyAll, audio); ok {
+		t.Fatal("标题没有对应关系的章节不应按位置比例兜底")
+	}
+	got, ok := matchNarrationChapter(bodyAll[2], bodyAll, audio)
+	if !ok || got.id != "a2" {
+		t.Fatalf("第三章应精确匹配第二集：%#v %v", got, ok)
 	}
 }

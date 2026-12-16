@@ -146,6 +146,30 @@ func TestStore(t *testing.T) {
 		}
 	})
 
+	t.Run("AppState", func(t *testing.T) {
+		if got := GetAppState().(map[string]any); len(got) != 0 {
+			t.Fatalf("缺失 app-state 应返回空对象, got %v", got)
+		}
+		state := map[string]any{
+			"sidebarTabLimit": json.Number("6"),
+			"dramaProgress": map[string]any{
+				"series-1": map[string]any{"index": json.Number("3")},
+			},
+		}
+		SaveAppState(state)
+		got := GetAppState().(map[string]any)
+		if fcutil.StrOf(got["sidebarTabLimit"]) != "6" {
+			t.Fatalf("app-state 读回不符: %v", got)
+		}
+		if _, err := os.Stat(filepath.Join(fcutil.ConfigDir(), "app-state.json")); err != nil {
+			t.Fatalf("app-state.json 未落盘: %v", err)
+		}
+		SaveSettings(map[string]any{"fontSize": json.Number("22")})
+		if got := GetAppState().(map[string]any); fcutil.StrOf(got["sidebarTabLimit"]) != "6" {
+			t.Fatalf("保存 settings 不应冲掉 app-state: %v", got)
+		}
+	})
+
 	t.Run("Bookmarks", func(t *testing.T) {
 		SaveBookmarks("bk1", []any{map[string]any{"page": json.Number("3")}})
 		if got := GetBookmarks("bk1").([]any); len(got) != 1 {

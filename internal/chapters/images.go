@@ -5,7 +5,7 @@ package chapters
 // 为什么按 md5 而不是按书/章存：同一张图在多个章节、甚至多本书里会重复出现
 // （漫画的分镜复用），按内容寻址天然去重，离线下载也只下一次。
 //
-// 目录：<root>/offline/images/<md5>.img
+// 目录：<root>/offline/images/<md5前两位>/<md5>.img；旧版平铺继续兼容。
 // 不挂在章节缓存下，是因为章节缓存会被 Prune 按 2000 章上限淘汰，
 // 而图片属于离线下载资产，由离线模块自己管。
 
@@ -27,12 +27,46 @@ import (
 // ImageDir 图片缓存目录
 func ImageDir() string { return filepath.Join(fcutil.OfflineDir(), "images") }
 
-// ImageFile 单张图片的落盘路径
-func ImageFile(md5 string) string {
-	if md5 == "" {
+func safeImageID(md5 string) bool {
+	return md5 != "" && md5 != "." && md5 != ".." && filepath.Base(md5) == md5 && !strings.ContainsRune(md5, 0)
+}
+
+func shardedImagePath(md5, ext string) string {
+	if !safeImageID(md5) {
 		return ""
 	}
-	return filepath.Join(ImageDir(), md5+".img")
+	if len(md5) >= 2 {
+		return filepath.Join(ImageDir(), md5[:2], md5+ext)
+	}
+	return filepath.Join(ImageDir(), md5+ext)
+}
+
+func existingOrPreferredImagePath(md5, ext string) string {
+	preferred := shardedImagePath(md5, ext)
+	if preferred == "" {
+		return ""
+	}
+	if _, err := os.Stat(preferred); err == nil {
+		return preferred
+	}
+	legacy := filepath.Join(ImageDir(), md5+ext)
+	if _, err := os.Stat(legacy); err == nil {
+		return legacy
+	}
+	return preferred
+}
+
+// ImageFile 单张图片的落盘路径；已有旧平铺文件时继续使用旧路径。
+func ImageFile(md5 string) string {
+	return existingOrPreferredImagePath(md5, ".img")
+}
+
+// ImageFiles 返回同一 MD5 可能存在的新旧图片路径，删除时全部覆盖。
+func ImageFiles(md5 string) []string {
+	if !safeImageID(md5) {
+		return nil
+	}
+	return []string{shardedImagePath(md5, ".img"), filepath.Join(ImageDir(), md5+".img")}
 }
 
 // ImageLocal 这张图是否已经在本地，且是能直接显示的明文图片。
@@ -74,7 +108,7 @@ func SaveImage(md5 string, body []byte) error {
 	if ImageLocal(md5) {
 		return nil
 	}
-	if err := os.MkdirAll(ImageDir(), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
 	tmp := p + ".part"
@@ -96,12 +130,17 @@ type ImageSource struct {
 	EncryptKey string `json:"encryptKey"`
 }
 
-// SourceFile 侧车路径
+// SourceFile 侧车路径，与图片一样按 MD5 前两位分桶并兼容旧平铺。
 func SourceFile(md5 string) string {
-	if md5 == "" {
-		return ""
+	return existingOrPreferredImagePath(md5, ".meta")
+}
+
+// SourceFiles 返回同一 MD5 可能存在的新旧侧车路径。
+func SourceFiles(md5 string) []string {
+	if !safeImageID(md5) {
+		return nil
 	}
-	return filepath.Join(ImageDir(), md5+".meta")
+	return []string{shardedImagePath(md5, ".meta"), filepath.Join(ImageDir(), md5+".meta")}
 }
 
 // SaveImageSource 记下取图信息（best-effort，失败不影响看章节）
@@ -113,7 +152,7 @@ func SaveImageSource(md5 string, src ImageSource) error {
 	if src.URL == "" && src.OriginURL == "" {
 		return errors.New("没有可用地址")
 	}
-	if err := os.MkdirAll(ImageDir(), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
 	b, err := json.Marshal(src)

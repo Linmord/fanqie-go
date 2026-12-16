@@ -1,6 +1,6 @@
 // Package offline 离线下载：把整本书的正文批量取回、落进章节缓存盘，之后断网也能读。
 //
-// 索引落在 <root>/offline/<bookId>.json，正文仍走 chapters 的磁盘缓存
+// 索引落在 <root>/offline/<bookId>/index.json，旧版平铺索引继续兼容；正文走 chapters 的磁盘缓存
 // （<root>/cache/chapters/<itemId>.json），所以在线阅读与离线阅读共用同一份文件，
 // 读的时候不必判断来源。索引只记「这本书有哪些章、下到哪了」。
 package offline
@@ -108,6 +108,10 @@ var (
 )
 
 func indexPath(bookID string) string {
+	return filepath.Join(fcutil.OfflineDir(), bookID, "index.json")
+}
+
+func legacyIndexPath(bookID string) string {
 	return filepath.Join(fcutil.OfflineDir(), bookID+".json")
 }
 
@@ -120,28 +124,32 @@ func ensureLoaded() {
 	if tasks == nil {
 		tasks = map[string]*task{}
 	}
-	entries, err := os.ReadDir(fcutil.OfflineDir())
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-			continue
-		}
-		text, err := os.ReadFile(filepath.Join(fcutil.OfflineDir(), e.Name()))
+	load := func(path string) {
+		text, err := os.ReadFile(path)
 		if err != nil {
-			continue
+			return
 		}
 		var rec record
 		if err := json.Unmarshal(text, &rec); err != nil || rec.BookID == "" {
-			continue
+			return
 		}
-		// 上次没下完就被关掉了：标成已中断，用户可以再点一次继续
 		if rec.State == StateDownloading {
 			rec.State = StateCanceled
 			rec.Error = "上次下载被中断"
 		}
 		tasks[rec.BookID] = &task{rec: rec, cancel: make(chan struct{})}
+	}
+	if entries, err := os.ReadDir(fcutil.OfflineDir()); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".json" {
+				load(filepath.Join(fcutil.OfflineDir(), entry.Name()))
+			}
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				load(filepath.Join(fcutil.OfflineDir(), entry.Name(), "index.json"))
+			}
+		}
 	}
 }
 
@@ -149,6 +157,9 @@ func ensureLoaded() {
 func loadRecord(bookID string) (record, error) {
 	var rec record
 	text, err := os.ReadFile(indexPath(bookID))
+	if err != nil {
+		text, err = os.ReadFile(legacyIndexPath(bookID))
+	}
 	if err != nil {
 		return rec, err
 	}
@@ -169,7 +180,7 @@ func save(t *task) {
 	t.rec = snapshot
 	t.mu.Unlock()
 
-	dir := fcutil.OfflineDir()
+	dir := filepath.Dir(indexPath(snapshot.BookID))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
@@ -684,6 +695,24 @@ func Remove(bookID string) error {
 	if err := os.Remove(indexPath(bookID)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if err := os.Remove(legacyIndexPath(bookID)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(filepath.Dir(indexPath(bookID)))
+	if err := os.Remove(catalogPath(bookID)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(legacyCatalogPath(bookID)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(CoverFile(bookID)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(legacyCoverPath(bookID)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = os.Remove(catalogDir())
+	_ = os.Remove(coverDir())
 	return dramaErr
 }
 

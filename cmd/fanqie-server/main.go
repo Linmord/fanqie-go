@@ -139,10 +139,16 @@ func newGateway() *gateway {
 	for name, fn := range nativeMethods(svc) {
 		g.methods[name] = fn
 	}
+	for name, fn := range appStateHandlers() {
+		g.methods[name] = fn
+	}
 	// 设置页：数据目录 / 缓存占用 / 外部组件
 	g.methods["appPaths"] = g.mGetAppPaths
 	g.methods["cacheStats"] = g.mCacheStats
 	g.methods["clearCache"] = g.mClearCache
+	g.methods["cacheResources"] = g.mCacheResources
+	g.methods["clearCacheEntries"] = g.mClearCacheEntries
+	g.methods["migrateCacheLayout"] = g.mMigrateCacheLayout
 	g.methods["setDataDir"] = g.mSetDataDir
 	g.methods["setFFmpeg"] = g.mSetFFmpeg
 	g.methods["getExternal"] = func(p map[string]any) (any, error) { return getExternalConfig(), nil }
@@ -176,6 +182,7 @@ type response struct {
 
 type errInfo struct {
 	Message string `json:"message"`
+	Code    string `json:"code,omitempty"`
 }
 
 type event struct {
@@ -213,6 +220,9 @@ func main() {
 	}
 	fcutil.InitRoot(root)
 	migrateLegacyConfig(root)
+	if err := fcutil.MigrateLayout(); err != nil {
+		fmt.Fprintf(os.Stderr, "整理缓存目录时部分文件未完成：%v\n", err)
+	}
 
 	// 离线下载的章节不能被缓存淘汰清掉，先把保护名单接上再清理一次旧缓存
 	chapters.SetProtectFn(offline.ProtectedIDs)
@@ -584,7 +594,7 @@ func (g *gateway) dispatch(ctx context.Context, raw []byte, send func(any) error
 	}
 	res, err := fn(req.Params)
 	if err != nil {
-		if err := send(response{ID: req.ID, OK: false, Error: &errInfo{Message: err.Error()}}); err != nil {
+		if err := send(response{ID: req.ID, OK: false, Error: &errInfo{Message: err.Error(), Code: service.ErrorCode(err)}}); err != nil {
 			fmt.Fprintf(os.Stderr, "发送执行出错响应失败: %v\n", err)
 		}
 		return

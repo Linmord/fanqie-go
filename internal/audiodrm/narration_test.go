@@ -3,6 +3,7 @@ package audiodrm
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"fanqie-go/internal/fcutil"
@@ -10,10 +11,10 @@ import (
 
 func TestNarrationCachePersistsAndRequiresAudioFile(t *testing.T) {
 	fcutil.SetRoot(t.TempDir())
-	if err := os.MkdirAll(Dir(), 0o755); err != nil {
+	audioPath := PathOf("audio-1", "0")
+	if err := os.MkdirAll(filepath.Dir(audioPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	audioPath := PathOf("audio-1", "0")
 	if err := os.WriteFile(audioPath, bytes.Repeat([]byte{1}, audioMinBytes), 0o644); err != nil {
 		t.Fatal(err)
 	}

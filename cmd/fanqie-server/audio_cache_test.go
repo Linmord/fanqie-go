@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"fanqie-go/internal/audiodrm"
@@ -60,7 +61,8 @@ func TestReadAudioCacheQueryAllowsNarratorTone(t *testing.T) {
 
 func TestAudioCacheStatsKeepsChapterIDsForTTSTone(t *testing.T) {
 	isolateSettingsDirs(t)
-	if err := os.MkdirAll(audiodrm.Dir(), 0o755); err != nil {
+	// 成品按 <章节>/<章节>-<音色>.v2.ogg 落盘，测试要连这一层一起建
+	if err := os.MkdirAll(filepath.Dir(audiodrm.PathOf("chapter-1", "97")), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(
@@ -90,7 +92,7 @@ func TestAudioCacheStatsKeepsChapterIDsForTTSTone(t *testing.T) {
 
 func TestAudioCacheNarratorUsesPersistentMapping(t *testing.T) {
 	isolateSettingsDirs(t)
-	if err := os.MkdirAll(audiodrm.Dir(), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(audiodrm.PathOf("audio-1", "0")), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(
@@ -128,5 +130,36 @@ func TestAudioCacheNarratorUsesPersistentMapping(t *testing.T) {
 	}
 	if cleared.(map[string]any)["removed"] != 1 {
 		t.Fatalf("主播音频未清理：%#v", cleared)
+	}
+}
+
+func TestAudioCacheStatsDirectEpisodeIDsBypassChapterMapping(t *testing.T) {
+	isolateSettingsDirs(t)
+	if err := os.MkdirAll(filepath.Dir(audiodrm.PathOf("episode-1", "0")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		audiodrm.PathOf("episode-1", "0"), bytes.Repeat([]byte{1}, 1<<20), 0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	value, err := audioCacheStats(service.New(), map[string]any{
+		"bookId":     "book-1",
+		"chapterIds": []any{"episode-1", "episode-2"},
+		"toneId":     "abook:9001",
+		"scope":      "episodes",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := value.(map[string]any)
+	if stats["cached"] != 1 || stats["total"] != 2 {
+		t.Fatalf("分集直查统计不对：%#v", stats)
+	}
+	items := stats["items"].([]map[string]any)
+	if items[0]["chapterId"] != "episode-1" || items[0]["exists"] != true ||
+		items[1]["chapterId"] != "episode-2" || items[1]["exists"] != false {
+		t.Fatalf("分集直查结果不对：%#v", items)
 	}
 }

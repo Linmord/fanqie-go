@@ -3,6 +3,7 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -27,6 +28,12 @@ import (
 // Service 持有可复用的客户端实例（appapi 内部有节流与设备状态，必须复用同一份）。
 type Service struct {
 	api *appapi.AppApi
+	// narrationAPI 仅用于替换真人主播响应来源；生产环境始终为 nil。
+	narrationAPI audioNarrationProvider
+	audioInfoAPI audioPlayInfoProvider
+	prepareAudio func(itemID, toneID, srcURL, key string, logf func(string, ...any)) (string, error)
+	audioPrepMu  sync.Mutex
+	audioPreps   map[string]*audioPrepCall
 	// detailCache 缓存详情结果：书架/历史一次要对几十本书补详情，
 	// 每次都打 App 接口会撞上 6 秒节流，一本就要等好几秒。
 	detailMu    sync.Mutex
@@ -40,6 +47,20 @@ type Service struct {
 	dramaEnrichMu      sync.Mutex
 	dramaEnrichTried   map[string]bool
 	dramaEnrichPending int
+}
+
+type audioNarrationProvider interface {
+	AudioNarration(bookID, itemID, abookID string) (any, error)
+}
+
+type audioPlayInfoProvider interface {
+	AudioPlayInfo(itemID, toneID string) (any, error)
+}
+
+type audioPrepCall struct {
+	wg   sync.WaitGroup
+	path string
+	err  error
 }
 
 // 详情缓存有效期：书名封面这类信息变动很慢，10 分钟足够，
@@ -652,7 +673,55 @@ func (s *Service) videoShelfItems() ([]any, error) {
 			"updatedAt":            stamp,
 		})
 	}
+	// 收藏时间不是观看时间：用短剧观看历史把进度、当前集和最近观看时间覆盖上去。
+	if watch, werr := account.GetVideoWatchHistory(); werr == nil {
+		applyVideoWatchProgress(out, watch)
+	}
 	return out, nil
+}
+
+// applyVideoWatchProgress 把短剧观看历史按 seriesId 覆盖到视频书架条目上。
+// 书架条目自己的标题/封面/简介更完整，只合并观看进度相关字段。
+func applyVideoWatchProgress(items, watch []any) {
+	byID := make(map[string]any, len(watch))
+	for _, it := range watch {
+		if b, ok := itemBook(it); ok {
+			byID[fcutil.StrOf(b["id"])] = it
+		}
+	}
+	for _, it := range items {
+		b, ok := itemBook(it)
+		if !ok {
+			continue
+		}
+		id := fcutil.StrOf(b["seriesId"])
+		if id == "" {
+			id = fcutil.StrOf(b["id"])
+		}
+		w, ok := byID[id].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{
+			"lastReadChapterId", "lastReadChapterTitle", "progress",
+			"videoIndex", "videoPositionMs", "videoDurationMs", "videoCumulativeMs",
+		} {
+			if v, ok := w[key]; ok {
+				it.(map[string]any)[key] = v
+			}
+		}
+		if wb, ok := w["book"].(map[string]any); ok {
+			if v := fcutil.StrOf(wb["vid"]); v != "" {
+				b["vid"] = v
+			}
+			if fcutil.Num(b["episodeCount"]) <= 0 && fcutil.Num(wb["episodeCount"]) > 0 {
+				b["episodeCount"] = wb["episodeCount"]
+			}
+		}
+		if stamp := fcutil.StrOf(w["updatedAt"]); stamp > fcutil.StrOf(it.(map[string]any)["updatedAt"]) {
+			it.(map[string]any)["updatedAt"] = stamp
+		}
+	}
 }
 
 // AddVideoToShelf 收藏短剧到视频书架（不能走小说书架的 add）。
@@ -1097,16 +1166,78 @@ func (s *Service) DramaReplyFeed(commentID, groupID string, count int, cursor st
 }
 
 // DramaTimePoint 取剧集与原著章节的映射。
-func (s *Service) DramaTimePoint(bookID string) (any, error) {
+func (s *Service) DramaTimePoint(bookID string, videoSeriesID ...string) (any, error) {
 	id := strings.TrimSpace(bookID)
 	if id == "" {
 		return nil, errors.New("book_id 不能为空")
 	}
-	raw, err := s.api.VideoTimePoint(id, account.GetCookieHeader())
+	cookie := account.GetCookieHeader()
+	raw, err := s.api.VideoTimePoint(id, cookie)
 	if err != nil {
 		return nil, fmt.Errorf("取剧集原著映射失败: %w", err)
 	}
+	// 原著查询负责“其他改编剧”封面；当前剧 series id + req_type=4 才拿得到
+	// 它自己的逐集章节。两份合并，避免拿别的改编剧的 video_id 做无效匹配。
+	seriesID := ""
+	if len(videoSeriesID) > 0 {
+		seriesID = strings.TrimSpace(videoSeriesID[0])
+	}
+	if seriesID != "" {
+		if seriesRaw, seriesErr := s.api.SeriesVideoTimePoint(seriesID, cookie); seriesErr == nil {
+			raw = mergeDramaTimePointRaw(raw, seriesRaw)
+		}
+	}
 	return decodeRawJSON(raw), nil
+}
+
+// mergeDramaTimePointRaw 把当前剧的 VideoToNovelMap 合进原著响应。
+// 接口外层可能是 {code,data:{...}}，也可能直接是 data，两种都保留。
+func mergeDramaTimePointRaw(baseRaw, extraRaw string) string {
+	baseValue, baseErr := fcutil.DecodeJSON([]byte(baseRaw))
+	extraValue, extraErr := fcutil.DecodeJSON([]byte(extraRaw))
+	if baseErr != nil || extraErr != nil {
+		return baseRaw
+	}
+	base := dramaTimePointData(baseValue)
+	extra := dramaTimePointData(extraValue)
+	if base == nil || extra == nil {
+		return baseRaw
+	}
+	merged := false
+	for _, key := range []string{"VideoToNovelMap", "video_to_novel_map", "TtvVideoToNovelMap", "ttv_video_to_novel_map"} {
+		source, _ := extra[key].(map[string]any)
+		if len(source) == 0 {
+			continue
+		}
+		target, _ := base[key].(map[string]any)
+		if target == nil {
+			target = map[string]any{}
+			base[key] = target
+		}
+		for videoID, entries := range source {
+			target[videoID] = entries
+			merged = true
+		}
+	}
+	if !merged {
+		return baseRaw
+	}
+	encoded, err := json.Marshal(baseValue)
+	if err != nil {
+		return baseRaw
+	}
+	return string(encoded)
+}
+
+func dramaTimePointData(value any) map[string]any {
+	root, ok := value.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if data, ok := root["data"].(map[string]any); ok {
+		return data
+	}
+	return root
 }
 
 // DramaEmoticon 取 App 侧表情包。
@@ -1278,17 +1409,42 @@ func (s *Service) PrepareDramaVideoWithProgress(videoID string, progress dramavi
 		}
 		return p, nil
 	}
-	src, err := webapi.GetDramaSource(s.api, videoID, account.GetCookieHeader())
-	if err != nil {
-		return "", fmt.Errorf("取播放地址失败: %w", err)
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			if p, ok := s.CachedDramaVideo(videoID); ok {
+				if progress != nil {
+					progress("done", 100)
+				}
+				return p, nil
+			}
+			log.Printf("短剧 %s：第 %d 次尝试失败（%v），重新取播放地址后重试", videoID, attempt-1, lastErr)
+			if progress != nil {
+				progress("downloading", 1)
+			}
+			time.Sleep(time.Duration(attempt-1) * 1500 * time.Millisecond)
+		}
+		src, err := webapi.GetDramaSource(s.api, videoID, account.GetCookieHeader())
+		if err != nil {
+			lastErr = fmt.Errorf("取播放地址失败: %w", err)
+			continue
+		}
+		p, err := dramavid.PrepareWithProgress(dramaCacheDir(), dramavid.Source{
+			VideoID:  src.VideoID,
+			SeriesID: offline.DramaSeriesID(videoID),
+			URL:      src.URL,
+			SpadeA:   src.SpadeA,
+			Codec:    src.Codec,
+			Duration: src.Duration,
+		}, log.Printf, progress)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return p, nil
 	}
-	return dramavid.PrepareWithProgress(dramaCacheDir(), dramavid.Source{
-		VideoID:  src.VideoID,
-		URL:      src.URL,
-		SpadeA:   src.SpadeA,
-		Codec:    src.Codec,
-		Duration: src.Duration,
-	}, log.Printf, progress)
+	return "", fmt.Errorf("短剧 %s 共尝试 %d 次仍失败: %w", videoID, maxAttempts, lastErr)
 }
 
 type dramaDownloadState struct {
@@ -1614,6 +1770,7 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 			"cached":    true,
 		}, nil
 	}
+	audiodrm.ClearError(id, tone)
 	v, err := s.api.AudioPlayInfo(strings.TrimSpace(itemID), strings.TrimSpace(toneID))
 	if err != nil {
 		audiodrm.Log("音频 %s/%s 取地址失败：%v", strings.TrimSpace(itemID), strings.TrimSpace(toneID), err)
@@ -1621,7 +1778,7 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	}
 	m, _ := v.(map[string]any)
 	if m != nil {
-		attachAudioProxy(m, strings.TrimSpace(itemID), strings.TrimSpace(toneID))
+		s.attachAudioProxy(m, strings.TrimSpace(itemID), strings.TrimSpace(toneID))
 	}
 	return v, nil
 }
@@ -1630,14 +1787,37 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 // 音频 CDN 挑 TLS 指纹，而且 mdat 是 CENC 密文，浏览器拿到也播不了；
 // 代理那边负责下载、解密、转 AAC。
 func attachAudioProxy(m map[string]any, itemID, toneID string) {
-	if m == nil || itemID == "" || toneID == "" {
+	attachAudioProxyWithPreheat(m, itemID, toneID, true)
+}
+
+func (s *Service) attachAudioProxy(m map[string]any, itemID, toneID string) {
+	s.attachAudioProxyWithPreheat(m, itemID, toneID, true)
+}
+
+func (s *Service) attachAudioProxyWithPreheat(m map[string]any, itemID, toneID string, preheat bool) {
+	canPreheat := preheat && fcutil.StrOf(m["url"]) != "" && fcutil.StrOf(m["encryptionKey"]) != ""
+	attachAudioProxyWithPreheat(m, itemID, toneID, false)
+	if canPreheat && strings.TrimSpace(itemID) != "" && strings.TrimSpace(toneID) != "" {
+		go func() {
+			if _, perr := s.PrepareAudio(itemID, toneID); perr != nil {
+				log.Printf("音频预热 %s/%s 失败：%v", itemID, toneID, perr)
+			}
+		}()
+	}
+}
+
+func attachAudioProxyWithPreheat(m map[string]any, itemID, toneID string, preheat bool) {
+	if m == nil {
+		return
+	}
+	key, _ := m["encryptionKey"].(string)
+	delete(m, "encryptionKey")
+	if itemID == "" || toneID == "" {
 		return
 	}
 	m["proxyUrl"] = "/audio/" + itemID + "?tone=" + toneID + "&v=" + audioProxyVersion
-	key, _ := m["encryptionKey"].(string)
-	delete(m, "encryptionKey")
 	// 前端拿到地址马上就要播，先转好，请求过来时多半直接命中成品
-	if src, _ := m["url"].(string); src != "" && key != "" {
+	if src, _ := m["url"].(string); preheat && src != "" && key != "" {
 		go func() {
 			if _, perr := audiodrm.Prepare(itemID, toneID, src, key, log.Printf); perr != nil {
 				log.Printf("音频预热 %s/%s 失败：%v", itemID, toneID, perr)
@@ -1658,19 +1838,82 @@ func (s *Service) PrepareAudio(itemID, toneID string) (string, error) {
 	if p, ok := audiodrm.Cached(id, tone); ok {
 		return p, nil
 	}
-	v, err := s.api.AudioPlayInfo(id, tone)
-	if err != nil {
-		audiodrm.Log("音频 %s/%s 取地址失败：%v", id, tone, err)
-		return "", fmt.Errorf("取音频地址失败: %w", err)
+	key := id + "/" + tone
+	s.audioPrepMu.Lock()
+	if call, ok := s.audioPreps[key]; ok {
+		s.audioPrepMu.Unlock()
+		call.wg.Wait()
+		return call.path, call.err
 	}
-	m, _ := v.(map[string]any)
-	src, _ := m["url"].(string)
-	key, _ := m["encryptionKey"].(string)
-	if src == "" {
-		audiodrm.Log("音频 %s/%s 无可用地址", id, tone)
-		return "", errors.New("这一章没有音频地址")
+	call := &audioPrepCall{}
+	call.wg.Add(1)
+	if s.audioPreps == nil {
+		s.audioPreps = map[string]*audioPrepCall{}
 	}
-	return audiodrm.Prepare(id, tone, src, key, log.Printf)
+	s.audioPreps[key] = call
+	s.audioPrepMu.Unlock()
+
+	call.path, call.err = s.prepareAudioOnce(id, tone)
+
+	s.audioPrepMu.Lock()
+	delete(s.audioPreps, key)
+	s.audioPrepMu.Unlock()
+	call.wg.Done()
+	return call.path, call.err
+}
+
+func (s *Service) prepareAudioOnce(id, tone string) (string, error) {
+	prepare := audiodrm.Prepare
+	if s.prepareAudio != nil {
+		prepare = s.prepareAudio
+	}
+	var lastErr error
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		audiodrm.ClearError(id, tone)
+		audiodrm.ReportProgress(id, tone, "retry", 0, 0, 0)
+		var provider audioPlayInfoProvider = s.api
+		if s.audioInfoAPI != nil {
+			provider = s.audioInfoAPI
+		}
+		v, err := provider.AudioPlayInfo(id, tone)
+		if err != nil {
+			audiodrm.Log("音频 %s/%s 第 %d 次取地址失败：%v", id, tone, attempt+1, err)
+			lastErr = fmt.Errorf("取音频地址失败: %w", err)
+			if attempt < maxAttempts-1 {
+				time.Sleep(time.Duration(attempt+1) * 1500 * time.Millisecond)
+			}
+			continue
+		}
+		m, _ := v.(map[string]any)
+		primary := fcutil.StrOf(m["url"])
+		backup := fcutil.StrOf(m["backupUrl"])
+		src := primary
+		if attempt%2 == 1 && backup != "" {
+			src = backup
+		}
+		if src == "" {
+			src = backup
+		}
+		key := fcutil.StrOf(m["encryptionKey"])
+		if src == "" {
+			lastErr = errors.New("这一章没有音频地址")
+			audiodrm.Log("音频 %s/%s 第 %d 次无可用地址", id, tone, attempt+1)
+			continue
+		}
+		path, err := prepare(id, tone, src, key, log.Printf)
+		if err == nil {
+			return path, nil
+		}
+		lastErr = err
+		audiodrm.Log("音频 %s/%s 第 %d 次准备失败：%v", id, tone, attempt+1, err)
+		if attempt < maxAttempts-1 {
+			// 让正在等待同一把回源锁的其他集先完成，避免连续重试持续撞击 CDN。
+			time.Sleep(time.Duration(attempt+1) * 1500 * time.Millisecond)
+		}
+	}
+	audiodrm.ReportProgress(id, tone, "error", 0, 0, -1)
+	return "", lastErr
 }
 
 // AudioTimeline 取逐段朗读时间轴：[{start, end, para}]，单位毫秒，para 对应段落的 idx。
@@ -1707,29 +1950,275 @@ func (s *Service) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	item := strings.TrimSpace(itemID)
 	abook := strings.TrimSpace(abookID)
 	if entry, ok := audiodrm.CachedNarration(book, item, abook); ok {
-		proxy := "/audio/" + entry.AudioItemID + "?tone=0&v=" + audioProxyVersion
-		return map[string]any{
-			"url":         proxy,
-			"backupUrl":   "",
-			"encrypted":   false,
-			"proxyUrl":    proxy,
-			"cached":      true,
-			"audioItemId": entry.AudioItemID,
-			"points":      entry.Points,
-		}, nil
+		if cached, complete := cachedNarrationInfo(entry); complete {
+			return cached, nil
+		}
 	}
-	v, err := s.api.AudioNarration(book, item, abook)
+	var provider audioNarrationProvider = s.api
+	if s.narrationAPI != nil {
+		provider = s.narrationAPI
+	}
+	v, err := provider.AudioNarration(book, item, abook)
 	if err != nil {
 		return nil, fmt.Errorf("取朗读音轨失败: %w", err)
 	}
 	m, _ := v.(map[string]any)
 	if m != nil {
-		if audioID, _ := m["audioItemId"].(string); audioID != "" {
-			attachAudioProxy(m, strings.TrimSpace(audioID), "0")
-			_ = audiodrm.RememberNarration(book, item, abook, audioID, m["points"])
+		segs, complete := normalizeNarrationSegments(m)
+		audioID := fcutil.StrOf(m["audioItemId"])
+		// 一章跨多集时每段都要走本地解密代理，否则前端拿到的是带 CENC 的 CDN 原链。
+		for _, raw := range segs {
+			seg := raw.(map[string]any)
+			// 多段只由顶层首集预热，避免一章跨多集时同时触发多路下载/转码。
+			s.attachAudioProxyWithPreheat(seg, fcutil.StrOf(seg["itemId"]), "0", false)
+		}
+		if !complete {
+			// 格式不完整时不缓存，但仍要清理上游可能放在每段里的密钥。
+			if rawSegments, _ := m["segments"].([]any); rawSegments != nil {
+				for _, raw := range rawSegments {
+					if seg, ok := raw.(map[string]any); ok {
+						s.attachAudioProxyWithPreheat(seg, fcutil.StrOf(seg["itemId"]), "0", false)
+					}
+				}
+			}
+		}
+		s.attachAudioProxy(m, audioID, "0")
+		if complete && audioID != "" {
+			rememberNarrationSnapshot(book, item, abook, audioID, m, segs)
 		}
 	}
 	return v, nil
+}
+
+const narrationCacheSchema = "fanqie-narration-segments-v1"
+
+// normalizeNarrationSegments 把单集旧响应和多集新响应统一成同一契约。
+// segments 内的 points 只含 para/start/end；allPoints 额外带 segment/audioItemId。
+func normalizeNarrationSegments(m map[string]any) ([]any, bool) {
+	return normalizeNarrationSegmentsWithOptions(m, false)
+}
+
+func normalizeNarrationSegmentsWithOptions(m map[string]any, requireMetadata bool) ([]any, bool) {
+	rawSegments, _ := m["segments"].([]any)
+	if len(rawSegments) == 0 {
+		audioID := fcutil.StrOf(m["audioItemId"])
+		if audioID == "" {
+			return nil, false
+		}
+		rawSegments = []any{map[string]any{
+			"itemId":        audioID,
+			"title":         m["title"],
+			"index":         m["index"],
+			"url":           m["url"],
+			"backupUrl":     m["backupUrl"],
+			"encrypted":     m["encrypted"],
+			"encryptionKey": m["encryptionKey"],
+			"duration":      m["duration"],
+			"points":        m["points"],
+		}}
+	}
+
+	segments := make([]any, 0, len(rawSegments))
+	allPoints := []any{}
+	for i, raw := range rawSegments {
+		seg, ok := raw.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		audioID := strings.TrimSpace(fcutil.StrOf(seg["itemId"]))
+		if audioID == "" {
+			return nil, false
+		}
+		rawPoints, hasPoints := seg["points"]
+		if requireMetadata && !hasPoints {
+			return nil, false
+		}
+		points, ok := normalizeNarrationPoints(rawPoints)
+		if !ok {
+			return nil, false
+		}
+		title := fcutil.StrOf(seg["title"])
+		if requireMetadata && strings.TrimSpace(title) == "" {
+			return nil, false
+		}
+		if title == "" && i == 0 {
+			title = fcutil.StrOf(m["title"])
+		}
+		indexValue := seg["index"]
+		if requireMetadata && indexValue == nil {
+			return nil, false
+		}
+		if indexValue == nil && i == 0 {
+			indexValue = m["index"]
+		}
+		indexNumber := fcutil.Num(indexValue)
+		if strings.TrimSpace(title) == "" {
+			title = fmt.Sprintf("第%d集", int(indexNumber)+1)
+		}
+		durationValue := seg["duration"]
+		if durationValue == nil && i == 0 {
+			durationValue = m["duration"]
+		}
+		seg["itemId"] = audioID
+		seg["title"] = title
+		seg["index"] = fcutil.NumJSON(indexNumber)
+		seg["duration"] = fcutil.NumJSON(fcutil.Num(durationValue))
+		seg["points"] = points
+		if _, ok := seg["url"]; !ok {
+			seg["url"] = ""
+		}
+		seg["backupUrl"] = fcutil.StrOf(seg["backupUrl"])
+		seg["encrypted"] = fcutil.Truthy(seg["encrypted"])
+
+		for _, rawPoint := range points {
+			point := rawPoint.(map[string]any)
+			enriched := make(map[string]any, len(point)+2)
+			for key, value := range point {
+				enriched[key] = value
+			}
+			enriched["segment"] = i
+			enriched["audioItemId"] = audioID
+			allPoints = append(allPoints, enriched)
+		}
+		segments = append(segments, seg)
+	}
+	if len(segments) == 0 {
+		return nil, false
+	}
+
+	first := segments[0].(map[string]any)
+	firstID := fcutil.StrOf(first["itemId"])
+	m["audioItemId"] = firstID
+	m["segments"] = segments
+	m["allPoints"] = allPoints
+	m["points"] = first["points"]
+	m["url"] = first["url"]
+	m["backupUrl"] = first["backupUrl"]
+	m["encrypted"] = first["encrypted"]
+	m["duration"] = first["duration"]
+	m["title"] = first["title"]
+	m["index"] = first["index"]
+	if key, ok := first["encryptionKey"]; ok {
+		m["encryptionKey"] = key
+	}
+	return segments, true
+}
+
+func normalizeNarrationPoints(raw any) ([]any, bool) {
+	if raw == nil {
+		return []any{}, true
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	points := make([]any, 0, len(list))
+	for _, value := range list {
+		point, ok := value.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		end := fcutil.Num(point["end"])
+		if end >= 9007199254740991 {
+			end = 9007199254740991
+		}
+		points = append(points, map[string]any{
+			"para":  fcutil.NumJSON(fcutil.Num(point["para"])),
+			"start": fcutil.NumJSON(fcutil.Num(point["start"])),
+			"end":   fcutil.NumJSON(end),
+		})
+	}
+	return points, true
+}
+
+func normalizeCachedNarrationSegments(m map[string]any) ([]any, bool) {
+	return normalizeNarrationSegmentsWithOptions(m, true)
+}
+
+func rememberNarrationSnapshot(book, item, abook, audioID string, m map[string]any, segments []any) {
+	cachedSegments := make([]any, 0, len(segments))
+	for _, raw := range segments {
+		seg := raw.(map[string]any)
+		cachedSegments = append(cachedSegments, map[string]any{
+			"itemId":   seg["itemId"],
+			"title":    seg["title"],
+			"index":    seg["index"],
+			"duration": seg["duration"],
+			"points":   seg["points"],
+		})
+	}
+	snapshot := map[string]any{
+		"schema":   narrationCacheSchema,
+		"sync":     m["sync"],
+		"segments": cachedSegments,
+	}
+	// audiodrm.NarrationEntry.Points 是数组；版本化信封放在首个元素，
+	// 旧的普通时间点数组没有 schema，会被安全识别为不完整缓存。
+	_ = audiodrm.RememberNarration(book, item, abook, audioID, []any{snapshot})
+}
+
+func cachedNarrationInfo(entry audiodrm.NarrationEntry) (map[string]any, bool) {
+	if len(entry.Points) != 1 {
+		return nil, false
+	}
+	snapshot, ok := entry.Points[0].(map[string]any)
+	if !ok || fcutil.StrOf(snapshot["schema"]) != narrationCacheSchema {
+		return nil, false
+	}
+	rawSegments, _ := cloneJSONValue(snapshot["segments"]).([]any)
+	if len(rawSegments) == 0 {
+		return nil, false
+	}
+	m := map[string]any{
+		"audioItemId": entry.AudioItemID,
+		"segments":    rawSegments,
+	}
+	segments, ok := normalizeCachedNarrationSegments(m)
+	if !ok || fcutil.StrOf(m["audioItemId"]) != entry.AudioItemID {
+		return nil, false
+	}
+	for _, raw := range segments {
+		seg := raw.(map[string]any)
+		audioID := fcutil.StrOf(seg["itemId"])
+		proxy := "/audio/" + audioID + "?tone=0&v=" + audioProxyVersion
+		seg["url"] = proxy
+		seg["proxyUrl"] = proxy
+		seg["backupUrl"] = ""
+		seg["encrypted"] = false
+	}
+	first := segments[0].(map[string]any)
+	firstID := fcutil.StrOf(first["itemId"])
+	proxy := "/audio/" + firstID + "?tone=0&v=" + audioProxyVersion
+	out := map[string]any{
+		"url":         proxy,
+		"backupUrl":   "",
+		"encrypted":   false,
+		"proxyUrl":    proxy,
+		"cached":      true,
+		"audioItemId": firstID,
+		"title":       first["title"],
+		"index":       first["index"],
+		"duration":    first["duration"],
+		"points":      first["points"],
+		"segments":    segments,
+		"allPoints":   m["allPoints"],
+	}
+	if sync := fcutil.StrOf(snapshot["sync"]); sync != "" {
+		out["sync"] = sync
+	}
+	return out, true
+}
+
+func cloneJSONValue(value any) any {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	cloned, err := fcutil.DecodeJSON(raw)
+	if err != nil {
+		return nil
+	}
+	return cloned
 }
 
 // NarrationAudioItemIDs 批量解析正文目录到有声目录，只供缓存统计/清理使用。
@@ -1738,4 +2227,79 @@ func (s *Service) NarrationAudioItemIDs(bookID string, itemIDs []string, abookID
 		return nil, errors.New("book_id 与 abook_id 都不能为空")
 	}
 	return s.api.AudioNarrationItemIDs(bookID, itemIDs, abookID)
+}
+
+// NarrationCatalog 真人主播的播放目录（有声书自己的集，不是小说章）。
+func (s *Service) NarrationCatalog(abookID string) (any, error) {
+	eps, err := s.api.NarrationCatalog(abookID)
+	if err != nil {
+		return nil, fmt.Errorf("取主播目录失败: %w", err)
+	}
+	out := make([]any, 0, len(eps))
+	for _, e := range eps {
+		out = append(out, map[string]any{
+			"id": e.ID, "title": e.Title, "index": e.Index,
+		})
+	}
+	return out, nil
+}
+
+// NarrationScript 一集主播口播稿（App 里边听边读显示的字幕正文）。
+func (s *Service) NarrationScript(abookID, itemID string) (any, error) {
+	if strings.TrimSpace(abookID) == "" || strings.TrimSpace(itemID) == "" {
+		return nil, errors.New("abook_id 与 item_id 都不能为空")
+	}
+	ch, err := s.api.NarrationScript(abookID, itemID)
+	if err != nil {
+		if appapi.IsNarrationScriptPending(err) {
+			return nil, &codedError{Code: "narration_script_pending", Message: "本集文稿正在制作中，请耐心等待；不影响音频收听"}
+		}
+		return nil, fmt.Errorf("取主播剧本失败: %w", err)
+	}
+	paras := make([]any, 0, len(ch.Paragraphs))
+	for i, p := range ch.Paragraphs {
+		idx := int64(-1)
+		if i < len(ch.ParaIdx) {
+			idx = ch.ParaIdx[i]
+		}
+		paras = append(paras, map[string]any{"index": i, "idx": idx, "text": p})
+	}
+	return map[string]any{
+		"abookId": abookID, "itemId": itemID, "paragraphs": paras,
+	}, nil
+}
+
+type codedError struct {
+	Code    string
+	Message string
+}
+
+func (e *codedError) Error() string { return e.Message }
+
+func ErrorCode(err error) string {
+	var coded *codedError
+	if errors.As(err, &coded) {
+		return coded.Code
+	}
+	return ""
+}
+
+// NarrationCues 一集的字幕时间轴：段落 + 段内字符偏移 + 毫秒。
+func (s *Service) NarrationCues(abookID, itemID string) (any, error) {
+	if strings.TrimSpace(abookID) == "" || strings.TrimSpace(itemID) == "" {
+		return nil, errors.New("abook_id 与 item_id 都不能为空")
+	}
+	cues, err := s.api.NarrationCues(abookID, itemID)
+	if err != nil {
+		return nil, fmt.Errorf("取字幕时间轴失败: %w", err)
+	}
+	out := make([]any, 0, len(cues))
+	for _, c := range cues {
+		out = append(out, map[string]any{
+			"para": c.Para, "startOffset": c.StartOff,
+			"endPara": c.EndPara, "endOffset": c.EndOff,
+			"start": c.Start, "end": c.End,
+		})
+	}
+	return out, nil
 }

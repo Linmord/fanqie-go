@@ -28,6 +28,21 @@ func reportProgress(itemID, toneID, stage string, done, total int64, percent int
 	progMu.Unlock()
 }
 
+// ReportProgress 供服务层标记重新取址、最终失败等跨轮次状态。
+func ReportProgress(itemID, toneID, stage string, done, total int64, percent int) {
+	reportProgress(itemID, toneID, stage, done, total, percent)
+}
+
+// ClearError 只清掉上一轮的最终失败，不能覆盖正在进行的下载进度。
+func ClearError(itemID, toneID string) {
+	progMu.Lock()
+	defer progMu.Unlock()
+	key := progKey(itemID, toneID)
+	if p, ok := progs[key]; ok && p.Stage == "error" {
+		progs[key] = Progress{Stage: "queued", Percent: 0}
+	}
+}
+
 // ProgressOf 返回某章某音色的准备进度。
 //
 // 本地已有成品就是 100%——缓存命中时根本不会走准备流程，
