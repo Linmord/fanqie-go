@@ -5,7 +5,62 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+
+	"fanqie-go/internal/fcutil"
 )
+
+func TestCollectAudioTonesMergesAndDedupes(t *testing.T) {
+	novel := map[string]any{
+		"data": map[string]any{
+			"audio_tones": []any{},
+			"tts_tones": []any{
+				map[string]any{"id": json.Number("74"), "title": "成熟大叔音升级版", "description": "超自然"},
+				map[string]any{"id": json.Number("4"), "title": "成熟大叔音", "description": "经典"},
+			},
+		},
+	}
+	abook := map[string]any{
+		"data": map[string]any{
+			"audio_tones": []any{
+				map[string]any{"abook_id": json.Number("7626977993176386584"), "title": "空格键，狩生崎"},
+			},
+			"tts_tones": []any{},
+		},
+	}
+	got := collectAudioTones(novel, abook)
+	if len(got) != 3 {
+		t.Fatalf("want 3 tones (narrator + 2 tts), got %d: %#v", len(got), got)
+	}
+	if fcutil.StrOf(at(got[0], "kind")) != "narrator" {
+		t.Fatalf("narrator should come first, got %#v", got[0])
+	}
+	keys := map[string]bool{}
+	for _, item := range got {
+		keys[fcutil.StrOf(at(item, "key"))] = true
+	}
+	for _, want := range []string{"abook:7626977993176386584", "74", "4"} {
+		if !keys[want] {
+			t.Fatalf("missing key %q in %#v", want, got)
+		}
+	}
+}
+
+func TestCollectAudioTonesAddsDefaultTTS(t *testing.T) {
+	abook := map[string]any{
+		"data": map[string]any{
+			"audio_tones": []any{
+				map[string]any{"abook_id": json.Number("7626977993176386584"), "title": "空格键，狩生崎"},
+			},
+		},
+	}
+	got := collectAudioTones(abook)
+	if len(got) != 1+len(defaultTTSTones()) {
+		t.Fatalf("narrator + default tts expected, got %d", len(got))
+	}
+	if fcutil.StrOf(at(got[0], "kind")) != "narrator" {
+		t.Fatalf("narrator should come first, got %#v", got[0])
+	}
+}
 
 func TestNormalizeSearchBookAudiobook(t *testing.T) {
 	book := map[string]any{
@@ -311,11 +366,75 @@ func TestNarrationTitleKey(t *testing.T) {
 		{"001 开端的终结（一）", false, "开端的终结一"},
 		{"第12章：重逢", true, "重逢"},
 		{"序章", true, "序章"},
+		{"序章 开端的余热", false, "开端的余热"},
+		{"尾声 未来", true, "未来"},
+		{"幕间 月下的密谈", false, "月下的密谈"},
+		{"后记", true, "后记"},
 	}
 	for _, c := range cases {
 		if got := narrationTitleKey(c.title, c.part); got != c.want {
 			t.Errorf("narrationTitleKey(%q,%v) = %q, want %q", c.title, c.part, got, c.want)
 		}
+	}
+}
+
+func TestMatchNarrationChapterNormalizesSpecialPrefixes(t *testing.T) {
+	audio := []narrationChapter{
+		{id: "a106", title: "106 月下的密谈", index: 106},
+		{id: "a107", title: "107 愚者的固执", index: 107},
+		{id: "a148", title: "148 骑士们的想法", index: 148},
+	}
+	for _, tc := range []struct {
+		title string
+		want  string
+	}{
+		{"幕间 月下的密谈", "a106"},
+		{"序章 愚者的固执", "a107"},
+		{"尾声 骑士们的想法", "a148"},
+	} {
+		body := narrationChapter{id: "b-" + tc.want, title: tc.title, index: 1}
+		got, ok := matchNarrationChapter(body, []narrationChapter{body}, audio)
+		if !ok || got.id != tc.want {
+			t.Fatalf("%q 应匹配 %s：got=%+v ok=%v", tc.title, tc.want, got, ok)
+		}
+	}
+}
+
+func TestMatchNarrationPartsAllowsSingleEpisode(t *testing.T) {
+	body := []narrationChapter{
+		{id: "volume", title: "01归来的故事", index: 0},
+		{id: "chapter", title: "第一章 归来", index: 1},
+	}
+	audio := []narrationChapter{{id: "a1", title: "001 归来（一）", index: 1}}
+	hits, ok := matchNarrationParts(body[1], body, audio)
+	if !ok || len(hits) != 1 || hits[0].id != "a1" {
+		t.Fatalf("单个分集音频应可命中：%+v ok=%v", hits, ok)
+	}
+}
+
+func TestNarrationTitleRejectsSpecialCollisionAndVolumeSteal(t *testing.T) {
+	audio := []narrationChapter{{id: "a1", title: "001 月下的密谈", index: 1}}
+	bodyAll := []narrationChapter{
+		{id: "prologue", title: "序章 月下的密谈", index: 0},
+		{id: "epilogue", title: "尾声 月下的密谈", index: 1},
+	}
+	for _, body := range bodyAll {
+		if got, ok := matchNarrationChapter(body, bodyAll, audio); ok {
+			t.Fatalf("不同特殊前缀的同名章节不能抢占同一集：%+v", got)
+		}
+	}
+
+	volumeAndChapter := []narrationChapter{
+		{id: "volume", title: "01从零开始的异世界生活", index: 0},
+		{id: "chapter", title: "第五章 从零开始的异世界生活", index: 1},
+	}
+	one := []narrationChapter{{id: "single", title: "001 从零开始的异世界生活", index: 1}}
+	if got, ok := matchNarrationChapter(volumeAndChapter[0], volumeAndChapter, one); ok {
+		t.Fatalf("卷名不能抢走同名单集音频：%+v", got)
+	}
+	got, ok := matchNarrationChapter(volumeAndChapter[1], volumeAndChapter, one)
+	if !ok || got.id != "single" {
+		t.Fatalf("同名正文章应正常命中：%+v ok=%v", got, ok)
 	}
 }
 

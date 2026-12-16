@@ -20,6 +20,7 @@ import (
 	"fanqie-go/internal/audiodrm"
 	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/netstate"
 	"fanqie-go/internal/offline"
 	"fanqie-go/internal/store"
 	"fanqie-go/internal/webapi"
@@ -1796,9 +1797,13 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 			"cached":    true,
 		}, nil
 	}
+	if netstate.Offline() {
+		return nil, errors.New("离线状态下本章没有可用的听书缓存")
+	}
 	audiodrm.ClearError(id, tone)
 	v, err := s.api.AudioPlayInfo(strings.TrimSpace(itemID), strings.TrimSpace(toneID))
 	if err != nil {
+		netstate.Note(err)
 		audiodrm.Log("音频 %s/%s 取地址失败：%v", strings.TrimSpace(itemID), strings.TrimSpace(toneID), err)
 		return nil, fmt.Errorf("取音频地址失败: %w", err)
 	}
@@ -1917,6 +1922,9 @@ func (s *Service) PreheatNarrationNext(abookID, itemID string) (any, error) {
 	if abook == "" || item == "" {
 		return nil, errors.New("abook_id 与 item_id 都不能为空")
 	}
+	if netstate.Offline() {
+		return map[string]any{"queued": 0, "itemIds": []string{}}, nil
+	}
 	provider := s.narrationCatalogAPI
 	if provider == nil {
 		provider = s.api
@@ -1967,6 +1975,9 @@ func (s *Service) PrepareAudio(itemID, toneID string) (string, error) {
 	}
 	if p, ok := audiodrm.Cached(id, tone); ok {
 		return p, nil
+	}
+	if netstate.Offline() {
+		return "", errors.New("离线状态下本章没有可用的听书缓存")
 	}
 	key := id + "/" + tone
 	s.audioPrepMu.Lock()
@@ -2051,24 +2062,53 @@ func (s *Service) AudioTimeline(bookID, itemID, toneID string) (any, error) {
 	if strings.TrimSpace(itemID) == "" || strings.TrimSpace(toneID) == "" {
 		return nil, errors.New("item_id 与 tone_id 都不能为空")
 	}
+	if netstate.Offline() {
+		return []any{}, nil
+	}
 	v, err := s.api.AudioTimepoints(strings.TrimSpace(bookID), strings.TrimSpace(itemID), strings.TrimSpace(toneID))
 	if err != nil {
+		netstate.Note(err)
 		return nil, fmt.Errorf("取朗读时间轴失败: %w", err)
 	}
 	return v, nil
 }
 
-// AudioTones 取听书音色列表。
+// AudioTones 取听书音色列表。toneinfo 按 book_id 分侧返回（正文版只有 AI
+// 音色、有声版只有真人主播），所以这里先解析本书的有声版 id，两侧都查再合并。
 func (s *Service) AudioTones(bookID string) (any, error) {
 	id := strings.TrimSpace(bookID)
 	if id == "" {
 		return nil, errors.New("book_id 不能为空")
 	}
-	v, err := s.api.AudioTones(id)
+	if netstate.Offline() {
+		return nil, errors.New("离线状态下无法获取音色，正在改用本地听书缓存")
+	}
+	v, err := s.api.AudioTonesFor(id, s.audioEditionID(id))
 	if err != nil {
+		netstate.Note(err)
 		return nil, fmt.Errorf("取音色失败: %w", err)
 	}
 	return v, nil
+}
+
+// audioEditionID 解析本书的有声版（abook）id：优先详情缓存，其次离线快照。
+// 解析失败返回空串，接口只查正文版一侧。
+func (s *Service) audioEditionID(bookID string) string {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return ""
+	}
+	if book, ok := s.cachedDetail(id); ok {
+		if v, ok := book.(map[string]any); ok {
+			if abook := fcutil.StrOf(v["audioBookId"]); abook != "" {
+				return abook
+			}
+		}
+	}
+	if book, ok := offline.CatalogBook(id); ok {
+		return fcutil.StrOf(book["audioBookId"])
+	}
+	return ""
 }
 
 // AudioNarration 取整章朗读的合成音轨信息（abook_id 来自 AudioTones）。
@@ -2083,6 +2123,14 @@ func (s *Service) AudioNarration(bookID, itemID, abookID string) (any, error) {
 		if cached, complete := cachedNarrationInfo(entry); complete {
 			return cached, nil
 		}
+		if netstate.Offline() {
+			if cached, ok := legacyCachedNarrationInfo(entry); ok {
+				return cached, nil
+			}
+		}
+	}
+	if netstate.Offline() {
+		return nil, errors.New("离线状态下本章没有完整的真人主播缓存")
 	}
 	var provider audioNarrationProvider = s.api
 	if s.narrationAPI != nil {
@@ -2090,6 +2138,7 @@ func (s *Service) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	}
 	v, err := provider.AudioNarration(book, item, abook)
 	if err != nil {
+		netstate.Note(err)
 		return nil, fmt.Errorf("取朗读音轨失败: %w", err)
 	}
 	m, _ := v.(map[string]any)
@@ -2139,6 +2188,8 @@ func normalizeNarrationSegmentsWithOptions(m map[string]any, requireMetadata boo
 			"itemId":        audioID,
 			"title":         m["title"],
 			"index":         m["index"],
+			"startMs":       m["startMs"],
+			"endMs":         m["endMs"],
 			"url":           m["url"],
 			"backupUrl":     m["backupUrl"],
 			"encrypted":     m["encrypted"],
@@ -2199,6 +2250,24 @@ func normalizeNarrationSegmentsWithOptions(m map[string]any, requireMetadata boo
 		}
 		seg["backupUrl"] = fcutil.StrOf(seg["backupUrl"])
 		seg["encrypted"] = fcutil.Truthy(seg["encrypted"])
+		startValue := seg["startMs"]
+		if startValue == nil && i == 0 {
+			startValue = m["startMs"]
+		}
+		startMs := fcutil.Num(startValue)
+		delete(seg, "startMs")
+		if startMs > 0 {
+			seg["startMs"] = fcutil.NumJSON(startMs)
+		}
+		endValue := seg["endMs"]
+		if endValue == nil && i == 0 {
+			endValue = m["endMs"]
+		}
+		endMs := fcutil.Num(endValue)
+		delete(seg, "endMs")
+		if endMs > startMs && endMs > 0 {
+			seg["endMs"] = fcutil.NumJSON(endMs)
+		}
 
 		for _, rawPoint := range points {
 			point := rawPoint.(map[string]any)
@@ -2228,6 +2297,12 @@ func normalizeNarrationSegmentsWithOptions(m map[string]any, requireMetadata boo
 	m["duration"] = first["duration"]
 	m["title"] = first["title"]
 	m["index"] = first["index"]
+	if value, ok := first["startMs"]; ok {
+		m["startMs"] = value
+	}
+	if value, ok := first["endMs"]; ok {
+		m["endMs"] = value
+	}
 	if key, ok := first["encryptionKey"]; ok {
 		m["encryptionKey"] = key
 	}
@@ -2269,13 +2344,20 @@ func rememberNarrationSnapshot(book, item, abook, audioID string, m map[string]a
 	cachedSegments := make([]any, 0, len(segments))
 	for _, raw := range segments {
 		seg := raw.(map[string]any)
-		cachedSegments = append(cachedSegments, map[string]any{
+		cached := map[string]any{
 			"itemId":   seg["itemId"],
 			"title":    seg["title"],
 			"index":    seg["index"],
 			"duration": seg["duration"],
 			"points":   seg["points"],
-		})
+		}
+		if value, ok := seg["startMs"]; ok {
+			cached["startMs"] = value
+		}
+		if value, ok := seg["endMs"]; ok {
+			cached["endMs"] = value
+		}
+		cachedSegments = append(cachedSegments, cached)
 	}
 	snapshot := map[string]any{
 		"schema":   narrationCacheSchema,
@@ -2310,6 +2392,11 @@ func cachedNarrationInfo(entry audiodrm.NarrationEntry) (map[string]any, bool) {
 	for _, raw := range segments {
 		seg := raw.(map[string]any)
 		audioID := fcutil.StrOf(seg["itemId"])
+		// 一章可能跨多集；只要其中一集尚未落盘，整章缓存就不能算离线可用，
+		// 否则前段能播、后半段才暴露出缺失的集，用户看到的就是听书莫名中断。
+		if _, ok := audiodrm.Cached(audioID, "0"); !ok {
+			return nil, false
+		}
 		proxy := "/audio/" + audioID + "?tone=0&v=" + audioProxyVersion
 		seg["url"] = proxy
 		seg["proxyUrl"] = proxy
@@ -2333,10 +2420,58 @@ func cachedNarrationInfo(entry audiodrm.NarrationEntry) (map[string]any, bool) {
 		"segments":    segments,
 		"allPoints":   m["allPoints"],
 	}
+	if value, ok := first["startMs"]; ok {
+		out["startMs"] = value
+	}
+	if value, ok := first["endMs"]; ok {
+		out["endMs"] = value
+	}
 	if sync := fcutil.StrOf(snapshot["sync"]); sync != "" {
 		out["sync"] = sync
 	}
 	return out, true
+}
+
+// legacyCachedNarrationInfo 兼容 1.5.42 及以前只保存段落时间点的单集映射。
+// 在线时仍优先重建完整 segments（以便一章跨多集）；断网且音频成品还在时，
+// 旧映射已经足够恢复这一集的代理播放，不应逼用户重新联网一次。
+func legacyCachedNarrationInfo(entry audiodrm.NarrationEntry) (map[string]any, bool) {
+	points := []any{}
+	if len(entry.Points) > 0 {
+		if snapshot, ok := entry.Points[0].(map[string]any); ok {
+			if _, versioned := snapshot["schema"]; versioned {
+				return nil, false
+			}
+		}
+		var ok bool
+		points, ok = normalizeNarrationPoints(cloneJSONValue(entry.Points))
+		if !ok {
+			return nil, false
+		}
+	}
+	audioID := strings.TrimSpace(entry.AudioItemID)
+	if audioID == "" {
+		return nil, false
+	}
+	proxy := "/audio/" + audioID + "?tone=0&v=" + audioProxyVersion
+	segment := map[string]any{
+		"itemId": audioID, "title": "已缓存有声集", "index": json.Number("-1"),
+		"url": proxy, "backupUrl": "", "encrypted": false, "duration": json.Number("0"),
+		"points": points,
+	}
+	allPoints := make([]any, 0, len(points))
+	for _, raw := range points {
+		point := raw.(map[string]any)
+		point["segment"] = 0
+		point["audioItemId"] = audioID
+		allPoints = append(allPoints, point)
+	}
+	return map[string]any{
+		"url": proxy, "backupUrl": "", "encrypted": false, "proxyUrl": proxy,
+		"cached": true, "audioItemId": audioID, "title": "已缓存有声集",
+		"index": json.Number("-1"), "duration": json.Number("0"),
+		"points": points, "segments": []any{segment}, "allPoints": allPoints, "sync": "para",
+	}, true
 }
 
 func cloneJSONValue(value any) any {
@@ -2363,6 +2498,7 @@ func (s *Service) NarrationAudioItemIDs(bookID string, itemIDs []string, abookID
 func (s *Service) NarrationCatalog(abookID string) (any, error) {
 	eps, err := s.api.NarrationCatalog(abookID)
 	if err != nil {
+		netstate.Note(err)
 		return nil, fmt.Errorf("取主播目录失败: %w", err)
 	}
 	out := make([]any, 0, len(eps))
@@ -2385,6 +2521,7 @@ func (s *Service) NarrationScript(abookID, itemID string) (any, error) {
 	}
 	ch, err := provider.NarrationScript(abookID, itemID)
 	if err != nil {
+		netstate.Note(err)
 		if appapi.IsNarrationScriptPending(err) {
 			return nil, &codedError{Code: "narration_script_pending", Message: "本集文稿正在制作中，请耐心等待；不影响音频收听"}
 		}
@@ -2466,6 +2603,7 @@ func (s *Service) NarrationCues(abookID, itemID string) (any, error) {
 	}
 	cues, err := provider.NarrationCues(abookID, itemID)
 	if err != nil {
+		netstate.Note(err)
 		return nil, fmt.Errorf("取字幕时间轴失败: %w", err)
 	}
 	out := make([]any, 0, len(cues))

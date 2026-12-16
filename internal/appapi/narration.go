@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/netstate"
 )
 
 type NarrationScriptPendingError struct{}
@@ -243,23 +244,92 @@ func (a *AppApi) NarrationCatalog(abookID string) ([]NarrationEpisode, error) {
 	if id == "" {
 		return nil, errors.New("abook_id 不能为空")
 	}
-	raw, err := a.Catalog(id)
+	raw, err := a.cachedNarrationCatalog(id)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]NarrationEpisode, 0, len(raw))
 	for i, it := range raw {
-		item := fcutil.StrOf(at(it, "item_id"))
+		item := strings.TrimSpace(it.id)
 		if item == "" {
 			continue
 		}
-		title := fcutil.StrOf(at(it, "title"))
+		title := strings.TrimSpace(it.title)
 		if title == "" {
 			title = fmt.Sprintf("第%d集", i+1)
 		}
-		out = append(out, NarrationEpisode{ID: item, Title: title, Index: i})
+		out = append(out, NarrationEpisode{ID: item, Title: title, Index: it.index})
 	}
 	return out, nil
+}
+
+type narrationCatalogCache struct {
+	Schema string                      `json:"schema"`
+	Items  []narrationCatalogCacheItem `json:"items"`
+}
+
+type narrationCatalogCacheItem struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Index int    `json:"index"`
+}
+
+func narrationCatalogCachePath(abookID string) (string, bool) {
+	if !validNarrationCacheID(abookID) {
+		return "", false
+	}
+	return filepath.Join(fcutil.DataDir(), "narration", "catalogs", abookID+".json"), true
+}
+
+func loadNarrationCatalogCache(abookID string) ([]narrationChapter, bool) {
+	path, ok := narrationCatalogCachePath(abookID)
+	if !ok {
+		return nil, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var cached narrationCatalogCache
+	if json.Unmarshal(raw, &cached) != nil || cached.Schema != "fanqie-narration-catalog-v1" || len(cached.Items) == 0 {
+		return nil, false
+	}
+	out := make([]narrationChapter, 0, len(cached.Items))
+	for i, it := range cached.Items {
+		if strings.TrimSpace(it.ID) == "" {
+			continue
+		}
+		index := it.Index
+		if index < 0 {
+			index = i
+		}
+		title := strings.TrimSpace(it.Title)
+		if title == "" {
+			title = fmt.Sprintf("第%d集", index+1)
+		}
+		out = append(out, narrationChapter{id: it.ID, title: title, index: index})
+	}
+	return out, len(out) > 0
+}
+
+func saveNarrationCatalogCache(abookID string, items []narrationChapter) {
+	path, ok := narrationCatalogCachePath(abookID)
+	if !ok || len(items) == 0 {
+		return
+	}
+	cached := narrationCatalogCache{Schema: "fanqie-narration-catalog-v1", Items: make([]narrationCatalogCacheItem, 0, len(items))}
+	for i, it := range items {
+		index := it.index
+		if index < 0 {
+			index = i
+		}
+		cached.Items = append(cached.Items, narrationCatalogCacheItem{ID: it.id, Title: it.title, Index: index})
+	}
+	raw, err := json.Marshal(cached)
+	if err != nil || os.MkdirAll(filepath.Dir(path), 0o755) != nil {
+		return
+	}
+	_ = os.WriteFile(path, raw, 0o644)
 }
 
 // NarrationLink 把正文章节对齐到有声集：返回覆盖本章的集列表与逐段映射。
@@ -317,6 +387,9 @@ func (a *AppApi) NarrationScript(abookID, itemID string) (Chapter, error) {
 	if cached, ok := loadNarrationScriptCache(abook, item); ok {
 		return cached, nil
 	}
+	if netstate.Offline() {
+		return Chapter{}, errors.New("离线状态下这一集没有缓存口播稿")
+	}
 	raw, err := a.FetchChapters([]string{item}, abook, 3)
 	if err != nil {
 		return Chapter{}, err
@@ -344,6 +417,9 @@ func (a *AppApi) NarrationCues(abookID, itemID string) ([]NarrationCue, error) {
 	}
 	if cached, ok := loadNarrationCuesCache(abook, item); ok {
 		return cached, nil
+	}
+	if netstate.Offline() {
+		return nil, errors.New("离线状态下这一集没有缓存字幕")
 	}
 	payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
 		{"book_id", abook}, {"item_id", item}, {"tone_id", "0"}, {"req_type", "2"},

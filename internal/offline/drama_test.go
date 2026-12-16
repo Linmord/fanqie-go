@@ -94,6 +94,79 @@ func TestDramaListIgnoresSeriesWithoutFiles(t *testing.T) {
 	}
 }
 
+func TestDramaListIgnoresUnmappedItemsDirectory(t *testing.T) {
+	resetOffline(t)
+
+	orphanID := "orphan-video-1"
+	orphanPath := filepath.Join(dramaDir(), "_items", orphanID, orphanID+".mp4")
+	if err := os.MkdirAll(filepath.Dir(orphanPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphanPath, make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeDramaTestFile(t, "known-video-1.mp4", 20)
+	if err := RecordDramaEpisode("known-video-1", DramaMeta{
+		SeriesID: "known-series", Title: "Known", EpisodeCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := DramaList()
+	if len(got) != 1 || got[0].SeriesID != "known-series" {
+		t.Fatalf("unmapped _items episode should not become a series: %#v", got)
+	}
+}
+
+func TestDramaListIgnoresFlatItemsDirectory(t *testing.T) {
+	resetOffline(t)
+
+	if err := os.MkdirAll(filepath.Join(dramaDir(), "_items"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dramaDir(), "_items", "flat-video-1.mp4"), make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeDramaTestFile(t, "known-video-2.mp4", 20)
+	if err := RecordDramaEpisode("known-video-2", DramaMeta{
+		SeriesID: "known-series-2", Title: "Known", EpisodeCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := DramaList()
+	if len(got) != 1 || got[0].SeriesID != "known-series-2" {
+		t.Fatalf("_items must not become a series: %#v", got)
+	}
+}
+
+func TestDramaListIgnoresUnmappedNumericParent(t *testing.T) {
+	resetOffline(t)
+
+	orphanID := "1234567890123456789"
+	orphanPath := filepath.Join(dramaDir(), orphanID, orphanID+".mp4")
+	if err := os.MkdirAll(filepath.Dir(orphanPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphanPath, make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeDramaTestFile(t, "known-video-3.mp4", 20)
+	if err := RecordDramaEpisode("known-video-3", DramaMeta{
+		SeriesID: "known-series-3", Title: "Known", EpisodeCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := DramaList()
+	if len(got) != 1 || got[0].SeriesID != "known-series-3" {
+		t.Fatalf("unmapped numeric parent must not become a series: %#v", got)
+	}
+}
+
 func TestRecordDramaEpisodesPersistsAllMappings(t *testing.T) {
 	resetOffline(t)
 	err := RecordDramaEpisodes(map[string]DramaMeta{

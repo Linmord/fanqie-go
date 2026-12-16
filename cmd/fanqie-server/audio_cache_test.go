@@ -163,3 +163,40 @@ func TestAudioCacheStatsDirectEpisodeIDsBypassChapterMapping(t *testing.T) {
 		t.Fatalf("分集直查结果不对：%#v", items)
 	}
 }
+
+// TestAudioCacheStatsEpisodesExceedChapterMappings 锁住离线书架依赖的口径：
+// 主播分集是按有声目录全集直查的，已落盘集数可以远大于正文章→有声章的映射条数
+// （一章常跨多集，映射表只留主集）。若这里退化成按映射统计，卡片就会把
+// 「已缓存 100 集」少报成映射里的 8 集。
+func TestAudioCacheStatsEpisodesExceedChapterMappings(t *testing.T) {
+	isolateSettingsDirs(t)
+
+	// 只有 1 章落过映射，但磁盘上有 3 集成品
+	if err := audiodrm.RememberNarration("book-1", "chapter-1", "9001", "episode-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, episodeID := range []string{"episode-1", "episode-2", "episode-3"} {
+		if err := os.MkdirAll(filepath.Dir(audiodrm.PathOf(episodeID, "0")), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(
+			audiodrm.PathOf(episodeID, "0"), bytes.Repeat([]byte{1}, 1<<20), 0o644,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	value, err := audioCacheStats(service.New(), map[string]any{
+		"bookId":     "book-1",
+		"chapterIds": []any{"episode-1", "episode-2", "episode-3", "episode-4"},
+		"toneId":     "abook:9001",
+		"scope":      "episodes",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := value.(map[string]any)
+	if stats["cached"] != 3 || stats["total"] != 4 {
+		t.Fatalf("已缓存集数应按真实文件统计：%#v", stats)
+	}
+}
