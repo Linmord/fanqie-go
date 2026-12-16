@@ -427,10 +427,12 @@ func DramaSeriesInfo(api *appapi.AppApi, seriesID, cookie string) (any, error) {
 		count = len(detail.episodes)
 	}
 	out := map[string]any{
-		"seriesId":     seriesID,
-		"title":        fcutil.StrOf(at(info, "series_title")),
-		"episodeCount": count,
-		"playable":     len(detail.episodes) > 0,
+		"seriesId":      seriesID,
+		"title":         fcutil.StrOf(at(info, "series_title")),
+		"episodeCount":  count,
+		"playable":      len(detail.episodes) > 0,
+		"contentType":   int(fcutil.Num(at(info, "content_type"))),
+		"videoPlatform": int(fcutil.Num(at(info, "video_platform"))),
 	}
 	if id := fcutil.StrOf(at(info, "related_novel_book_id")); id != "" && id != "0" {
 		out["relatedNovelBookId"] = id

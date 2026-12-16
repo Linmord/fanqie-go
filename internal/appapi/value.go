@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"fanqie-go/internal/fcutil"
 )
@@ -162,31 +163,192 @@ func flattenComment(c any, isReply bool) any {
 	if rn := at(replyTo, "user_name"); fcutil.Truthy(rn) {
 		replyToName = rn
 	}
+	userID := fcutil.StrOf(fcutil.Or(at(user, "user_id"), at(base, "user_id"), nil))
+	creatorID := commentBookAuthorUserID(c)
+	bookID := strings.TrimSpace(fcutil.StrOf(at(c, "expand", "book_id")))
+	platformWriter := commentHasWriterTitle(tag)
 	out := map[string]any{
-		"id":          fcutil.StrOf(ownID),
-		"isReply":     isReply,
-		"userId":      fcutil.StrOf(fcutil.Or(at(user, "user_id"), at(base, "user_id"), nil)),
-		"serviceId":   fcutil.NumJSON(serviceID),
-		"liked":       fcutil.Truthy(at(c, "user_action", "user_digg")),
-		"text":        text,
-		"images":      commentImages(at(cm, "content")),
-		"time":        fcutil.NumJSON(fcutil.Num(at(cm, "create_timestamp"))),
-		"userName":    userName,
-		"avatar":      httpsOf(at(base, "user_avatar")),
-		"isAuthor":    fcutil.Truthy(at(tag, "is_author")),
-		"isVip":       fcutil.Truthy(at(tag, "is_vip")),
-		"titles":      titles,
-		"diggCount":   fcutil.NumJSON(fcutil.Num(at(stat, "digg_count"))),
-		"replyCount":  fcutil.NumJSON(fcutil.Num(at(stat, "reply_count"))),
-		"authorLiked": fcutil.Truthy(at(c, "user_action", "author")),
-		"replyTo":     replyToName,
-		"score":       fcutil.NumJSON(score),
-		"scoreSuffix": scoreSuffix,
+		"id":               fcutil.StrOf(ownID),
+		"isReply":          isReply,
+		"userId":           userID,
+		"serviceId":        fcutil.NumJSON(serviceID),
+		"liked":            fcutil.Truthy(at(c, "user_action", "user_digg")),
+		"text":             text,
+		"images":           commentImages(at(cm, "content")),
+		"time":             fcutil.NumJSON(fcutil.Num(at(cm, "create_timestamp"))),
+		"userName":         userName,
+		"avatar":           httpsOf(at(base, "user_avatar")),
+		"isAuthor":         fcutil.Truthy(at(tag, "is_author")),
+		"isPlatformWriter": platformWriter,
+		"bookId":           bookID,
+		"creatorId":        creatorID,
+		"isVip":            fcutil.Truthy(at(tag, "is_vip")),
+		"titles":           titles,
+		"diggCount":        fcutil.NumJSON(fcutil.Num(at(stat, "digg_count"))),
+		"replyCount":       fcutil.NumJSON(fcutil.Num(at(stat, "reply_count"))),
+		"authorLiked":      fcutil.Truthy(at(c, "user_action", "author")),
+		"replyTo":          replyToName,
+		"score":            fcutil.NumJSON(score),
+		"scoreSuffix":      scoreSuffix,
 	}
 	if canDelete := at(c, "can_user_del"); canDelete != nil {
 		out["canDelete"] = fcutil.Truthy(canDelete)
 	}
+	if creatorID != "" {
+		// 榜单/段评顶层响应里的 expand.creator_id 是平台标注的本书作者用户 ID。
+		// 作者身份只认这个结构化字段，不用显示名或平台作家称号猜测。
+		out["isBookAuthor"] = creatorID == userID
+	}
 	return out
+}
+
+func commentBookAuthorUserID(c any) string {
+	id := strings.TrimSpace(fcutil.StrOf(at(c, "expand", "creator_id")))
+	if id == "" || id == "0" {
+		return ""
+	}
+	return id
+}
+
+func commentHasWriterTitle(tag any) bool {
+	for _, raw := range arrAt(tag, "user_title_info") {
+		if fcutil.Truthy(at(raw, "is_author_title")) {
+			return true
+		}
+		zh := normalizeWriterTitle(fcutil.StrOf(at(raw, "zh_title")))
+		en := strings.ToLower(strings.TrimSpace(fcutil.StrOf(at(raw, "en_title"))))
+		if zh == "作家" || zh == "作者" || zh == "author" || en == "author" {
+			return true
+		}
+		if strings.HasPrefix(zh, "作家lv") || strings.HasPrefix(zh, "作者lv") || strings.HasPrefix(zh, "作家ｌｖ") || strings.HasPrefix(zh, "作者ｌｖ") {
+			return true
+		}
+		intro := jsonObject(at(raw, "intro"))
+		if strings.EqualFold(fcutil.StrOf(at(intro, "title_id")), "author") {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeWriterTitle(value string) string {
+	var out strings.Builder
+	for _, r := range value {
+		switch {
+		case r >= 'Ａ' && r <= 'Ｚ':
+			r = r - 'Ａ' + 'a'
+		case r >= 'ａ' && r <= 'ｚ':
+			r = r - 'ａ' + 'a'
+		case r >= '０' && r <= '９':
+			r = r - '０' + '0'
+		case r == '．':
+			r = '.'
+		case unicode.IsSpace(r):
+			continue
+		default:
+			r = unicode.ToLower(r)
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
+}
+
+func flattenDramaComment(c any, isReply bool) any {
+	out := flattenComment(c, isReply)
+	flat, ok := out.(map[string]any)
+	if !ok {
+		return out
+	}
+	cm := at(c, "common")
+	if !fcutil.Truthy(cm) {
+		cm = at(c, "Common")
+	}
+	tag := at(at(cm, "user_info"), "user_tag")
+	writer := dramaCommentIsWriter(tag)
+	vipLevel := dramaCommentVipLevel(tag)
+	flat["isAuthor"] = writer
+	flat["isWriter"] = writer
+	flat["isVip"] = vipLevel != ""
+	flat["vipLevel"] = vipLevel
+	return flat
+}
+
+func dramaCommentIsWriter(tag any) bool {
+	if fcutil.Truthy(at(tag, "is_author")) {
+		return true
+	}
+	for _, raw := range arrAt(tag, "user_title_info") {
+		if fcutil.Truthy(at(raw, "is_author_title")) {
+			return true
+		}
+		zh := strings.ToLower(strings.TrimSpace(fcutil.StrOf(at(raw, "zh_title"))))
+		en := strings.ToLower(strings.TrimSpace(fcutil.StrOf(at(raw, "en_title"))))
+		if zh == "作家" || en == "author" {
+			return true
+		}
+		intro := jsonObject(at(raw, "intro"))
+		if strings.EqualFold(fcutil.StrOf(at(intro, "title_id")), "author") {
+			return true
+		}
+	}
+	return false
+}
+
+func dramaCommentVipLevel(tag any) string {
+	level := ""
+	for _, raw := range arrAt(tag, "user_title_info") {
+		switch dramaTitleVipLevel(raw) {
+		case "svip":
+			return "svip"
+		case "vip":
+			level = "vip"
+		}
+	}
+	if level != "" {
+		return level
+	}
+	if fcutil.Truthy(at(tag, "is_vip")) {
+		return "svip"
+	}
+	return ""
+}
+
+func dramaTitleVipLevel(raw any) string {
+	values := []any{at(raw, "zh_title"), at(raw, "en_title")}
+	intro := jsonObject(at(raw, "intro"))
+	values = append(values, at(intro, "title_id"), at(intro, "title_name"))
+	level := ""
+	for _, v := range values {
+		switch strings.ToLower(strings.TrimSpace(fcutil.StrOf(v))) {
+		case "svip":
+			return "svip"
+		case "vip":
+			level = "vip"
+		}
+	}
+	if level != "" {
+		return level
+	}
+	if fcutil.Truthy(at(raw, "is_vip_title")) {
+		return "vip"
+	}
+	return ""
+}
+
+func jsonObject(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	s := strings.TrimSpace(fcutil.StrOf(v))
+	if s == "" {
+		return nil
+	}
+	parsed, err := parseJSON([]byte(s))
+	if err != nil {
+		return nil
+	}
+	m, _ := parsed.(map[string]any)
+	return m
 }
 
 // paraBusiness 段评定位参数（对应 appapi.rs para_business）

@@ -228,7 +228,7 @@ func (a *AppApi) DramaCommentAdd(targetID, kind, seriesID, text string, score, w
 	if !fcutil.Truthy(c) {
 		return nil, errors.New("番茄没有确认评论发送结果，请稍后刷新查看")
 	}
-	return flattenComment(c, false), nil
+	return flattenDramaComment(c, false), nil
 }
 
 // NormalizeDramaCommentInput 校验并规范化短剧评论参数。
@@ -326,5 +326,5 @@ func (a *AppApi) DramaReplyAdd(groupID, rootID, toUserID, toReplyID, text, cooki
 	if !fcutil.Truthy(r) {
 		return nil, errors.New("番茄没有确认回复发送结果，请稍后刷新查看")
 	}
-	return flattenComment(r, true), nil
+	return flattenDramaComment(r, true), nil
 }
