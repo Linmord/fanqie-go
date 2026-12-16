@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"fanqie-go/internal/fcutil"
@@ -63,6 +64,52 @@ func TestStartKeepsIndex(t *testing.T) {
 	}
 	if rec.UpdatedAt == 0 {
 		t.Fatal("索引应带更新时间")
+	}
+}
+
+func TestListFillsRealCachedAndChapters(t *testing.T) {
+	resetOffline(t)
+	tk := &task{cancel: make(chan struct{})}
+	tk.rec = record{
+		Item:       Item{BookID: "bk-cache", Title: "进度书", Total: 10, State: StateDone, StartedAt: 1},
+		ChapterIDs: []string{"a1", "a2", "a3", "a4"},
+	}
+	mu.Lock()
+	ensureLoaded()
+	tasks["bk-cache"] = tk
+	mu.Unlock()
+	for _, id := range []string{"a1", "a2"} {
+		writeOfflineChapter(t, "bk-cache", id, "正文", 0)
+	}
+
+	items := List()
+	if len(items) != 1 {
+		t.Fatalf("应返回 1 条离线记录，实际 %#v", items)
+	}
+	it := items[0]
+	if it.Chapters != 4 || it.Cached != 2 {
+		t.Fatalf("List 应按真实落盘补 chapters/cached：%#v", it)
+	}
+}
+
+func TestListReclassifiesMisclassifiedComicFromContent(t *testing.T) {
+	resetOffline(t)
+	tk := &task{cancel: make(chan struct{})}
+	tk.rec = record{
+		Item:       Item{BookID: "novel-with-images", Title: "图文小说", Total: 3, State: StateDone, Comic: true},
+		ChapterIDs: []string{"c1", "c2", "c3"},
+	}
+	mu.Lock()
+	ensureLoaded()
+	tasks["novel-with-images"] = tk
+	mu.Unlock()
+	for _, id := range tk.rec.ChapterIDs {
+		writeOfflineChapter(t, tk.rec.BookID, id, strings.Repeat("正文", 500), 1)
+	}
+
+	items := List()
+	if len(items) != 1 || items[0].Comic {
+		t.Fatalf("少量插图的小说不应继续归为漫画：%#v", items)
 	}
 }
 

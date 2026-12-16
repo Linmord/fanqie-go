@@ -222,12 +222,28 @@ func CatalogBook(bookID string) (map[string]any, bool) {
 		out["cover"] = u
 	}
 	// 老快照可能没记漫画标记：用离线记录兜底，断网时角标和排版才不丢
+	mu.Lock()
+	task, hasTask := tasks[bookID]
+	mu.Unlock()
 	if rec, ok := Status(bookID); ok {
-		if rec.Comic {
-			out["comic"] = true
+		chapterIDs := []string(nil)
+		if hasTask {
+			task.mu.Lock()
+			chapterIDs = append([]string(nil), task.rec.ChapterIDs...)
+			task.mu.Unlock()
 		}
-		if rec.ComicLayout != "" {
-			out["comicLayout"] = rec.ComicLayout
+		comic := rec.Comic || metaComic(snap.Book)
+		if known := reclassifyComicKnown(bookID, chapterIDs); known == comicFalse || known == comicTrue {
+			comic = known == comicTrue
+		}
+		if comic {
+			out["comic"] = true
+			if rec.ComicLayout != "" {
+				out["comicLayout"] = rec.ComicLayout
+			}
+		} else {
+			delete(out, "comic")
+			delete(out, "comicLayout")
 		}
 	}
 	return out, true
@@ -311,14 +327,24 @@ func SyntheticBook(bookID string) (map[string]any, bool) {
 	if u := CoverURL(bookID); u != "" {
 		book["cover"] = u
 	}
-	if rec.Comic {
-		book["comic"] = true
+	comic := rec.Comic
+	if known := reclassifyComicKnown(bookID, append([]string(nil), t.rec.ChapterIDs...)); known == comicFalse || known == comicTrue {
+		comic = known == comicTrue
 	}
-	if rec.ComicLayout != "" {
-		book["comicLayout"] = rec.ComicLayout
+	if comic {
+		book["comic"] = true
+		if rec.ComicLayout != "" {
+			book["comicLayout"] = rec.ComicLayout
+		}
 	}
 	return book, true
 }
+
+const (
+	comicFalse = iota
+	comicTrue
+	comicUnknown
+)
 
 // NoteShelf 记下书名外的两个字段：断网时详情页至少还有作者和分类可看。
 func NoteMeta(bookID, author, category string) {

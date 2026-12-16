@@ -29,11 +29,18 @@ import (
 type Service struct {
 	api *appapi.AppApi
 	// narrationAPI 仅用于替换真人主播响应来源；生产环境始终为 nil。
-	narrationAPI audioNarrationProvider
-	audioInfoAPI audioPlayInfoProvider
+	narrationAPI        audioNarrationProvider
+	audioInfoAPI        audioPlayInfoProvider
+	narrationCatalogAPI interface {
+		NarrationCatalog(abookID string) ([]appapi.NarrationEpisode, error)
+	}
 	prepareAudio func(itemID, toneID, srcURL, key string, logf func(string, ...any)) (string, error)
 	audioPrepMu  sync.Mutex
 	audioPreps   map[string]*audioPrepCall
+	preheatMu    sync.Mutex
+	preheatQueue []string
+	preheatDoing map[string]bool
+	preheating   bool
 	// detailCache 缓存详情结果：书架/历史一次要对几十本书补详情，
 	// 每次都打 App 接口会撞上 6 秒节流，一本就要等好几秒。
 	detailMu    sync.Mutex
@@ -51,6 +58,8 @@ type Service struct {
 
 type audioNarrationProvider interface {
 	AudioNarration(bookID, itemID, abookID string) (any, error)
+	NarrationScript(abookID, itemID string) (appapi.Chapter, error)
+	NarrationCues(abookID, itemID string) ([]appapi.NarrationCue, error)
 }
 
 type audioPlayInfoProvider interface {
@@ -1274,11 +1283,9 @@ func (s *Service) DramaCommentAdd(targetID, kind, seriesID, text string, score, 
 	if !dramavid.ValidID(id) {
 		return nil, errors.New("目标 ID 格式不正确")
 	}
-	if strings.TrimSpace(text) == "" {
-		return nil, errors.New("评论内容不能为空")
-	}
-	if len([]rune(text)) > 1000 {
-		return nil, errors.New("评论内容超过 1000 字")
+	kind, text, err := appapi.NormalizeDramaCommentInput(kind, text, score)
+	if err != nil {
+		return nil, err
 	}
 	if watchSeconds < 0 {
 		watchSeconds = 0
@@ -1286,6 +1293,25 @@ func (s *Service) DramaCommentAdd(targetID, kind, seriesID, text string, score, 
 	v, err := s.api.DramaCommentAdd(id, kind, seriesID, text, score, watchSeconds, account.GetCookieHeader())
 	if err != nil {
 		return nil, fmt.Errorf("发短剧评论失败: %w", err)
+	}
+	return v, nil
+}
+
+// DramaCommentDelete 删除自己的短剧剧评/集评。
+func (s *Service) DramaCommentDelete(commentID string, serviceID int64) (any, error) {
+	id := strings.TrimSpace(commentID)
+	if id == "" {
+		return nil, errors.New("评论 ID 不能为空")
+	}
+	if !dramavid.ValidID(id) {
+		return nil, errors.New("评论 ID 格式不正确")
+	}
+	if serviceID < 2 || serviceID > 4 {
+		return nil, errors.New("评论类型不正确")
+	}
+	v, err := s.api.DramaCommentDelete(id, int(serviceID), account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("删除短剧评论失败: %w", err)
 	}
 	return v, nil
 }
@@ -1806,6 +1832,110 @@ func (s *Service) attachAudioProxyWithPreheat(m map[string]any, itemID, toneID s
 	}
 }
 
+// QueueAudioPreheat 在真人主播开始播放后登记下一集。
+// 只做一次入队和去重，真正回源由单线程队列执行，避免与当前播放抢 CDN 连接。
+func (s *Service) QueueAudioPreheat(itemIDs []string, toneID string) {
+	if strings.TrimSpace(toneID) == "" {
+		return
+	}
+	s.preheatMu.Lock()
+	seen := make(map[string]bool, len(itemIDs)+len(s.preheatQueue)+len(s.preheatDoing))
+	for _, queued := range s.preheatQueue {
+		itemID, _, ok := strings.Cut(queued, "/")
+		if ok {
+			seen[itemID] = true
+		}
+	}
+	for itemID := range s.preheatDoing {
+		seen[itemID] = true
+	}
+	for _, itemID := range itemIDs {
+		itemID = strings.TrimSpace(itemID)
+		if itemID == "" || seen[itemID] {
+			continue
+		}
+		seen[itemID] = true
+		if _, cached := audiodrm.Cached(itemID, toneID); cached {
+			continue
+		}
+		key := itemID + "/" + toneID
+		s.preheatQueue = append(s.preheatQueue, key)
+		if s.preheatDoing == nil {
+			s.preheatDoing = make(map[string]bool)
+		}
+		s.preheatDoing[itemID] = true
+	}
+	if s.preheating {
+		s.preheatMu.Unlock()
+		return
+	}
+	s.preheating = true
+	s.preheatMu.Unlock()
+	go s.runAudioPreheat()
+}
+
+func (s *Service) runAudioPreheat() {
+	for {
+		s.preheatMu.Lock()
+		if len(s.preheatQueue) == 0 {
+			s.preheating = false
+			s.preheatMu.Unlock()
+			return
+		}
+		key := s.preheatQueue[0]
+		s.preheatQueue = s.preheatQueue[1:]
+		s.preheatMu.Unlock()
+		itemID, toneID, ok := strings.Cut(key, "/")
+		release := func() {
+			s.preheatMu.Lock()
+			delete(s.preheatDoing, itemID)
+			s.preheatMu.Unlock()
+		}
+		if !ok {
+			release()
+			continue
+		}
+		if _, cached := audiodrm.Cached(itemID, toneID); cached {
+			release()
+			continue
+		}
+		if s.api == nil && s.audioInfoAPI == nil && s.prepareAudio == nil {
+			release()
+			continue
+		}
+		// 走 s.PrepareAudio：复用 audioPreps 同集合并，用户紧接着点下一集时不会与预热并发抢同一 CDN。
+		if _, err := s.PrepareAudio(itemID, toneID); err != nil {
+			log.Printf("主播下一集预热 %s/%s 失败: %v", itemID, toneID, err)
+		}
+		release()
+	}
+}
+
+func (s *Service) PreheatNarrationNext(abookID, itemID string) (any, error) {
+	abook := strings.TrimSpace(abookID)
+	item := strings.TrimSpace(itemID)
+	if abook == "" || item == "" {
+		return nil, errors.New("abook_id 与 item_id 都不能为空")
+	}
+	provider := s.narrationCatalogAPI
+	if provider == nil {
+		provider = s.api
+	}
+	episodes, err := provider.NarrationCatalog(abook)
+	if err != nil {
+		return nil, fmt.Errorf("取主播目录失败: %w", err)
+	}
+	next := []string{}
+	for i, episode := range episodes {
+		if episode.ID == item && i+1 < len(episodes) {
+			next = append(next, episodes[i+1].ID)
+			break
+		}
+	}
+	s.QueueAudioPreheat(next, "0")
+	return map[string]any{"queued": len(next), "itemIds": next}, nil
+}
+
 func attachAudioProxyWithPreheat(m map[string]any, itemID, toneID string, preheat bool) {
 	if m == nil {
 		return
@@ -2249,7 +2379,11 @@ func (s *Service) NarrationScript(abookID, itemID string) (any, error) {
 	if strings.TrimSpace(abookID) == "" || strings.TrimSpace(itemID) == "" {
 		return nil, errors.New("abook_id 与 item_id 都不能为空")
 	}
-	ch, err := s.api.NarrationScript(abookID, itemID)
+	provider := audioNarrationProvider(s.api)
+	if s.narrationAPI != nil {
+		provider = s.narrationAPI
+	}
+	ch, err := provider.NarrationScript(abookID, itemID)
 	if err != nil {
 		if appapi.IsNarrationScriptPending(err) {
 			return nil, &codedError{Code: "narration_script_pending", Message: "本集文稿正在制作中，请耐心等待；不影响音频收听"}
@@ -2265,7 +2399,44 @@ func (s *Service) NarrationScript(abookID, itemID string) (any, error) {
 		paras = append(paras, map[string]any{"index": i, "idx": idx, "text": p})
 	}
 	return map[string]any{
-		"abookId": abookID, "itemId": itemID, "paragraphs": paras,
+		"abookId": abookID, "itemId": itemID, "paragraphs": paras, "cached": true,
+	}, nil
+}
+
+// CacheNarrationText 在下载主播音频时同步落盘口播稿与字幕时间轴。
+// 文稿制作中或字幕缺失不会让音频下载失败；返回状态可让前端识别待补项。
+func (s *Service) CacheNarrationText(abookID, itemID string) (any, error) {
+	abook := strings.TrimSpace(abookID)
+	item := strings.TrimSpace(itemID)
+	if abook == "" || item == "" {
+		return nil, errors.New("abook_id 与 item_id 都不能为空")
+	}
+	provider := audioNarrationProvider(s.api)
+	if s.narrationAPI != nil {
+		provider = s.narrationAPI
+	}
+	scriptPending := false
+	scriptError := ""
+	script, scriptErr := provider.NarrationScript(abook, item)
+	if scriptErr != nil {
+		if appapi.IsNarrationScriptPending(scriptErr) {
+			scriptPending = true
+		}
+		scriptError = scriptErr.Error()
+	}
+	cuesError := ""
+	cues, cuesErr := provider.NarrationCues(abook, item)
+	if cuesErr != nil {
+		cuesError = cuesErr.Error()
+	}
+	appapi.RememberNarrationText(abook, item, script, cues)
+	scriptExists, cuesExist, updatedAt := appapi.NarrationTextState(abook, item)
+	return map[string]any{
+		"abookId": abook, "itemId": item,
+		"script": scriptExists, "cues": cuesExist,
+		"pending":     scriptPending,
+		"updatedAt":   updatedAt,
+		"scriptError": scriptError, "cuesError": cuesError,
 	}, nil
 }
 
@@ -2289,7 +2460,11 @@ func (s *Service) NarrationCues(abookID, itemID string) (any, error) {
 	if strings.TrimSpace(abookID) == "" || strings.TrimSpace(itemID) == "" {
 		return nil, errors.New("abook_id 与 item_id 都不能为空")
 	}
-	cues, err := s.api.NarrationCues(abookID, itemID)
+	provider := audioNarrationProvider(s.api)
+	if s.narrationAPI != nil {
+		provider = s.narrationAPI
+	}
+	cues, err := provider.NarrationCues(abookID, itemID)
 	if err != nil {
 		return nil, fmt.Errorf("取字幕时间轴失败: %w", err)
 	}

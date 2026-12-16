@@ -275,12 +275,7 @@ func Start(api *appapi.AppApi, bookID, title string, chapterIDs []string, opts O
 		t.rec.Cover = opts.Cover
 	}
 	// 已落盘的章节先算进进度，续传时进度条不会从 0 开始
-	done := 0
-	for _, id := range chapterIDs {
-		if chapters.HasChapter(id) {
-			done++
-		}
-	}
+	done := chapters.CachedCount(chapterIDs, bookID)
 	t.removed = false
 	t.rec = record{
 		Item: Item{
@@ -454,7 +449,6 @@ func (t *task) downloadImages(images []appapi.ComicImage) {
 	}
 
 	t.mu.Lock()
-	t.rec.Comic = true
 	t.rec.Images += len(queue)
 	t.mu.Unlock()
 
@@ -550,11 +544,14 @@ func Status(bookID string) (Item, bool) {
 	t.mu.Unlock()
 	// 实时数一遍本地已有多少章，用户点下载后在离线页能看见「已缓存」往上走
 	if len(ids) > 0 {
-		it.Cached = chapters.CachedCount(ids)
+		it.Cached = chapters.CachedCount(ids, it.BookID)
 	}
 	// 1.3.0 之前落的记录没有 chapters 字段，用登记的章节数补上
 	if it.Chapters == 0 {
 		it.Chapters = len(ids)
+	}
+	if known := reclassifyComicKnown(it.BookID, ids); known == comicFalse || known == comicTrue {
+		it.Comic = known == comicTrue
 	}
 	fillComicLayout(t, &it, ids)
 	return it, true
@@ -577,12 +574,22 @@ func List() []Item {
 		ids := append([]string(nil), t.rec.ChapterIDs...)
 		t.mu.Unlock()
 		if len(ids) > 0 {
-			it.Cached = chapters.CachedCount(ids)
+			it.Cached = chapters.CachedCount(ids, it.BookID)
 		}
 		if it.Chapters == 0 {
 			it.Chapters = len(ids)
 		}
 		fillComicLayout(t, &it, ids)
+		if known := reclassifyComicKnown(it.BookID, ids); known == comicFalse || known == comicTrue {
+			comic := known == comicTrue
+			if comic != it.Comic {
+				it.Comic = comic
+				t.mu.Lock()
+				t.rec.Comic = comic
+				t.mu.Unlock()
+				save(t)
+			}
+		}
 		// 封面已经落盘就换成同源地址，断网时书架上的离线卡片才不会是一堆白框
 		if u := CoverURL(it.BookID); u != "" {
 			it.Cover = u

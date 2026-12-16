@@ -136,8 +136,20 @@ func flattenComment(c any, isReply bool) any {
 	}
 	serviceID := fcutil.Num(at(cm, "service_id"))
 	if serviceID == 0 {
-		serviceID = 1
+		// 短剧评论的 service_id 与 data_type 同源（2=剧评正文 / 3=纯评分 / 4=集评），
+		// 上游偶发缺失时按 data_type 兜底，回退成 1（小说段评）会导致删除短剧评论类型不符。
+		switch fcutil.Num(at(c, "data_type")) {
+		case 2, 3, 4:
+			serviceID = fcutil.Num(at(c, "data_type"))
+		default:
+			serviceID = 1
+		}
 	}
+	score := fcutil.Num(at(c, "expand", "score"))
+	if score == 0 {
+		score = fcutil.Num(at(c, "score"))
+	}
+	scoreSuffix := fcutil.StrOf(fcutil.Or(at(c, "expand", "score_suffix_text"), at(c, "score_suffix_text"), nil))
 	text := any("")
 	if ct := at(cm, "content", "text"); fcutil.Truthy(ct) {
 		text = ct
@@ -150,7 +162,7 @@ func flattenComment(c any, isReply bool) any {
 	if rn := at(replyTo, "user_name"); fcutil.Truthy(rn) {
 		replyToName = rn
 	}
-	return map[string]any{
+	out := map[string]any{
 		"id":          fcutil.StrOf(ownID),
 		"isReply":     isReply,
 		"userId":      fcutil.StrOf(fcutil.Or(at(user, "user_id"), at(base, "user_id"), nil)),
@@ -168,7 +180,13 @@ func flattenComment(c any, isReply bool) any {
 		"replyCount":  fcutil.NumJSON(fcutil.Num(at(stat, "reply_count"))),
 		"authorLiked": fcutil.Truthy(at(c, "user_action", "author")),
 		"replyTo":     replyToName,
+		"score":       fcutil.NumJSON(score),
+		"scoreSuffix": scoreSuffix,
 	}
+	if canDelete := at(c, "can_user_del"); canDelete != nil {
+		out["canDelete"] = fcutil.Truthy(canDelete)
+	}
+	return out
 }
 
 // paraBusiness 段评定位参数（对应 appapi.rs para_business）

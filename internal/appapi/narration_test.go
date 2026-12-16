@@ -33,9 +33,14 @@ func TestNarrationScriptCacheRoundTrip(t *testing.T) {
 	}
 	wantCues := []NarrationCue{{Para: 1, Start: 1000, End: 2000}}
 	saveNarrationCuesCache("7699833705317125144", "7702119667120407102", wantCues)
+	saveNarrationTextState("7699833705317125144", "7702119667120407102", true, true)
 	gotCues, ok := loadNarrationCuesCache("7699833705317125144", "7702119667120407102")
 	if !ok || !reflect.DeepEqual(gotCues, wantCues) {
 		t.Fatalf("字幕缓存往返不符：ok=%v got=%+v", ok, gotCues)
+	}
+	scriptExists, cuesExist, updatedAt := NarrationTextState("7699833705317125144", "7702119667120407102")
+	if !scriptExists || !cuesExist || updatedAt <= 0 {
+		t.Fatalf("字幕落盘状态不符：script=%v cues=%v updatedAt=%d", scriptExists, cuesExist, updatedAt)
 	}
 }
 

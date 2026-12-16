@@ -389,10 +389,26 @@ func Reset(itemID string) {
 }
 
 // CachedCount 数一下这批章节里有多少章正文已经在本地。
-func CachedCount(ids []string) int {
+//
+// 传入 bookID 时优先按归档目录逐文件统计，绕开按章节 id 的旧路径索引：
+// 目录迁移、外部拷入或重启后索引尚未建立时，文件仍在磁盘上，不能算未缓存。
+func CachedCount(ids []string, bookID ...string) int {
+	owner := ""
+	if len(bookID) > 0 {
+		owner = bookID[0]
+	}
 	n := 0
 	for _, id := range ids {
-		if HasChapter(id) {
+		hit := false
+		if owner != "" {
+			for _, path := range chapterPathCandidates(id, owner) {
+				if st, err := os.Stat(path); err == nil && !st.IsDir() {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit || HasChapter(id) {
 			n++
 		}
 	}
@@ -422,10 +438,23 @@ func DropImage(md5 string) {
 
 // CachedIDs 给定章节顺序，返回其中正文已经落在本地的那些 id。
 // 目录抽屉用它给每章标「已缓存」，离线页用它算「已缓存章 / 总章」。
-func CachedIDs(ids []string) map[string]bool {
+func CachedIDs(ids []string, bookID ...string) map[string]bool {
+	owner := ""
+	if len(bookID) > 0 {
+		owner = bookID[0]
+	}
 	out := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if HasChapter(id) {
+		hit := false
+		if owner != "" {
+			for _, path := range chapterPathCandidates(id, owner) {
+				if st, err := os.Stat(path); err == nil && !st.IsDir() {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit || HasChapter(id) {
 			out[id] = true
 		}
 	}

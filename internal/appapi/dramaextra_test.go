@@ -1,6 +1,12 @@
 package appapi
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"fanqie-go/internal/fcutil"
+)
 
 // 短剧发送链路的 body 组装：枚举与字段位置一旦写错，服务端只回「参数错误」，
 // 前端看不出所以然。这里把四种场景钉死。
@@ -10,7 +16,7 @@ func TestDramaCommentBodySeries(t *testing.T) {
 	if body["group_id"] != "7617041189329439806" {
 		t.Fatalf("剧评 group_id 应是 seriesId：%#v", body["group_id"])
 	}
-	if body["group_type"] != 1 || body["data_type"] != 3 || body["comment_type"] != 0 || body["commit_source"] != 12 {
+	if body["group_type"] != 1 || body["data_type"] != 2 || body["comment_type"] != 0 || body["commit_source"] != 12 {
 		t.Fatalf("剧评枚举不符：%#v", body)
 	}
 	if _, ok := body["score"]; ok {
@@ -28,8 +34,91 @@ func TestDramaCommentBodySeries(t *testing.T) {
 		t.Fatalf("watch_duration 应是字符串秒数：%#v", bp["trans_param"])
 	}
 	shark, _ := bp["shark_param"].(map[string]any)
-	if shark == nil || shark["type"] != "short_play" || shark["aid"] != AID {
+	if shark == nil || shark["comment_type"] != "playlet_comment" || shark["type"] != nil {
 		t.Fatalf("shark_param 不符：%#v", bp["shark_param"])
+	}
+}
+
+func TestDramaRatingOnlyBodyUsesFakeBookType(t *testing.T) {
+	body := dramaCommentBody("7617041189329439806", "series", "7617041189329439806", "", 8, 0)
+	if body["data_type"] != 3 || body["commit_source"] != 12 {
+		t.Fatalf("rating-only body mismatch: %#v", body)
+	}
+}
+
+func TestNormalizeDramaCommentInput(t *testing.T) {
+	cases := []struct {
+		name    string
+		kind    string
+		text    string
+		score   int
+		wantErr bool
+	}{
+		{name: "剧评正文", kind: "series", text: " 好看 ", score: 8},
+		{name: "纯星级剧评", kind: "series", score: 8},
+		{name: "集评正文", kind: "ep", text: "第一集不错"},
+		{name: "剧评无正文无评分", kind: "series", text: " ", wantErr: true},
+		{name: "集评无正文", kind: "ep", score: 8, wantErr: true},
+		{name: "评分越界", kind: "series", score: 11, wantErr: true},
+		{name: "未知类型", kind: "other", text: "内容", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, text, err := NormalizeDramaCommentInput(tc.kind, tc.text, tc.score)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v，期望错误=%v", err, tc.wantErr)
+			}
+			if err == nil {
+				if kind != tc.kind {
+					t.Fatalf("kind = %q，期望 %q", kind, tc.kind)
+				}
+				if text != strings.TrimSpace(tc.text) {
+					t.Fatalf("text = %q，期望规范化后的 %q", text, strings.TrimSpace(tc.text))
+				}
+			}
+		})
+	}
+}
+
+func TestDramaCommentDeleteBody(t *testing.T) {
+	body := dramaCommentDeleteBody("7719672982832300824", 2)
+	if body["data_type"] != 4 || body["service_id"] != 2 || body["comment_id"] != "7719672982832300824" {
+		t.Fatalf("delete body mismatch: %#v", body)
+	}
+	if _, err := (&AppApi{}).DramaCommentDelete("7719672982832300824", 1, ""); err == nil {
+		t.Fatal("invalid comment service type must be rejected")
+	}
+}
+
+func TestDramaCommentDeleteBodyServiceTypes(t *testing.T) {
+	for _, serviceID := range []int{3, 4} {
+		body := dramaCommentDeleteBody("7719672982832300824", serviceID)
+		if body["data_type"] != 4 || body["service_id"] != serviceID {
+			t.Fatalf("service_id=%d delete body mismatch: %#v", serviceID, body)
+		}
+	}
+}
+
+func TestFlattenCommentCanDeleteIsOptional(t *testing.T) {
+	base := map[string]any{
+		"common": map[string]any{
+			"service_id": json.Number("3"),
+			"content":    map[string]any{"text": ""},
+			"user_info":  map[string]any{"base_info": map[string]any{"user_name": "测试用户"}},
+		},
+	}
+	without, ok := flattenComment(base, false).(map[string]any)
+	if !ok {
+		t.Fatal("flattenComment 返回类型不符")
+	}
+	if _, exists := without["canDelete"]; exists {
+		t.Fatalf("上游未返回 can_user_del 时不应合成 false：%#v", without)
+	}
+
+	base["can_user_del"] = false
+	denied, ok := flattenComment(base, false).(map[string]any)
+	if !ok || denied["canDelete"] != false {
+		t.Fatalf("上游明确禁止删除时应保留 false：%#v", denied)
 	}
 }
 
@@ -108,5 +197,82 @@ func TestDramaReplyBody(t *testing.T) {
 	level2 := dramaReplyBody("7711343220805864510", "root-1", "user-9", "reply-2", "同意")
 	if level2["reply_to_replyid"] != "reply-2" {
 		t.Fatalf("回复楼中楼应带 reply_to_replyid：%#v", level2)
+	}
+}
+
+func TestFlattenCommentServiceIDFallbackByDataType(t *testing.T) {
+	cases := []struct {
+		name     string
+		dataType any
+		want     float64
+	}{
+		{name: "剧评正文", dataType: json.Number("2"), want: 2},
+		{name: "纯评分", dataType: json.Number("3"), want: 3},
+		{name: "集评", dataType: json.Number("4"), want: 4},
+		{name: "小说段评", dataType: json.Number("1"), want: 1},
+		{name: "缺失字段", dataType: nil, want: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			comment := map[string]any{
+				"data_type": tc.dataType,
+				"common": map[string]any{
+					"content": map[string]any{"text": "测试评论"},
+					"user_info": map[string]any{
+						"base_info": map[string]any{"user_name": "测试用户"},
+					},
+				},
+			}
+			flat, ok := flattenComment(comment, false).(map[string]any)
+			if !ok {
+				t.Fatalf("flattenComment 返回类型不符")
+			}
+			if got := fcutil.Num(flat["serviceId"]); got != tc.want {
+				t.Fatalf("serviceId = %v，期望 %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFlattenCommentServiceIDKeepsCommon(t *testing.T) {
+	comment := map[string]any{
+		"data_type": json.Number("3"),
+		"common": map[string]any{
+			"service_id": json.Number("4"),
+			"content":    map[string]any{"text": "集评"},
+			"user_info": map[string]any{
+				"base_info": map[string]any{"user_name": "测试用户"},
+			},
+		},
+	}
+	flat, ok := flattenComment(comment, false).(map[string]any)
+	if !ok {
+		t.Fatalf("flattenComment 返回类型不符")
+	}
+	if got := fcutil.Num(flat["serviceId"]); got != 4 {
+		t.Fatalf("common.service_id 有值时不应被 data_type 覆盖：%v", got)
+	}
+}
+
+func TestFlattenReplyServiceIDFallbackByDataType(t *testing.T) {
+	comment := map[string]any{
+		"data_type": json.Number("4"),
+		"reply_id":  "reply-1",
+		"common": map[string]any{
+			"content": map[string]any{"text": "回复集评"},
+			"user_info": map[string]any{
+				"base_info": map[string]any{"user_name": "测试用户"},
+			},
+		},
+	}
+	flat, ok := flattenComment(comment, true).(map[string]any)
+	if !ok {
+		t.Fatalf("flattenComment 返回类型不符")
+	}
+	if got := fcutil.Num(flat["serviceId"]); got != 4 {
+		t.Fatalf("回复缺 service_id 时应按 data_type 兜底为 4，得到 %v", got)
+	}
+	if got := fcutil.StrOf(flat["id"]); got != "reply-1" {
+		t.Fatalf("回复 id 应取 reply_id，得到 %q", got)
 	}
 }
