@@ -35,6 +35,10 @@ func catalogDir() string {
 }
 
 func catalogPath(bookID string) string {
+	return filepath.Join(fcutil.OfflineDir(), bookID, "catalog.json")
+}
+
+func legacyCatalogPath(bookID string) string {
 	return filepath.Join(catalogDir(), bookID+".json")
 }
 
@@ -44,6 +48,18 @@ func coverDir() string {
 
 // CoverFile 封面落盘路径。bookId 就是书名目录，一张书一张。
 func CoverFile(bookID string) string {
+	newPath := filepath.Join(fcutil.OfflineDir(), bookID, "cover.img")
+	oldPath := filepath.Join(coverDir(), bookID+".img")
+	if _, err := os.Stat(newPath); err == nil {
+		return newPath
+	}
+	if _, err := os.Stat(oldPath); err == nil {
+		return oldPath
+	}
+	return newPath
+}
+
+func legacyCoverPath(bookID string) string {
 	return filepath.Join(coverDir(), bookID+".img")
 }
 
@@ -79,7 +95,7 @@ func SaveCover(bookID, url string) error {
 	if res.Status != 200 || len(res.Body) == 0 {
 		return errCoverEmpty
 	}
-	if err := os.MkdirAll(coverDir(), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(CoverFile(bookID)), 0o755); err != nil {
 		return err
 	}
 	return os.WriteFile(CoverFile(bookID), res.Body, 0o644)
@@ -98,6 +114,9 @@ func readSnapshot(bookID string) catalogSnapshot {
 	}
 	text, err := os.ReadFile(catalogPath(bookID))
 	if err != nil {
+		text, err = os.ReadFile(legacyCatalogPath(bookID))
+	}
+	if err != nil {
 		return snap
 	}
 	if err := json.Unmarshal(text, &snap); err != nil {
@@ -115,10 +134,44 @@ func writeSnapshot(bookID string, snap catalogSnapshot) {
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(catalogDir(), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(catalogPath(bookID)), 0o755); err != nil {
 		return
 	}
 	_ = os.WriteFile(catalogPath(bookID), text, 0o644)
+}
+
+// CatalogFile 是一份目录快照及其书名 ID。
+type CatalogFile struct {
+	BookID string
+	Path   string
+}
+
+// CatalogFiles 同时枚举旧 catalog/<book>.json 和新 <book>/catalog.json。
+func CatalogFiles() []CatalogFile {
+	out := []CatalogFile{}
+	seen := map[string]bool{}
+	add := func(bookID, path string) {
+		if bookID == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		out = append(out, CatalogFile{BookID: bookID, Path: path})
+	}
+	if entries, err := os.ReadDir(catalogDir()); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
+				add(strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name())), filepath.Join(catalogDir(), entry.Name()))
+			}
+		}
+	}
+	if entries, err := os.ReadDir(fcutil.OfflineDir()); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				add(entry.Name(), filepath.Join(fcutil.OfflineDir(), entry.Name(), "catalog.json"))
+			}
+		}
+	}
+	return out
 }
 
 // SaveCatalogBook 记下一次成功的详情（在线时调用）
@@ -178,6 +231,12 @@ func CatalogBook(bookID string) (map[string]any, bool) {
 		}
 	}
 	return out, true
+}
+
+// CatalogDramaSeries 判断一份目录快照是否属于短剧，并返回 seriesID。
+func CatalogDramaSeries(bookID string) (string, bool) {
+	snap := readSnapshot(bookID)
+	return catalogDramaSeries(snap.Book, snap.Chapters, bookID)
 }
 
 // CatalogChapters 取本地快照里的目录

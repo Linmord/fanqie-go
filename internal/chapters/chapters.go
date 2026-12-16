@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -71,6 +72,10 @@ func newCacheState() *cacheState {
 var (
 	cacheMu sync.Mutex
 	cache   *cacheState
+
+	pathMu        sync.Mutex
+	pathIndexRoot string
+	pathIndex     map[string][]string
 )
 
 // withCache 在全局缓存锁内操作（对应 chapters.rs with）
@@ -83,8 +88,148 @@ func withCache(f func(*cacheState)) {
 	f(cache)
 }
 
+func validCacheID(id string) bool {
+	if id == "" || id == "." || id == ".." || len(id) > 160 {
+		return false
+	}
+	if strings.ContainsAny(id, `/\`) || strings.ContainsRune(id, '\x00') {
+		return false
+	}
+	return filepath.Base(id) == id
+}
+
+// chapterFile 保留为旧版平铺路径。新写入走 preferredChapterFile，
+// 读取时仍会检查这里，避免升级后找不到已有正文。
 func chapterFile(id string) string {
+	if !validCacheID(id) {
+		return ""
+	}
 	return filepath.Join(fcutil.ChapterCacheDir(), id+".json")
+}
+
+func preferredChapterFile(id, bookID string) string {
+	if !validCacheID(id) {
+		return ""
+	}
+	if validCacheID(bookID) {
+		return filepath.Join(fcutil.ChapterCacheDir(), bookID, id+".json")
+	}
+	return filepath.Join(fcutil.ChapterCacheDir(), "_items", id, id+".json")
+}
+
+func registeredBookID(id string) string {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if cache == nil {
+		return ""
+	}
+	return cache.books[id].bookID
+}
+
+func ensurePathIndexLocked(root string) {
+	if pathIndexReady(root) {
+		return
+	}
+	pathIndexRoot = root
+	pathIndex = map[string][]string{}
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry == nil || entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
+			return nil
+		}
+		id := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		pathIndex[id] = append(pathIndex[id], path)
+		return nil
+	})
+}
+
+func pathIndexReady(root string) bool {
+	return pathIndex != nil && pathIndexRoot == root
+}
+
+func rememberChapterPath(id, path string) {
+	if id == "" || path == "" {
+		return
+	}
+	root := fcutil.ChapterCacheDir()
+	pathMu.Lock()
+	defer pathMu.Unlock()
+	ensurePathIndexLocked(root)
+	for _, existing := range pathIndex[id] {
+		if existing == path {
+			return
+		}
+	}
+	pathIndex[id] = append(pathIndex[id], path)
+}
+
+func forgetChapterPath(id, path string) {
+	if id == "" || path == "" {
+		return
+	}
+	pathMu.Lock()
+	defer pathMu.Unlock()
+	paths := pathIndex[id]
+	for i, existing := range paths {
+		if existing == path {
+			pathIndex[id] = append(paths[:i], paths[i+1:]...)
+			break
+		}
+	}
+}
+
+// chapterPathCandidates 按当前书目录、未分组目录、旧平铺、其他书目录的顺序
+// 列出可能的副本。章节 id 全局唯一，换书登记或重启后尚未登记时也能找回。
+func chapterPathCandidates(id, bookID string) []string {
+	if !validCacheID(id) {
+		return nil
+	}
+	root := fcutil.ChapterCacheDir()
+	paths := make([]string, 0, 8)
+	seen := map[string]bool{}
+	add := func(path string) {
+		if path == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		paths = append(paths, path)
+	}
+	add(preferredChapterFile(id, bookID))
+	if bookID != "" {
+		add(preferredChapterFile(id, ""))
+	}
+	if validCacheID(id) {
+		add(filepath.Join(fcutil.ChapterCacheDir(), "_items", id+".json"))
+	}
+	add(chapterFile(id))
+	pathMu.Lock()
+	ensurePathIndexLocked(root)
+	indexed := append([]string(nil), pathIndex[id]...)
+	pathMu.Unlock()
+	for _, path := range indexed {
+		add(path)
+	}
+	// 测试或外部工具可能直接放入新文件；只检查当前 ID 的固定位置，不全目录扫描。
+	for _, group := range []string{bookID, "_items"} {
+		if validCacheID(group) {
+			add(filepath.Join(root, group, id+".json"))
+		}
+	}
+	return paths
+}
+
+func findChapterFile(id, bookID string) (string, bool) {
+	for _, path := range chapterPathCandidates(id, bookID) {
+		st, err := os.Stat(path)
+		if err == nil && !st.IsDir() {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+func chapterFileExists(id, bookID string) bool {
+	_, ok := findChapterFile(id, bookID)
+	return ok
 }
 
 // remember 内存 LRU：刷新使用顺序，超 MEM_SIZE 淘汰最旧（对应 chapters.rs remember）
@@ -115,37 +260,67 @@ func readCached(id string) (ChapterData, bool) {
 		withCache(func(c *cacheState) { remember(c, id, hit) })
 		return hit, true
 	}
-	text, err := os.ReadFile(chapterFile(id))
-	if err != nil {
-		return ChapterData{}, false
-	}
-	// 与 Rust serde 必填字段语义对齐：content / paraIdx 缺一不可
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(text, &raw); err != nil {
-		return ChapterData{}, false
-	}
-	if _, has := raw["content"]; !has {
-		return ChapterData{}, false
-	}
-	if _, has := raw["paraIdx"]; !has {
-		return ChapterData{}, false
-	}
 	var data ChapterData
-	if err := json.Unmarshal(text, &data); err != nil {
-		return ChapterData{}, false
+	for _, path := range chapterPathCandidates(id, registeredBookID(id)) {
+		text, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		// 与 Rust serde 必填字段语义对齐：content / paraIdx 缺一不可。
+		// 某个副本损坏时继续尝试旧副本，不让一份坏文件遮住另一份好缓存。
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(text, &raw); err != nil {
+			continue
+		}
+		if _, has := raw["content"]; !has {
+			continue
+		}
+		if _, has := raw["paraIdx"]; !has {
+			continue
+		}
+		if err := json.Unmarshal(text, &data); err != nil {
+			continue
+		}
+		withCache(func(c *cacheState) { remember(c, id, data) })
+		return data, true
 	}
-	withCache(func(c *cacheState) { remember(c, id, data) })
-	return data, true
+	return ChapterData{}, false
 }
 
 // writeCached 写内存与磁盘（对应 chapters.rs write_cached）
-func writeCached(id string, data *ChapterData) {
+func writeCached(id string, data *ChapterData, explicitBookID ...string) {
 	withCache(func(c *cacheState) { remember(c, id, *data) })
-	dir := fcutil.ChapterCacheDir()
+	bookID := ""
+	if len(explicitBookID) > 0 {
+		bookID = explicitBookID[0]
+	}
+	if bookID == "" {
+		bookID = registeredBookID(id)
+	}
+	path := preferredChapterFile(id, bookID)
+	if path == "" {
+		return
+	}
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err == nil {
 		if text, err := json.Marshal(data); err == nil {
-			if err := os.WriteFile(chapterFile(id), text, 0o644); err != nil {
+			if err := os.WriteFile(path, text, 0o644); err != nil {
 				fmt.Fprintf(os.Stderr, "正文缓存写盘失败: %v\n", err)
+				return
+			}
+			rememberChapterPath(id, path)
+			// 新副本写成功后顺手清掉旧平铺或其他书目录里的重复正文。
+			for _, oldPath := range chapterPathCandidates(id, bookID) {
+				if oldPath == path {
+					continue
+				}
+				if err := os.Remove(oldPath); err == nil {
+					forgetChapterPath(id, oldPath)
+					parent := filepath.Dir(oldPath)
+					if parent != fcutil.ChapterCacheDir() {
+						_ = os.Remove(parent)
+					}
+				}
 			}
 		}
 	}
@@ -172,10 +347,7 @@ func HasChapter(itemID string) bool {
 	if itemID == "" {
 		return false
 	}
-	if _, err := os.Stat(chapterFile(itemID)); err == nil {
-		return true
-	}
-	return false
+	return chapterFileExists(itemID, registeredBookID(itemID))
 }
 
 // Reset 丢掉一章的磁盘与内存缓存。离线「删除已缓存数据」要靠它真正把坏内容清掉，
@@ -193,7 +365,27 @@ func Reset(itemID string) {
 			}
 		}
 	})
-	_ = os.Remove(chapterFile(itemID))
+	for _, path := range chapterPathCandidates(itemID, registeredBookID(itemID)) {
+		if err := os.Remove(path); err == nil {
+			forgetChapterPath(itemID, path)
+			// 书目录清空后一并收掉；根目录和仍有其他章节的目录会保留。
+			parent := filepath.Dir(path)
+			if parent != fcutil.ChapterCacheDir() {
+				_ = os.Remove(parent)
+			}
+		} else if os.IsNotExist(err) {
+			forgetChapterPath(itemID, path)
+		}
+	}
+	// 兜底清掉其他书目录里由外部工具放入的同章副本；只匹配当前 ID，不做全量扫描。
+	if matches, err := filepath.Glob(filepath.Join(fcutil.ChapterCacheDir(), "*", itemID+".json")); err == nil {
+		for _, path := range matches {
+			if err := os.Remove(path); err == nil || os.IsNotExist(err) {
+				forgetChapterPath(itemID, path)
+			}
+			_ = os.Remove(filepath.Dir(path))
+		}
+	}
 }
 
 // CachedCount 数一下这批章节里有多少章正文已经在本地。
@@ -214,11 +406,17 @@ func CachedData(itemID string) (ChapterData, bool) {
 
 // DropImage 删掉一张图的明文与取图侧车。
 func DropImage(md5 string) {
-	if p := ImageFile(md5); p != "" {
+	for _, p := range ImageFiles(md5) {
 		_ = os.Remove(p)
+		if p != "" {
+			_ = os.Remove(filepath.Dir(p))
+		}
 	}
-	if p := SourceFile(md5); p != "" {
+	for _, p := range SourceFiles(md5) {
 		_ = os.Remove(p)
+		if p != "" {
+			_ = os.Remove(filepath.Dir(p))
+		}
 	}
 }
 
@@ -332,7 +530,7 @@ func GetChapter(api *appapi.AppApi, itemID string) (ChapterData, error) {
 					if _, busy := cache.inflight[next]; busy {
 						continue
 					}
-					if _, err := os.Stat(chapterFile(next)); err == nil {
+					if chapterFileExists(next, be.bookID) {
 						continue
 					}
 					batch = append(batch, next)
@@ -367,7 +565,7 @@ func GetChapter(api *appapi.AppApi, itemID string) (ChapterData, error) {
 			curErr = err
 		} else if xhtml, ok := got[id]; ok {
 			if data, ok := toData(xhtml); ok {
-				writeCached(id, &data)
+				writeCached(id, &data, bookID)
 				curData, curErr = data, nil
 			} else {
 				curErr = errors.New("该章节未能获取正文")
@@ -391,7 +589,7 @@ func GetChapter(api *appapi.AppApi, itemID string) (ChapterData, error) {
 			if got2, err2 := api.FetchChapters(rest, bookID, 1); err2 == nil {
 				for k, xhtml := range got2 {
 					if data, ok := toData(xhtml); ok {
-						writeCached(k, &data)
+						writeCached(k, &data, bookID)
 						out[k] = data
 					}
 				}
@@ -418,21 +616,43 @@ func GetChapter(api *appapi.AppApi, itemID string) (ChapterData, error) {
 // Prune 启动时清理：超出上限就删最旧的（对应 chapters.rs prune）
 func Prune() {
 	dir := fcutil.ChapterCacheDir()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
 	type fileTime struct {
-		t time.Time
-		p string
+		t  time.Time
+		p  string
+		id string
 	}
-	files := []fileTime{}
-	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
-			continue
+	grouped := map[string][]fileTime{}
+	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry == nil || entry.IsDir() {
+			return nil
 		}
-		files = append(files, fileTime{info.ModTime(), filepath.Join(dir, e.Name())})
+		if !strings.EqualFold(filepath.Ext(entry.Name()), ".json") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil || info.Size() == 0 {
+			return nil
+		}
+		id := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
+		grouped[id] = append(grouped[id], fileTime{
+			t:  info.ModTime(),
+			p:  path,
+			id: id,
+		})
+		return nil
+	})
+	// 同一章可能同时存在书目录、_items 和旧平铺副本。按章节 id 归组，
+	// 只算一个缓存条目；淘汰时整组删除，避免删了新文件却留下旧副本。
+	files := make([]fileTime, 0, len(grouped))
+	for id, copies := range grouped {
+		newest := copies[0]
+		for _, copy := range copies[1:] {
+			if copy.t.After(newest.t) {
+				newest = copy
+			}
+		}
+		newest.id = id
+		files = append(files, newest)
 	}
 	if len(files) <= DISK_SIZE {
 		return
@@ -449,18 +669,39 @@ func Prune() {
 	if len(protected) > 0 {
 		kept = make([]fileTime, 0, len(files))
 		for _, f := range files {
-			id := strings.TrimSuffix(filepath.Base(f.p), ".json")
-			if _, ok := protected[id]; ok {
+			if _, ok := protected[f.id]; ok {
 				continue
 			}
 			kept = append(kept, f)
 		}
 	}
-	sort.SliceStable(kept, func(i, j int) bool { return kept[i].t.Before(kept[j].t) })
+	sort.SliceStable(kept, func(i, j int) bool {
+		if kept[i].t.Equal(kept[j].t) {
+			return kept[i].p < kept[j].p
+		}
+		return kept[i].t.Before(kept[j].t)
+	})
 	// 上限按磁盘上的总文件数算：受保护章节占的名额由未保护的最旧章节让出，
 	// 否则一边保护一边超限，缓存会无限增长。
 	excess := len(files) - DISK_SIZE
-	for i := 0; i < excess && i < len(kept); i++ {
-		_ = os.Remove(kept[i].p)
+	removed := 0
+	for _, f := range kept {
+		if removed >= excess {
+			break
+		}
+		deleted := false
+		for _, copy := range grouped[f.id] {
+			if err := os.Remove(copy.p); err == nil {
+				forgetChapterPath(f.id, copy.p)
+				deleted = true
+				parent := filepath.Dir(copy.p)
+				if parent != dir {
+					_ = os.Remove(parent)
+				}
+			}
+		}
+		if deleted {
+			removed++
+		}
 	}
 }

@@ -36,6 +36,7 @@ import (
 // 那条路用得上：裸流 demuxer 猜不出帧率，得靠「画面帧数 / 时长」反算，不然音画不同步。
 type Source struct {
 	VideoID  string
+	SeriesID string
 	URL      string
 	SpadeA   string
 	Codec    string
@@ -132,14 +133,58 @@ func isHex32(s string) bool {
 	return true
 }
 
-// PathOf 是某一集成品的落盘位置。
+// PathOf 是未知归属剧集的成品位置。已知 seriesID 时写入 SeriesPathOf。
 func PathOf(dir, videoID string) string {
+	return filepath.Join(dir, "_items", videoID, videoID+".mp4")
+}
+
+// SeriesPathOf 把同一部短剧的各集放在一起。
+func SeriesPathOf(dir, seriesID, videoID string) string {
+	return filepath.Join(dir, seriesID, videoID+".mp4")
+}
+
+func legacyPathOf(dir, videoID string) string {
 	return filepath.Join(dir, videoID+".mp4")
+}
+
+func safeVideoID(videoID string) bool {
+	videoID = strings.TrimSpace(videoID)
+	return videoID != "" && videoID != "." && videoID != ".." && filepath.Base(videoID) == videoID
+}
+
+// locatePath 同时查找新的按剧分目录、未知归属目录和旧版平铺文件。
+func locatePath(dir, videoID string) (string, bool) {
+	if !safeVideoID(videoID) {
+		return "", false
+	}
+	candidates := []string{
+		PathOf(dir, videoID),
+		filepath.Join(dir, "_items", videoID+".mp4"),
+		legacyPathOf(dir, videoID),
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, "*", videoID+".mp4")); err == nil {
+		candidates = append(candidates, matches...)
+	}
+	seen := map[string]bool{}
+	for _, path := range candidates {
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		st, err := os.Stat(path)
+		if err == nil && !st.IsDir() {
+			return path, true
+		}
+	}
+	return "", false
 }
 
 // CachedPath 报某一集是否已经转好（顺手把过期文件删掉）。
 func CachedPath(dir, videoID string) (string, bool) {
-	p := PathOf(dir, videoID)
+	p, exists := locatePath(dir, videoID)
+	if !exists {
+		return "", false
+	}
 	st, err := os.Stat(p)
 	if err != nil || st.Size() == 0 {
 		return "", false
@@ -159,7 +204,10 @@ func CachedPath(dir, videoID string) (string, bool) {
 // LocalPath 只看文件是否真实存在，不套转码缓存的 72 小时过期策略。
 // 离线下载的剧集必须一直可用，清理交给设置页的缓存管理。
 func LocalPath(dir, videoID string) (string, bool) {
-	p := PathOf(dir, videoID)
+	p, exists := locatePath(dir, videoID)
+	if !exists {
+		return "", false
+	}
 	st, err := os.Stat(p)
 	if err != nil || st.Size() == 0 {
 		return "", false
@@ -275,13 +323,19 @@ func buildWithProgress(dir string, src Source, logf func(string, ...any), progre
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	outputDir := filepath.Join(dir, "_items")
+	if seriesID := strings.TrimSpace(src.SeriesID); safeVideoID(seriesID) && seriesID != "_items" {
+		outputDir = filepath.Join(dir, seriesID)
+	} else if safeVideoID(src.VideoID) {
+		outputDir = filepath.Join(outputDir, src.VideoID)
+	}
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return "", err
 	}
 	sem <- struct{}{}
 	defer func() { <-sem }()
 
-	enc := filepath.Join(dir, src.VideoID+".enc.part")
+	enc := filepath.Join(outputDir, src.VideoID+".enc.part")
 	start := time.Now()
 	logf("短剧 %s：开始下载密文", src.VideoID)
 	report("downloading", 5)
@@ -293,7 +347,7 @@ func buildWithProgress(dir string, src Source, logf func(string, ...any), progre
 	}
 	defer os.Remove(enc)
 
-	tmp := filepath.Join(dir, src.VideoID+".part.mp4")
+	tmp := filepath.Join(outputDir, src.VideoID+".part.mp4")
 	logf("短剧 %s：下载完成，开始解密转码（%s）", src.VideoID, codecName(src.Codec))
 	report("transcoding", 60)
 	if isVVC(src.Codec) {
@@ -315,7 +369,7 @@ func buildWithProgress(dir string, src Source, logf func(string, ...any), progre
 			return "", fmt.Errorf("转码失败：%w", err)
 		}
 	}
-	out := PathOf(dir, src.VideoID)
+	out := filepath.Join(outputDir, src.VideoID+".mp4")
 	// 落盘前先验一遍：坏产物一旦改名成正式缓存，只有等下次读取才会被 usable() 发现。
 	// 两道：ffprobe 认结构，再抽几帧看亮度——结构合法但整片纯黑的情况真实存在。
 	if ffprobe, _ := FindFFprobe(); !ProbeUsable(ffprobe, tmp) {

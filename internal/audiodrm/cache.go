@@ -3,6 +3,7 @@ package audiodrm
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 // CacheFile 是一章对应音频成品的真实落盘情况。
@@ -22,7 +23,7 @@ func CacheStats(itemIDs []string, toneID string) []CacheFile {
 		}
 		seen[itemID] = true
 		entry := CacheFile{ItemID: itemID}
-		for _, path := range []string{PathOf(itemID, toneID), PathOfM4A(itemID, toneID)} {
+		for _, path := range cachePaths(itemID, toneID) {
 			st, err := os.Stat(path)
 			if err != nil || st.IsDir() {
 				continue
@@ -74,7 +75,7 @@ func ClearCache(itemIDs []string, toneID, keepItemID string) (int, int64, []stri
 func removeCacheFiles(itemID, toneID string) (int, int64, error) {
 	removed := 0
 	var freed int64
-	for _, path := range []string{PathOf(itemID, toneID), PathOfM4A(itemID, toneID)} {
+	for _, path := range cachePaths(itemID, toneID) {
 		st, err := os.Stat(path)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -90,5 +91,6 @@ func removeCacheFiles(itemID, toneID string) (int, int64, error) {
 			freed += st.Size()
 		}
 	}
+	_ = os.Remove(filepath.Dir(PathOf(itemID, toneID)))
 	return removed, freed, nil
 }

@@ -41,6 +41,17 @@ import (
 // 前端就只能「查看原著」跳到第一章——用户报的「本集原著一直跳第一章」就是这个。
 // 所以这里显式把版本参数抬到 7.3.9.32。
 func (a *AppApi) VideoTimePoint(bookID, cookie string) (string, error) {
+	return a.videoTimePoint(bookID, 0, cookie)
+}
+
+// SeriesVideoTimePoint 按剧 series_id 取当前剧自己的逐集映射。
+// 用原著 book_id 查询时，服务端常只返回同一原著下“其他改编剧”的 NovelToVideoMap；
+// req_type=4 才会返回当前 series 的 VideoToNovelMap（2026-12-16 实测）。
+func (a *AppApi) SeriesVideoTimePoint(seriesID, cookie string) (string, error) {
+	return a.videoTimePoint(seriesID, 4, cookie)
+}
+
+func (a *AppApi) videoTimePoint(bookID string, reqType int, cookie string) (string, error) {
 	id := strings.TrimSpace(bookID)
 	if id == "" {
 		return "", errors.New("book_id 不能为空")
@@ -54,6 +65,9 @@ func (a *AppApi) VideoTimePoint(bookID, cookie string) (string, error) {
 		{"update_version_code", "73932"},
 		{"manifest_version_code", "73932"},
 		{"pv_player", "73932"},
+	}
+	if reqType > 0 {
+		extra = append(extra, [2]string{"req_type", strconv.Itoa(reqType)})
 	}
 	return a.CellChange("/reader/video/timepoint/", extra, cookie)
 }

@@ -2,6 +2,12 @@
 
 package audiodrm
 
-import "os/exec"
+import (
+	"os/exec"
 
-func hideCmd(cmd *exec.Cmd) {}
+	"fanqie-go/internal/fcutil"
+)
+
+func hideCmd(cmd *exec.Cmd) {
+	fcutil.PrepareMediaCommand(cmd)
+}

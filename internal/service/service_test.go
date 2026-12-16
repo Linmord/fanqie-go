@@ -1,11 +1,15 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
+	"fanqie-go/internal/audiodrm"
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/offline"
 )
@@ -21,6 +25,32 @@ func TestItemBook(t *testing.T) {
 	}
 	if _, ok := itemBook([]any{}); ok {
 		t.Fatal("非对象应返回 false")
+	}
+}
+
+func TestMergeDramaTimePointRawAddsCurrentSeries(t *testing.T) {
+	base := `{"code":0,"data":{"match_video_id":"other-series","NovelToVideoMap":{"chapter-other":[{"video_id":"other-video"}]}}}`
+	extra := `{"code":0,"data":{"match_video_id":"novel-id","VideoToNovelMap":{"current-video":[{"item_id":"chapter-current","start_para":2}]}}}`
+	merged := mergeDramaTimePointRaw(base, extra)
+	value, err := fcutil.DecodeJSON([]byte(merged))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := dramaTimePointData(value)
+	videos, _ := data["VideoToNovelMap"].(map[string]any)
+	if _, ok := videos["current-video"]; !ok {
+		t.Fatalf("当前剧映射没有合入：%s", merged)
+	}
+	novels, _ := data["NovelToVideoMap"].(map[string]any)
+	if _, ok := novels["chapter-other"]; !ok {
+		t.Fatalf("原著其他改编剧映射被覆盖：%s", merged)
+	}
+}
+
+func TestMergeDramaTimePointRawInvalidLeavesBase(t *testing.T) {
+	base := `{"data":{"VideoToNovelMap":{}}}`
+	if got := mergeDramaTimePointRaw(base, "not-json"); got != base {
+		t.Fatalf("无效额外响应应保留原文，got %s", got)
 	}
 }
 
@@ -142,6 +172,246 @@ func TestAttachAudioProxy(t *testing.T) {
 	}
 }
 
+type fakeNarrationProvider struct {
+	calls int
+	info  map[string]any
+	err   error
+}
+
+func (f *fakeNarrationProvider) AudioNarration(_, _, _ string) (any, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.info, nil
+}
+
+func writeNarrationAudio(t *testing.T, itemID string) {
+	t.Helper()
+	path := audiodrm.PathOf(itemID, "0")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.Repeat([]byte{1}, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func narrationTestInfo() map[string]any {
+	return map[string]any{
+		"url": "", "backupUrl": "https://backup.example/first",
+		"encrypted": true, "encryptionKey": "first-secret", "audioItemId": "audio-1",
+		"duration": json.Number("120"), "sync": "para",
+		"points": []any{map[string]any{"para": json.Number("1"), "start": json.Number("0"), "end": json.Number("60000")}},
+		"segments": []any{
+			map[string]any{
+				"itemId": "audio-1", "title": "001", "index": json.Number("0"),
+				"url": "", "backupUrl": "https://backup.example/first",
+				"encrypted": true, "encryptionKey": "first-secret", "duration": json.Number("120"),
+				"points": []any{
+					map[string]any{"para": json.Number("1"), "start": json.Number("0"), "end": json.Number("60000")},
+					map[string]any{"para": json.Number("2"), "start": json.Number("60000"), "end": json.Number("120000")},
+				},
+			},
+			map[string]any{
+				"itemId": "audio-2", "title": "002", "index": json.Number("1"),
+				"url": "", "backupUrl": "https://backup.example/second",
+				"encrypted": true, "encryptionKey": "second-secret", "duration": json.Number("90"),
+				"points": []any{map[string]any{"para": json.Number("3"), "start": json.Number("0"), "end": json.Number("90000")}},
+			},
+		},
+	}
+}
+
+func TestAudioNarrationNormalizesAndRemembersCompleteSegments(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	provider := &fakeNarrationProvider{info: narrationTestInfo()}
+	svc := &Service{narrationAPI: provider}
+
+	value, err := svc.AudioNarration("book-1", "chapter-1", "abook-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := value.(map[string]any)
+	segments := info["segments"].([]any)
+	if len(segments) != 2 {
+		t.Fatalf("segments 应保留两集：%#v", info["segments"])
+	}
+	allPoints := info["allPoints"].([]any)
+	if len(allPoints) != 3 {
+		t.Fatalf("allPoints 应有 3 个点：%#v", info["allPoints"])
+	}
+	for i, raw := range segments {
+		seg := raw.(map[string]any)
+		itemID := seg["itemId"].(string)
+		wantProxy := "/audio/" + itemID + "?tone=0&v=" + audioProxyVersion
+		if seg["proxyUrl"] != wantProxy {
+			t.Fatalf("第 %d 集 proxyUrl 不符：%#v", i, seg)
+		}
+		if seg["title"] == "" || seg["index"] == nil || seg["duration"] == nil {
+			t.Fatalf("第 %d 集元数据不完整：%#v", i, seg)
+		}
+		if _, ok := seg["encryptionKey"]; ok {
+			t.Fatalf("第 %d 集泄漏密钥：%#v", i, seg)
+		}
+	}
+	firstPoint := allPoints[0].(map[string]any)
+	if firstPoint["segment"] != 0 || firstPoint["audioItemId"] != "audio-1" {
+		t.Fatalf("首个 allPoint 归属不符：%#v", firstPoint)
+	}
+	lastPoint := allPoints[2].(map[string]any)
+	if lastPoint["segment"] != 1 || lastPoint["audioItemId"] != "audio-2" {
+		t.Fatalf("末个 allPoint 归属不符：%#v", lastPoint)
+	}
+
+	entry, ok := audiodrm.NarrationMapping("book-1", "chapter-1", "abook-1")
+	if !ok || entry.AudioItemID != "audio-1" || len(entry.Points) != 1 {
+		t.Fatalf("完整快照未写入映射：ok=%v entry=%+v", ok, entry)
+	}
+	snapshot := entry.Points[0].(map[string]any)
+	if snapshot["schema"] != narrationCacheSchema || len(snapshot["segments"].([]any)) != 2 {
+		t.Fatalf("缓存快照不完整：%#v", snapshot)
+	}
+}
+
+func TestAudioNarrationCacheHitRestoresEverySegmentProxy(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	writeNarrationAudio(t, "audio-1")
+	provider := &fakeNarrationProvider{err: errors.New("缓存命中时不应请求上游")}
+	svc := &Service{narrationAPI: provider}
+
+	if err := audiodrm.RememberNarration("book-cache", "chapter-cache", "abook-cache", "audio-1", []any{map[string]any{
+		"schema": narrationCacheSchema,
+		"sync":   "para",
+		"segments": []any{
+			map[string]any{
+				"itemId": "audio-1", "title": "001", "index": 0, "duration": 120,
+				"points": []any{map[string]any{"para": 1, "start": 0, "end": 60000}},
+			},
+			map[string]any{
+				"itemId": "audio-2", "title": "002", "index": 1, "duration": 90,
+				"points": []any{map[string]any{"para": 2, "start": 0, "end": 90000}},
+			},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	value, err := svc.AudioNarration("book-cache", "chapter-cache", "abook-cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := value.(map[string]any)
+	if info["cached"] != true || info["proxyUrl"] != "/audio/audio-1?tone=0&v="+audioProxyVersion {
+		t.Fatalf("顶层缓存/代理字段不符：%#v", info)
+	}
+	segments := info["segments"].([]any)
+	if len(segments) != 2 || len(info["allPoints"].([]any)) != 2 {
+		t.Fatalf("缓存未恢复完整多段契约：%#v", info)
+	}
+	for i, raw := range segments {
+		seg := raw.(map[string]any)
+		itemID := seg["itemId"].(string)
+		want := "/audio/" + itemID + "?tone=0&v=" + audioProxyVersion
+		if seg["proxyUrl"] != want || seg["url"] != want {
+			t.Fatalf("缓存第 %d 集必须返回代理：%#v", i, seg)
+		}
+		if seg["title"] == "" || seg["index"] == nil || seg["duration"] == nil || seg["points"] == nil {
+			t.Fatalf("缓存第 %d 集字段缺失：%#v", i, seg)
+		}
+	}
+	if provider.calls != 0 {
+		t.Fatalf("完整缓存命中不应重建，实际调用 %d 次", provider.calls)
+	}
+}
+
+func TestAudioNarrationLegacyCacheFallsBackToRebuild(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	writeNarrationAudio(t, "legacy-audio")
+	if err := audiodrm.RememberNarration("book-old", "chapter-old", "abook-old", "legacy-audio", []any{
+		map[string]any{"para": 1, "start": 0, "end": 1000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	provider := &fakeNarrationProvider{info: map[string]any{
+		"audioItemId": "fresh-audio",
+		"url":         "",
+		"duration":    60,
+		"points":      []any{map[string]any{"para": 4, "start": 0, "end": 60000}},
+	}}
+	svc := &Service{narrationAPI: provider}
+
+	value, err := svc.AudioNarration("book-old", "chapter-old", "abook-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider.calls != 1 {
+		t.Fatalf("旧单集缓存必须重建，实际调用 %d 次", provider.calls)
+	}
+	info := value.(map[string]any)
+	if info["audioItemId"] != "fresh-audio" || len(info["segments"].([]any)) != 1 {
+		t.Fatalf("重建结果未统一为 segments：%#v", info)
+	}
+	entry, _ := audiodrm.NarrationMapping("book-old", "chapter-old", "abook-old")
+	if len(entry.Points) != 1 || entry.Points[0].(map[string]any)["schema"] != narrationCacheSchema {
+		t.Fatalf("重建后应升级缓存快照：%+v", entry)
+	}
+}
+
+type fakeAudioInfoProvider struct {
+	infos []map[string]any
+	calls int
+}
+
+func (f *fakeAudioInfoProvider) AudioPlayInfo(_, _ string) (any, error) {
+	index := f.calls
+	f.calls++
+	if index >= len(f.infos) {
+		index = len(f.infos) - 1
+	}
+	return f.infos[index], nil
+}
+
+func TestPrepareAudioRefetchesAndRotatesCDN(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	provider := &fakeAudioInfoProvider{infos: []map[string]any{
+		{"url": "https://cdn.example/main-0", "backupUrl": "https://cdn.example/backup-0", "encryptionKey": "key-0"},
+		{"url": "https://cdn.example/main-1", "backupUrl": "https://cdn.example/backup-1", "encryptionKey": "key-1"},
+	}}
+	var sources, keys []string
+	attempts := 0
+	svc := &Service{
+		audioInfoAPI: provider,
+		prepareAudio: func(_, _, srcURL, key string, _ func(string, ...any)) (string, error) {
+			sources = append(sources, srcURL)
+			keys = append(keys, key)
+			attempts++
+			if attempts < 2 {
+				return "", errors.New("temporary CDN failure")
+			}
+			return "prepared.m4a", nil
+		},
+	}
+
+	path, err := svc.PrepareAudio("audio-1", "0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != "prepared.m4a" || provider.calls != 2 || attempts != 2 {
+		t.Fatalf("path=%q infoCalls=%d prepareCalls=%d", path, provider.calls, attempts)
+	}
+	wantSources := []string{
+		"https://cdn.example/main-0",
+		"https://cdn.example/backup-1",
+	}
+	if !reflect.DeepEqual(sources, wantSources) {
+		t.Fatalf("CDN 轮换顺序 = %#v, want %#v", sources, wantSources)
+	}
+	if !reflect.DeepEqual(keys, []string{"key-0", "key-1"}) {
+		t.Fatalf("每轮应使用最新密钥，得到 %#v", keys)
+	}
+}
+
 func TestMergeShelfItemsDropsDramaPollution(t *testing.T) {
 	novel := map[string]any{"id": "n1", "title": "小说"}
 	dramaPollution := map[string]any{"id": "d1", "title": "旧短剧", "drama": true}
@@ -163,6 +433,52 @@ func TestMergeShelfItemsDropsDramaPollution(t *testing.T) {
 	}
 	if b, _ := itemBook(out[1]); b["id"] != "d1" || b["title"] != "短剧" {
 		t.Fatalf("视频书架条目未正确追加：%#v", out)
+	}
+}
+
+func TestApplyVideoWatchProgress(t *testing.T) {
+	shelf := []any{
+		map[string]any{
+			"book": map[string]any{
+				"id": "d1", "seriesId": "d1", "title": "短剧",
+				"vid": "v1", "episodeCount": json.Number("80"),
+			},
+			"lastReadChapterId":    "",
+			"lastReadChapterTitle": "",
+			"progress":             0,
+			"updatedAt":            "2026-01-01T00:00:00.000Z",
+		},
+	}
+	watch := []any{
+		map[string]any{
+			"book": map[string]any{
+				"id": "d1", "seriesId": "d1", "vid": "v7", "episodeCount": json.Number("80"),
+			},
+			"lastReadChapterId":    "v7",
+			"lastReadChapterTitle": "第7集",
+			"progress":             7.0 / 80.0,
+			"videoIndex":           json.Number("7"),
+			"videoPositionMs":      json.Number("123456"),
+			"videoDurationMs":      json.Number("7200000"),
+			"videoCumulativeMs":    json.Number("9999999"),
+			"updatedAt":            "2026-12-16T10:00:00.000Z",
+		},
+	}
+	applyVideoWatchProgress(shelf, watch)
+
+	item, _ := shelf[0].(map[string]any)
+	if item["lastReadChapterId"] != "v7" || item["lastReadChapterTitle"] != "第7集" {
+		t.Fatalf("观看进度未覆盖：%#v", item)
+	}
+	if item["videoPositionMs"] != json.Number("123456") {
+		t.Fatalf("视频位置未覆盖：%#v", item)
+	}
+	if item["updatedAt"] != "2026-12-16T10:00:00.000Z" {
+		t.Fatalf("updatedAt 未取较新值：%#v", item)
+	}
+	book, _ := itemBook(item)
+	if book["vid"] != "v7" || book["title"] != "短剧" {
+		t.Fatalf("book 合并不符：%#v", book)
 	}
 }
 

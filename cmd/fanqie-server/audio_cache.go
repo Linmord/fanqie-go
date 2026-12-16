@@ -17,6 +17,7 @@ type audioCacheQuery struct {
 	ChapterIDs []string
 	ToneID     string
 	KeepItemID string
+	Direct     bool
 }
 
 type audioCacheKey struct {
@@ -66,6 +67,7 @@ func readAudioCacheQuery(svc *service.Service, p map[string]any) (audioCacheQuer
 		ChapterIDs: audioCacheStrings(p, "chapterIds", "chapter_ids", "chapters"),
 		ToneID:     pickS(p, "toneId", "tone_id", "tone"),
 		KeepItemID: pickS(p, "keepItemId", "keep_item_id", "keep"),
+		Direct:     pickB(p, "direct") || strings.EqualFold(pickS(p, "scope"), "episodes"),
 	}
 	if _, _, _, err := parseAudioCacheTone(q.ToneID); err != nil {
 		return q, err
@@ -109,6 +111,13 @@ func resolveAudioCacheKeys(svc *service.Service, q audioCacheQuery) ([]audioCach
 		keys := make([]audioCacheKey, 0, len(q.ChapterIDs))
 		for _, chapterID := range q.ChapterIDs {
 			keys = append(keys, audioCacheKey{ChapterID: chapterID, ItemID: chapterID})
+		}
+		return keys, cacheTone, nil
+	}
+	if q.Direct {
+		keys := make([]audioCacheKey, 0, len(q.ChapterIDs))
+		for _, itemID := range q.ChapterIDs {
+			keys = append(keys, audioCacheKey{ChapterID: itemID, ItemID: itemID})
 		}
 		return keys, cacheTone, nil
 	}
@@ -232,6 +241,8 @@ func audioCacheParams(r *http.Request) (map[string]any, error) {
 			"chapterIds": q.Get("chapters"),
 			"toneId":     q.Get("tone"),
 			"keepItemId": q.Get("keep"),
+			"direct":     q.Get("direct"),
+			"scope":      q.Get("scope"),
 		}, nil
 	}
 	if r.Method != http.MethodPost {

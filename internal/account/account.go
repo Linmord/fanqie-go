@@ -605,8 +605,12 @@ func GetReadHistory() (any, error) {
 		}
 	}
 
+	// 短剧历史是同一接口的 book_type=2 分栏，单独拉一次再并入；
+	// 拉不到不影响小说历史。
+	videos, _ := GetVideoWatchHistory()
 	if len(order) == 0 {
-		return []any{}, nil
+		sortHistoryItems(videos)
+		return videos, nil
 	}
 
 	// 3) 批量补详情
@@ -615,7 +619,8 @@ func GetReadHistory() (any, error) {
 		return nil, err
 	}
 
-	out := make([]any, 0, len(order))
+	out := make([]any, 0, len(order)+len(videos))
+	seen := make(map[string]bool, len(order))
 	for _, id := range order {
 		item := buildShelfItem(id, details[id], latest[id].progress, 0)
 		// 阅读时间以 read_history 为准：书封页书压根没有 progress 记录，
@@ -629,12 +634,37 @@ func GetReadHistory() (any, error) {
 			item["readSource"] = s
 		}
 		out = append(out, item)
+		seen[id] = true
+	}
+	for _, item := range videos {
+		if id := shelfItemBookID(item); id != "" && !seen[id] {
+			out = append(out, item)
+			seen[id] = true
+		}
 	}
 	// 最近读的排最前
-	sort.SliceStable(out, func(a, b int) bool {
-		return fcutil.StrOf(at(out[a], "readAt")) > fcutil.StrOf(at(out[b], "readAt"))
-	})
+	sortHistoryItems(out)
 	return out, nil
+}
+
+// sortHistoryItems 按 readAt 倒序（没有 readAt 的条目保持相对顺序）。
+func sortHistoryItems(items []any) {
+	sort.SliceStable(items, func(a, b int) bool {
+		return fcutil.StrOf(at(items[a], "readAt")) > fcutil.StrOf(at(items[b], "readAt"))
+	})
+}
+
+// shelfItemBookID 取 BookshelfItem["book"]["id"]。
+func shelfItemBookID(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return ""
+	}
+	b, ok := m["book"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	return fcutil.StrOf(b["id"])
 }
 
 // readHistoryMaxPages 是 read_history/list 翻页的保险上限（每页 500 条，20 页 = 1 万本）
@@ -872,4 +902,256 @@ func UpdateCloudProgress(bookID, itemID string, index int64, progress float64) e
 		return err
 	}
 	return checkCode(js, "同步进度")
+}
+
+const (
+	videoHistoryPageSize = 50
+	videoHistoryMaxPages = 4
+)
+
+// GetVideoWatchHistory 拉短剧观看历史。App 的「历史」接口用 book_type=2 分出短剧，
+// 返回结构与小说历史一致，但字段换成 vid / vid_index / current_play_position。
+func GetVideoWatchHistory() ([]any, error) {
+	if err := ensureLogin(); err != nil {
+		return nil, err
+	}
+	out := make([]any, 0, videoHistoryPageSize)
+	seen := map[string]bool{}
+	offset := 0
+	for page := 0; page < videoHistoryMaxPages; page++ {
+		u := base + "/reading/bookapi/read_history/list/v:version/?" + shelfParams +
+			"&book_type=2&limit=" + strconv.Itoa(videoHistoryPageSize) +
+			"&is_first_load=true&full_field=true"
+		if offset > 0 {
+			u += "&offset=" + strconv.Itoa(offset)
+		}
+		js, err := requestJSON(u, defaultOpts())
+		if err != nil {
+			if page == 0 {
+				return nil, err
+			}
+			break
+		}
+		if err := checkCode(js, "获取短剧历史"); err != nil {
+			if page == 0 {
+				return nil, err
+			}
+			break
+		}
+		data := at(js, "data")
+		arr, _ := at(data, "data_list").([]any)
+		for _, raw := range arr {
+			if fcutil.Truthy(at(raw, "is_delete")) {
+				continue
+			}
+			item, ok := buildVideoHistoryItem(raw)
+			if !ok {
+				continue
+			}
+			id := shelfItemBookID(item)
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, item)
+		}
+		next := fcutil.Num(at(data, "next_offset"))
+		if !fcutil.Truthy(at(data, "has_more")) || len(arr) == 0 || next <= float64(offset) {
+			break
+		}
+		offset = int(next)
+	}
+	return out, nil
+}
+
+// buildVideoHistoryItem 把一条短剧历史整形成前端 BookshelfItem。
+// vid 和 seriesId 都是 int64 级数字，必须保留 json.Number 的字符串形式，
+// 走 float64 会丢精度。
+func buildVideoHistoryItem(raw any) (map[string]any, bool) {
+	seriesID := fcutil.StrOf(at(raw, "book_id_str"))
+	if seriesID == "" || seriesID == "0" {
+		seriesID = fcutil.StrOf(at(raw, "book_id"))
+	}
+	vid := fcutil.StrOf(at(raw, "vid"))
+	if vid == "" || vid == "0" {
+		vid = fcutil.StrOf(at(raw, "item_id"))
+	}
+	if seriesID == "" || seriesID == "0" || vid == "" || vid == "0" {
+		return nil, false
+	}
+
+	index := int64(fcutil.Num(at(raw, "vid_index")))
+	if index < 1 {
+		index = 1
+	}
+	count := int64(fcutil.Num(at(raw, "episode_cnt")))
+	progress := 0.0
+	if count > 0 {
+		progress = math.Min(1, float64(index)/float64(count))
+	}
+	readMs := iso(fcutil.Num(at(raw, "read_timestamp_ms")))
+	episodeCount := json.Number("0")
+	if count > 0 {
+		episodeCount = json.Number(strconv.FormatInt(count, 10))
+	}
+	book := map[string]any{
+		"id":            seriesID,
+		"title":         fcutil.StrOf(at(raw, "book_name")),
+		"author":        "",
+		"cover":         normalizeCover(fcutil.StrOf(at(raw, "thumb_url"))),
+		"description":   "",
+		"category":      "短剧",
+		"wordCount":     json.Number("0"),
+		"status":        "连载中",
+		"latestChapter": "",
+		"drama":         true,
+		"seriesId":      seriesID,
+		"vid":           vid,
+		"episodeCount":  episodeCount,
+	}
+	item := map[string]any{
+		"book":                 book,
+		"lastReadChapterId":    vid,
+		"lastReadChapterTitle": "第" + strconv.FormatInt(index, 10) + "集",
+		"progress":             progress,
+		"addedAt":              readMs,
+		"updatedAt":            readMs,
+		"readAt":               readMs,
+		"videoIndex":           json.Number(strconv.FormatInt(index, 10)),
+		"videoPositionMs":      json.Number(strconv.FormatInt(msInt(fcutil.Num(at(raw, "current_play_position"))), 10)),
+		"videoDurationMs":      json.Number(strconv.FormatInt(msInt(fcutil.Num(at(raw, "duration"))), 10)),
+		"videoCumulativeMs":    json.Number(strconv.FormatInt(msInt(fcutil.Num(at(raw, "player_accumulate_total_time"))), 10)),
+	}
+	return item, true
+}
+
+// msInt 把毫秒数收敛到非负 int64；NaN 记为 0。
+func msInt(v float64) int64 {
+	if v != v || v < 0 {
+		return 0
+	}
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
+// UpdateVideoProgress 上报短剧播放进度。positionMs 是当前集进度，
+// cumulativeMs 是当前集之前各集时长 + 当前集进度，totalMs 是整部总时长。
+// 先走 read_progress/upload（App 的播放进度），再用 read_history/update
+// 兜底建历史行——新剧第一次播放时 upload 不一定能把条目写进历史列表。
+func UpdateVideoProgress(seriesID, videoID string, index, positionMs, cumulativeMs, totalMs, episodeCount int64) error {
+	seriesID = strings.TrimSpace(seriesID)
+	videoID = strings.TrimSpace(videoID)
+	if seriesID == "" || videoID == "" {
+		return errors.New("短剧 id 与剧集 id 不能为空")
+	}
+	if err := ensureLogin(); err != nil {
+		return err
+	}
+	if index < 1 {
+		index = 1
+	}
+	if positionMs < 0 {
+		positionMs = 0
+	}
+	if cumulativeMs < 0 {
+		cumulativeMs = 0
+	}
+	if totalMs < 0 {
+		totalMs = 0
+	}
+	if episodeCount < 0 {
+		episodeCount = 0
+	}
+	nowMs := time.Now().UnixMilli()
+	body := videoProgressUploadBody(seriesID, videoID, index, positionMs, cumulativeMs, nowMs)
+	js, err := requestJSON(base+"/reading/bookapi/read_progress/upload/v:version/?"+shelfParams, bodyOpts(body))
+	if err == nil {
+		err = checkCode(js, "同步短剧进度")
+	}
+	// 兜底接口只认数字 id；非数字 id 直接跳过，不把错误放大。
+	_ = updateVideoHistoryRow(seriesID, videoID, index, positionMs, cumulativeMs, totalMs, episodeCount, nowMs)
+	return err
+}
+
+// videoProgressUploadBody 是 read_progress/upload 的单条上报体。
+// 所有数字都用 json.Number，字符串会被服务端判参数错误。
+func videoProgressUploadBody(seriesID, videoID string, index, positionMs, cumulativeMs, nowMs int64) map[string]any {
+	row := map[string]any{
+		"book_id":                          seriesID,
+		"item_id":                          videoID,
+		"book_type":                        json.Number("2"),
+		"read_timestamp_ms":                json.Number(strconv.FormatInt(nowMs, 10)),
+		"current_play_time":                json.Number(strconv.FormatInt(positionMs, 10)),
+		"player_cumulative_total_duration": json.Number(strconv.FormatInt(cumulativeMs, 10)),
+		"vid_index":                        json.Number(strconv.FormatInt(index, 10)),
+		"page_progress_rate":               json.Number("0"),
+		"paragraph_offset":                 json.Number("0"),
+		"tone_id":                          json.Number("0"),
+		"check_timestamp":                  false,
+		"channel_id":                       json.Number("0"),
+		"cur_channel_id":                   json.Number("0"),
+		"progress_type":                    json.Number("0"),
+		"is_local_book":                    false,
+		"page_index":                       json.Number("0"),
+		"is_listen_mode":                   false,
+		"listen_and_read":                  false,
+	}
+	return map[string]any{
+		"books":      []any{row},
+		"write_mode": json.Number("1"),
+	}
+}
+
+// updateVideoHistoryRow 调 read_history/update 补一条（或幂等刷新）短剧历史。
+func updateVideoHistoryRow(seriesID, videoID string, index, positionMs, cumulativeMs, totalMs, episodeCount, nowMs int64) error {
+	seriesNum, err := strconv.ParseInt(seriesID, 10, 64)
+	if err != nil {
+		return nil
+	}
+	vidNum, err := strconv.ParseInt(videoID, 10, 64)
+	if err != nil {
+		return nil
+	}
+	body := videoHistoryUpdateBody(seriesNum, vidNum, index, positionMs, cumulativeMs, totalMs, episodeCount, nowMs)
+	js, err := requestJSON(base+"/reading/bookapi/read_history/update/v:version/?"+shelfParams, bodyOpts(body))
+	if err != nil {
+		return err
+	}
+	return checkCode(js, "补短剧历史")
+}
+
+// videoHistoryUpdateBody 是 read_history/update 的单条历史兜底体。
+func videoHistoryUpdateBody(seriesNum, vidNum, index, positionMs, cumulativeMs, totalMs, episodeCount, nowMs int64) map[string]any {
+	row := map[string]any{
+		"book_id":                      json.Number(strconv.FormatInt(seriesNum, 10)),
+		"book_type":                    json.Number("2"),
+		"is_delete":                    false,
+		"read_timestamp_ms":            json.Number(strconv.FormatInt(nowMs, 10)),
+		"update_timestamp_ms":          json.Number("0"),
+		"recent_reads":                 json.Number("0"),
+		"tone_id":                      json.Number("0"),
+		"current_play_position":        json.Number(strconv.FormatInt(positionMs, 10)),
+		"player_accumulate_total_time": json.Number(strconv.FormatInt(cumulativeMs, 10)),
+		"vid_index":                    json.Number(strconv.FormatInt(index, 10)),
+		"vid":                          json.Number(strconv.FormatInt(vidNum, 10)),
+		"content_type":                 json.Number("1"),
+		"episode_cnt":                  json.Number(strconv.FormatInt(episodeCount, 10)),
+		"duration":                     json.Number(strconv.FormatInt(totalMs, 10)),
+		"series_play_cnt":              json.Number("0"),
+		"retain_video_play_time":       json.Number("0"),
+		"digged_count":                 json.Number("0"),
+		"user_digg":                    false,
+		"is_listen_mode":               false,
+		"is_multi_season":              json.Number("0"),
+		"season_index":                 json.Number("0"),
+		"chapter_index":                json.Number("0"),
+		"is_interactive_game":          false,
+		"origin_novel_book_id":         json.Number("0"),
+		"meet_guide_comment_tag":       false,
+		"user_playlet_comment_flag":    false,
+		"use_soft_delete":              false,
+	}
+	return map[string]any{"update_datas": []any{row}}
 }

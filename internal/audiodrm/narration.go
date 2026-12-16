@@ -32,7 +32,9 @@ func narrationKey(bookID, itemID, abookID string) string {
 }
 
 func narrationFile() string {
-	return filepath.Join(Dir(), "narration-map.json")
+	// v2：旧版按模糊标题/位置比例兜底，曾把多章正文映射到同一集主播音频。
+	// 换文件名让旧错误映射整体失效，重新按精确标题建立映射。
+	return filepath.Join(Dir(), "narration-map-v2.json")
 }
 
 // loadNarrationsLocked 惰性读取；数据目录迁移后按新路径重新加载。

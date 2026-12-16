@@ -336,7 +336,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 	// dramaTimePoint(bookId): episode-to-chapter mapping.
 	m["dramaTimePoint"] = func(p map[string]any) (any, error) {
-		return svc.DramaTimePoint(pickS(p, "bookId", "book_id"))
+		return svc.DramaTimePoint(
+			pickS(p, "bookId", "book_id"),
+			pickS(p, "seriesId", "series_id"),
+		)
 	}
 	// dramaEmoticon(bookId): app-side emoji pack.
 	m["dramaEmoticon"] = func(p map[string]any) (any, error) {
@@ -452,6 +455,15 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 	m["audioNarration"] = func(p map[string]any) (any, error) {
 		return svc.AudioNarration(pickS(p, "bookId", "book_id"), pickS(p, "itemId", "item_id"), pickS(p, "abookId", "abook_id"))
+	}
+	m["narrationCatalog"] = func(p map[string]any) (any, error) {
+		return svc.NarrationCatalog(pickS(p, "abookId", "abook_id"))
+	}
+	m["narrationScript"] = func(p map[string]any) (any, error) {
+		return svc.NarrationScript(pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"))
+	}
+	m["narrationCues"] = func(p map[string]any) (any, error) {
+		return svc.NarrationCues(pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"))
 	}
 	m["audioCacheStats"] = func(p map[string]any) (any, error) {
 		return audioCacheStats(svc, p)
@@ -633,6 +645,17 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return nil, account.UpdateCloudProgress(
 			pickS(p, "bookId", "book_id"), pickS(p, "itemId", "item_id"),
 			int64(pickN(p, "index")), pickF(p, "progress"),
+		)
+	}
+	m["updateVideoCloudProgress"] = func(p map[string]any) (any, error) {
+		return nil, account.UpdateVideoProgress(
+			pickS(p, "seriesId", "series_id", "bookId", "book_id"),
+			pickS(p, "videoId", "video_id", "itemId", "item_id"),
+			int64(pickN(p, "index")),
+			int64(pickN(p, "positionMs", "position_ms")),
+			int64(pickN(p, "cumulativeMs", "cumulative_ms")),
+			int64(pickN(p, "totalMs", "total_ms")),
+			int64(pickN(p, "episodeCount", "episode_count")),
 		)
 	}
 
@@ -971,6 +994,13 @@ func (g *gateway) mGetAppPaths(p map[string]any) (any, error) {
 // cacheStats 各缓存目录的占用（文件数 + 字节数），设置页展示。
 func (g *gateway) mCacheStats(p map[string]any) (any, error) {
 	return fcutil.CacheStats(), nil
+}
+
+func (g *gateway) mMigrateCacheLayout(p map[string]any) (any, error) {
+	if err := fcutil.MigrateLayout(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
 }
 
 // clearCache 清掉某个缓存子目录。kind: chapters/images/offline/audio/drama/fonts。

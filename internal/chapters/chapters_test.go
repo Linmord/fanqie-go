@@ -1,6 +1,7 @@
 package chapters
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -58,6 +59,75 @@ func TestWriteReadCached(t *testing.T) {
 	got2, ok := readCached("rt-1")
 	if !ok || !reflect.DeepEqual(got2, data) {
 		t.Fatalf("磁盘命中不符：ok=%v got=%+v", ok, got2)
+	}
+}
+
+func TestChapterPathsByBookAndLegacyFallback(t *testing.T) {
+	resetCache(t)
+	data := ChapterData{Content: "按书归档", ParaIdx: []int64{0, -1}}
+	RegisterBook("bk-dir", []string{"ch-dir"})
+	writeCached("ch-dir", &data)
+
+	newPath := filepath.Join(fcutil.ChapterCacheDir(), "bk-dir", "ch-dir.json")
+	if _, err := os.Stat(newPath); err != nil {
+		t.Fatalf("新正文应写入书目录：%v", err)
+	}
+	if _, err := os.Stat(chapterFile("ch-dir")); !os.IsNotExist(err) {
+		t.Fatal("新写入不应再铺平在缓存根目录")
+	}
+
+	cacheMu.Lock()
+	cache = newCacheState()
+	cacheMu.Unlock()
+	got, ok := readCached("ch-dir")
+	if !ok || got.Content != data.Content {
+		t.Fatalf("书目录缓存读取失败：ok=%v got=%+v", ok, got)
+	}
+
+	if err := os.Remove(newPath); err != nil {
+		t.Fatal(err)
+	}
+	legacyData := ChapterData{Content: "旧平铺", ParaIdx: []int64{1}}
+	raw, err := json.Marshal(legacyData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(chapterFile("ch-dir"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cacheMu.Lock()
+	cache = newCacheState()
+	cacheMu.Unlock()
+	got, ok = readCached("ch-dir")
+	if !ok || got.Content != legacyData.Content {
+		t.Fatalf("旧平铺缓存应继续可读：ok=%v got=%+v", ok, got)
+	}
+
+	otherPath := filepath.Join(fcutil.ChapterCacheDir(), "bk-other", "ch-dir.json")
+	if err := os.MkdirAll(filepath.Dir(otherPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeCached("ch-dir", &data)
+	Reset("ch-dir")
+	for _, path := range []string{newPath, chapterFile("ch-dir"), otherPath} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("Reset 应删除所有副本 %s：%v", path, err)
+		}
+	}
+}
+
+func TestUnregisteredChapterUsesItemsDir(t *testing.T) {
+	resetCache(t)
+	writeCached("orphan-1", &ChapterData{Content: "未登记", ParaIdx: []int64{0}})
+	path := filepath.Join(fcutil.ChapterCacheDir(), "_items", "orphan-1", "orphan-1.json")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("未登记章节应写入 _items：%v", err)
+	}
+	if !HasChapter("orphan-1") {
+		t.Fatal("_items 中的章节应可命中")
 	}
 }
 
@@ -152,6 +222,55 @@ func TestPruneKeepsOffline(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "keep-0002.json")); !os.IsNotExist(err) {
 		t.Fatal("未受保护的旧章节应被清理")
+	}
+}
+
+func TestPruneRecursiveAndKeepsNestedOffline(t *testing.T) {
+	resetCache(t)
+	SetProtectFn(nil)
+	defer SetProtectFn(nil)
+
+	base := time.Now().Add(-2 * time.Hour)
+	protectedID := "nested-0000"
+	protected := map[string]struct{}{protectedID: {}}
+	SetProtectFn(func() map[string]struct{} { return protected })
+
+	for i := 0; i < DISK_SIZE+2; i++ {
+		group := "bk-nested"
+		if i%2 == 1 {
+			group = "_items"
+		}
+		id := fmt.Sprintf("nested-%04d", i)
+		dir := filepath.Join(fcutil.ChapterCacheDir(), group)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, id+".json")
+		if err := os.WriteFile(p, []byte(`{"content":"x","paraIdx":[0]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		st := base.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(p, st, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	Prune()
+
+	protectedPath := filepath.Join(fcutil.ChapterCacheDir(), "bk-nested", protectedID+".json")
+	if _, err := os.Stat(protectedPath); err != nil {
+		t.Fatalf("书目录中的离线章节不应删除：%v", err)
+	}
+	oldPath := filepath.Join(fcutil.ChapterCacheDir(), "_items", "nested-0001.json")
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("递归扫描发现的旧章节应被清理：%v", err)
+	}
+	newestGroup := "bk-nested"
+	if (DISK_SIZE+1)%2 == 1 {
+		newestGroup = "_items"
+	}
+	newestPath := filepath.Join(fcutil.ChapterCacheDir(), newestGroup, fmt.Sprintf("nested-%04d.json", DISK_SIZE+1))
+	if _, err := os.Stat(newestPath); err != nil {
+		t.Fatalf("最新章节应保留：%v", err)
 	}
 }
 

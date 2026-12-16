@@ -47,6 +47,11 @@ const oggFormatVersion = "v2"
 
 // PathOf 纯 Go 路径的成品：Ogg Opus，浏览器原生支持。
 func PathOf(itemID, toneID string) string {
+	return filepath.Join(Dir(), itemID, itemID+"-"+toneID+"."+oggFormatVersion+".ogg")
+}
+
+// legacyPathOfV2 是按章节分目录之前的 v2 Ogg 缓存路径，只用于读取和清理。
+func legacyPathOfV2(itemID, toneID string) string {
 	return filepath.Join(Dir(), itemID+"-"+toneID+"."+oggFormatVersion+".ogg")
 }
 
@@ -57,7 +62,21 @@ func legacyPathOf(itemID, toneID string) string {
 
 // PathOfM4A 是 ffmpeg 兜底路径的成品（历史缓存也用它）。
 func PathOfM4A(itemID, toneID string) string {
+	return filepath.Join(Dir(), itemID, itemID+"-"+toneID+".m4a")
+}
+
+func legacyPathOfM4A(itemID, toneID string) string {
 	return filepath.Join(Dir(), itemID+"-"+toneID+".m4a")
+}
+
+func cachePaths(itemID, toneID string) []string {
+	return []string{
+		PathOf(itemID, toneID),
+		PathOfM4A(itemID, toneID),
+		legacyPathOfV2(itemID, toneID),
+		legacyPathOfM4A(itemID, toneID),
+		legacyPathOf(itemID, toneID),
+	}
 }
 
 // audioMinBytes 缓存有效性下限：截断的半章也比这大，真正的空文件不会。
@@ -70,7 +89,7 @@ func Cached(itemID, toneID string) (string, bool) {
 	if st, err := os.Stat(legacyPathOf(itemID, toneID)); err == nil && st.Size() >= audioMinBytes {
 		_ = os.Remove(legacyPathOf(itemID, toneID))
 	}
-	for _, p := range []string{PathOf(itemID, toneID), PathOfM4A(itemID, toneID)} {
+	for _, p := range cachePaths(itemID, toneID) {
 		st, err := os.Stat(p)
 		if err != nil {
 			continue
@@ -92,8 +111,9 @@ type call struct {
 }
 
 var (
-	mu    sync.Mutex
-	calls = map[string]*call{}
+	mu          sync.Mutex
+	calls       = map[string]*call{}
+	prepareGate = make(chan struct{}, 1)
 )
 
 // audioClient 只走 HTTP/1.1，ffmpeg 兜底路径用。
@@ -152,7 +172,11 @@ func Prepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, ...
 	calls[itemID+"/"+toneID] = c
 	mu.Unlock()
 
+	// 同一时刻只允许一个音频回源。连续切集或批量下载时并发请求会被 CDN
+	// 直接断开；单集探测正常而多集同时失败就是这个原因。
+	prepareGate <- struct{}{}
 	c.path, c.err = doPrepare(itemID, toneID, srcURL, encryptionKey, logged)
+	<-prepareGate
 	if c.err != nil {
 		logged("音频 %s/%s 准备失败：%v", itemID, toneID, c.err)
 	}
@@ -169,23 +193,21 @@ func doPrepare(itemID, toneID, srcURL, encryptionKey string, logf func(string, .
 	if err != nil {
 		return "", fmt.Errorf("推导音频密钥失败: %w", err)
 	}
-	if err := os.MkdirAll(Dir(), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(PathOf(itemID, toneID)), 0o755); err != nil {
 		return "", err
 	}
 	start := time.Now()
 
 	// 1. 纯 Go：uTLS 下载 + AES-CTR 解密 + Ogg 封装
-	if p, err := preparePureGo(itemID, toneID, srcURL, keyHex, logf); err == nil {
+	p, downloaded, err := preparePureGo(itemID, toneID, srcURL, keyHex, logf)
+	if err == nil {
 		logf("音频 %s/%s 纯 Go 解密完成，用时 %s", itemID, toneID, time.Since(start).Round(time.Millisecond))
 		return p, nil
-	} else {
-		logf("音频 %s/%s 纯 Go 路径失败，改用 ffmpeg：%v", itemID, toneID, err)
 	}
-
-	// 2. ffmpeg 兜底
-	p, ferr := prepareWithFFmpeg(itemID, toneID, srcURL, keyHex, logf)
+	logf("音频 %s/%s 纯 Go 路径失败，改用 ffmpeg：%v", itemID, toneID, err)
+	p, ferr := prepareWithFFmpeg(itemID, toneID, srcURL, keyHex, downloaded, logf)
 	if ferr != nil {
-		reportProgress(itemID, toneID, "error", 0, 0, -1)
+		reportProgress(itemID, toneID, "retry", 0, 0, 0)
 	}
 	return p, ferr
 }
@@ -206,10 +228,10 @@ func hexToBytes(s string) ([]byte, error) {
 }
 
 // preparePureGo 用纯 Go 完成下载、解密与 Ogg 封装。
-func preparePureGo(itemID, toneID, srcURL, keyHex string, logf func(string, ...any)) (string, error) {
+func preparePureGo(itemID, toneID, srcURL, keyHex string, logf func(string, ...any)) (string, []byte, error) {
 	key, err := hexToBytes(keyHex)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	reportProgress(itemID, toneID, "download", 0, 0, 2)
 	raw, err := audiofetch.Fetch(srcURL, func(loaded, total int64) {
@@ -223,10 +245,10 @@ func preparePureGo(itemID, toneID, srcURL, keyHex string, logf func(string, ...a
 		reportProgress(itemID, toneID, "download", loaded, total, pct)
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if len(raw) < audioMinBytes {
-		return "", fmt.Errorf("下载内容过小：%d 字节", len(raw))
+		return "", nil, fmt.Errorf("下载内容过小：%d 字节", len(raw))
 	}
 	reportProgress(itemID, toneID, "download", int64(len(raw)), int64(len(raw)), 70)
 	reportProgress(itemID, toneID, "decrypt", 0, 0, 72)
@@ -241,23 +263,23 @@ func preparePureGo(itemID, toneID, srcURL, keyHex string, logf func(string, ...a
 		reportProgress(itemID, toneID, "decrypt", int64(done), int64(total), pct)
 	})
 	if err != nil {
-		return "", fmt.Errorf("解密封装失败: %w", err)
+		return "", raw, fmt.Errorf("解密封装失败: %w", err)
 	}
 	tmp := PathOf(itemID, toneID) + ".tmp"
 	if err := os.WriteFile(tmp, ogg, 0o644); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	final := PathOf(itemID, toneID)
 	if err := os.Rename(tmp, final); err != nil {
 		_ = os.Remove(tmp)
-		return "", err
+		return "", nil, err
 	}
 	reportProgress(itemID, toneID, "done", 0, 0, 100)
-	return final, nil
+	return final, nil, nil
 }
 
 // prepareWithFFmpeg 是兜底：ffmpeg 直接从 URL 拉流 + 解密 + 转 AAC。
-func prepareWithFFmpeg(itemID, toneID, srcURL, keyHex string, logf func(string, ...any)) (string, error) {
+func prepareWithFFmpeg(itemID, toneID, srcURL, keyHex string, downloaded []byte, logf func(string, ...any)) (string, error) {
 	ff, err := dramavid.FindFFmpeg()
 	if err != nil {
 		return "", err
@@ -265,17 +287,29 @@ func prepareWithFFmpeg(itemID, toneID, srcURL, keyHex string, logf func(string, 
 	// ffmpeg 的转码进度不解析，交给前端显示不确定动画
 	reportProgress(itemID, toneID, "transcode", 0, 0, -1)
 	// ffmpeg 靠扩展名认容器，临时文件必须以 .m4a 结尾
-	tmp := filepath.Join(Dir(), itemID+"-"+toneID+".tmp.m4a")
+	tmp := filepath.Join(filepath.Dir(PathOfM4A(itemID, toneID)), itemID+"-"+toneID+".tmp.m4a")
 	start := time.Now()
-	srcDur := probeDuration(srcURL)
+	source := srcURL
+	srcDur := 0.0
+	attempts := 3
+	if len(downloaded) > 0 {
+		source = filepath.Join(filepath.Dir(PathOfM4A(itemID, toneID)), itemID+"-"+toneID+".encrypted.m4a")
+		if err := os.WriteFile(source, downloaded, 0o644); err != nil {
+			return "", err
+		}
+		defer os.Remove(source)
+		attempts = 1
+	} else {
+		srcDur = probeDuration(srcURL)
+	}
 	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		out, ferr := runFFmpegDecrypt(ff, keyHex, srcURL, tmp)
+	for attempt := 1; attempt <= attempts; attempt++ {
+		out, ferr := runFFmpegDecrypt(ff, keyHex, source, tmp)
 		if ferr != nil {
 			lastErr = fmt.Errorf("ffmpeg 拉流转码失败：%v：%s", ferr, tail(out, 200))
 			logf("音频 %s/%s %s(第 %d 次)", itemID, toneID, lastErr.Error(), attempt)
 			os.Remove(tmp)
-			if attempt < 3 {
+			if attempt < attempts {
 				time.Sleep(time.Duration(attempt) * 2 * time.Second)
 			}
 			continue
@@ -284,7 +318,7 @@ func prepareWithFFmpeg(itemID, toneID, srcURL, keyHex string, logf func(string, 
 			lastErr = fmt.Errorf("转码不完整 %.1f/%.1f 秒", got, srcDur)
 			logf("音频 %s/%s %s(第 %d 次)", itemID, toneID, lastErr.Error(), attempt)
 			os.Remove(tmp)
-			if attempt < 3 {
+			if attempt < attempts {
 				time.Sleep(time.Duration(attempt) * 2 * time.Second)
 			}
 			continue
@@ -307,17 +341,26 @@ func runFFmpegDecrypt(ff, key, url, out string) (string, error) {
 	args := []string{
 		"-y", "-v", "error",
 		"-protocol_whitelist", "file,http,https,tcp,tls,crypto",
-		"-user_agent", audioUA,
+	}
+	args = appendAudioUserAgent(args, url)
+	args = append(args,
 		"-decryption_key", key,
 		"-i", url,
 		"-vn", "-c:a", "aac", "-b:a", "128k",
 		"-movflags", "+faststart",
 		out,
-	}
+	)
 	hideCmdCmd := exec.Command(ff, args...)
 	hideCmd(hideCmdCmd)
 	o, err := hideCmdCmd.CombinedOutput()
 	return string(o), err
+}
+
+func appendAudioUserAgent(args []string, target string) []string {
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		return append(args, "-user_agent", audioUA)
+	}
+	return args
 }
 
 // download 只在极少数需要本地密文的场景用，正常路径走 audiofetch。
@@ -360,10 +403,13 @@ func probeDuration(target string) float64 {
 	if err != nil {
 		return 0
 	}
-	cmd := exec.Command(fp, "-v", "error",
-		"-user_agent", audioUA,
+	args := []string{"-v", "error"}
+	args = appendAudioUserAgent(args, target)
+	args = append(args,
 		"-show_entries", "format=duration",
-		"-of", "default=noprint_wrappers=1:nokey=1", target)
+		"-of", "default=noprint_wrappers=1:nokey=1", target,
+	)
+	cmd := exec.Command(fp, args...)
 	hideCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
