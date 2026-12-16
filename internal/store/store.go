@@ -222,6 +222,54 @@ func SaveAppState(state any) any {
 	return state
 }
 
+const maxBackgroundImageBytes = 4 * 1024 * 1024
+
+func backgroundImagePath() string {
+	return filepath.Join(fcutil.ConfigDir(), "background-image.bin")
+}
+
+func GetBackgroundImage() []byte {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	data, err := os.ReadFile(backgroundImagePath())
+	if err != nil || len(data) == 0 || len(data) > maxBackgroundImageBytes {
+		return nil
+	}
+	out := make([]byte, len(data))
+	copy(out, data)
+	return out
+}
+
+func SaveBackgroundImage(data []byte) error {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	if len(data) == 0 {
+		return errors.New("background image is empty")
+	}
+	if len(data) > maxBackgroundImageBytes {
+		return errors.New("background image is too large")
+	}
+	dir := fcutil.ConfigDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := backgroundImagePath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, backgroundImagePath())
+}
+
+func RemoveBackgroundImage() error {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	err := os.Remove(backgroundImagePath())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
 // GetBookmarks 书签只存本地：{ [bookId]: Bookmark[] }
 func GetBookmarks(bookID string) any {
 	storeMu.Lock()

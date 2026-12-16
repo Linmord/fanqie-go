@@ -360,14 +360,10 @@ func DramaList() []DramaItem {
 			return nil
 		}
 		meta, ok := mappings[videoID]
+		// 没有 manifest 归属的 mp4 绝不猜剧名。旧版按父目录纯数字回退，会把
+		// 早期 _items/<videoId>/<videoId>.mp4 显示成以 videoId 为标题的无名剧。
 		if !ok || meta.SeriesID == "" {
-			parentDir := filepath.Dir(path)
-			parent := filepath.Base(parentDir)
-			if parentDir != filepath.Clean(dramaDir()) && parent != "_items" && validDramaFileID(parent) {
-				meta = DramaMeta{SeriesID: parent}
-			} else {
-				return nil
-			}
+			return nil
 		}
 		info, err := entry.Info()
 		if err != nil || info.Size() <= 0 {

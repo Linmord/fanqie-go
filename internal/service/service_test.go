@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fanqie-go/internal/appapi"
+	"fanqie-go/internal/audiodrm"
+	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/netstate"
+	"fanqie-go/internal/offline"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
-
-	"fanqie-go/internal/audiodrm"
-	"fanqie-go/internal/fcutil"
-	"fanqie-go/internal/offline"
+	"time"
 )
 
 // 历史页与书架页共用同一形状，itemBook 必须能稳定取出 book 子对象。
@@ -60,7 +63,6 @@ func TestApplyComicDetail(t *testing.T) {
 	if entry["comic"] != true || entry["comicLayout"] != "all" {
 		t.Fatalf("漫画详情回填不符：%#v", entry)
 	}
-
 	plain := map[string]any{
 		"id": "7352804755527191614", "comicCandidate": true,
 		"comic": true, "comicLayout": "vertical",
@@ -81,11 +83,9 @@ func TestEnrichComicCandidates(t *testing.T) {
 		"comicLayout": "all",
 	})
 	s.storeDetail("plain", map[string]any{"comic": false})
-
 	comic := map[string]any{"id": "comic", "comicCandidate": true}
 	plain := map[string]any{"id": "plain", "comicCandidate": true}
 	s.enrichComicCandidates([]any{comic, plain})
-
 	if comic["comic"] != true || comic["comicLayout"] != "all" {
 		t.Fatalf("漫画候选未回填详情：%#v", comic)
 	}
@@ -164,7 +164,6 @@ func TestAttachAudioProxy(t *testing.T) {
 	if _, ok := info["encryptionKey"]; ok {
 		t.Fatalf("返回前必须去掉解密密钥：%#v", info)
 	}
-
 	raw := map[string]any{"url": "https://cdn.example/audio"}
 	attachAudioProxy(raw, "123", "0")
 	if raw["url"] != "https://cdn.example/audio" {
@@ -184,6 +183,36 @@ func (f *fakeNarrationProvider) AudioNarration(_, _, _ string) (any, error) {
 		return nil, f.err
 	}
 	return f.info, nil
+}
+
+func (f *fakeNarrationProvider) NarrationScript(_, _ string) (appapi.Chapter, error) {
+	return appapi.Chapter{Paragraphs: []string{"主播口播稿"}, ParaIdx: []int64{1}}, nil
+}
+
+func (f *fakeNarrationProvider) NarrationCues(_, _ string) ([]appapi.NarrationCue, error) {
+	return []appapi.NarrationCue{{Para: 0, Start: 0, End: 1000}}, nil
+}
+
+type pendingTextNarrationProvider struct {
+	fakeNarrationProvider
+	scriptErr error
+	cuesErr   error
+}
+
+func (f *pendingTextNarrationProvider) NarrationScript(_, _ string) (appapi.Chapter, error) {
+	return appapi.Chapter{}, f.scriptErr
+}
+
+func (f *pendingTextNarrationProvider) NarrationCues(_, _ string) ([]appapi.NarrationCue, error) {
+	return nil, f.cuesErr
+}
+
+type fakeNarrationCatalogProvider struct {
+	episodes []appapi.NarrationEpisode
+}
+
+func (f *fakeNarrationCatalogProvider) NarrationCatalog(_ string) ([]appapi.NarrationEpisode, error) {
+	return f.episodes, nil
 }
 
 func writeNarrationAudio(t *testing.T, itemID string) {
@@ -227,7 +256,6 @@ func TestAudioNarrationNormalizesAndRemembersCompleteSegments(t *testing.T) {
 	fcutil.SetRoot(t.TempDir())
 	provider := &fakeNarrationProvider{info: narrationTestInfo()}
 	svc := &Service{narrationAPI: provider}
-
 	value, err := svc.AudioNarration("book-1", "chapter-1", "abook-1")
 	if err != nil {
 		t.Fatal(err)
@@ -263,7 +291,6 @@ func TestAudioNarrationNormalizesAndRemembersCompleteSegments(t *testing.T) {
 	if lastPoint["segment"] != 1 || lastPoint["audioItemId"] != "audio-2" {
 		t.Fatalf("末个 allPoint 归属不符：%#v", lastPoint)
 	}
-
 	entry, ok := audiodrm.NarrationMapping("book-1", "chapter-1", "abook-1")
 	if !ok || entry.AudioItemID != "audio-1" || len(entry.Points) != 1 {
 		t.Fatalf("完整快照未写入映射：ok=%v entry=%+v", ok, entry)
@@ -274,12 +301,122 @@ func TestAudioNarrationNormalizesAndRemembersCompleteSegments(t *testing.T) {
 	}
 }
 
+func TestAudioNarrationPartsSnapshotRestoresOffline(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	provider := &fakeNarrationProvider{info: map[string]any{
+		"sync": "title",
+		"segments": []any{
+			map[string]any{
+				"itemId": "re0-018", "title": "018 终结与开始（一）", "index": json.Number("18"),
+				"url": "", "backupUrl": "", "encrypted": false, "duration": json.Number("0"), "points": []any{},
+			},
+			map[string]any{
+				"itemId": "re0-019", "title": "019 终结与开始（二）", "index": json.Number("19"),
+				"url": "", "backupUrl": "", "encrypted": false, "duration": json.Number("0"), "points": []any{},
+			},
+		},
+	}}
+	svc := &Service{narrationAPI: provider}
+	value, err := svc.AudioNarration("re0-book", "re0-chapter", "re0-abook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := value.(map[string]any)
+	if info["audioItemId"] != "re0-018" || len(info["segments"].([]any)) != 2 {
+		t.Fatalf("分集结果未保留首集与全部段落：%#v", info)
+	}
+	entry, ok := audiodrm.NarrationMapping("re0-book", "re0-chapter", "re0-abook")
+	if !ok || entry.AudioItemID != "re0-018" || len(entry.Points) != 1 {
+		t.Fatalf("完整分集快照未写入映射：ok=%v entry=%+v", ok, entry)
+	}
+	snapshot := entry.Points[0].(map[string]any)
+	if snapshot["schema"] != narrationCacheSchema || len(snapshot["segments"].([]any)) != 2 {
+		t.Fatalf("缓存快照没有覆盖所有分集：%#v", snapshot)
+	}
+
+	writeNarrationAudio(t, "re0-018")
+	writeNarrationAudio(t, "re0-019")
+	provider.err = errors.New("离线缓存不应请求上游")
+	calls := provider.calls
+	netstate.MarkOffline()
+	defer netstate.MarkOnline()
+	value, err = svc.AudioNarration("re0-book", "re0-chapter", "re0-abook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info = value.(map[string]any)
+	segments := info["segments"].([]any)
+	if info["cached"] != true || len(segments) != 2 || provider.calls != calls {
+		t.Fatalf("离线未完整恢复所有分集：info=%#v calls=%d/%d", info, provider.calls, calls)
+	}
+	for i, want := range []string{"re0-018", "re0-019"} {
+		seg := segments[i].(map[string]any)
+		proxy := "/audio/" + want + "?tone=0&v=" + audioProxyVersion
+		if seg["itemId"] != want || seg["proxyUrl"] != proxy || seg["title"] == "" || seg["points"] == nil {
+			t.Fatalf("离线第 %d 集恢复不完整：%#v", i, seg)
+		}
+	}
+}
+
+func TestAudioNarrationContentRangeSnapshotRestoresOffline(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	provider := &fakeNarrationProvider{info: map[string]any{
+		"sync": "content",
+		"segments": []any{
+			map[string]any{
+				"itemId": "re0-001", "title": "001 开端的终结（一）", "index": json.Number("1"),
+				"url": "", "backupUrl": "", "encrypted": false, "duration": json.Number("0"),
+				"points": []any{}, "startMs": json.Number("6100"), "endMs": json.Number("192620"),
+			},
+		},
+	}}
+	svc := &Service{narrationAPI: provider}
+	value, err := svc.AudioNarration("re0-book", "re0-prologue", "re0-abook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := value.(map[string]any)
+	segments := info["segments"].([]any)
+	first := segments[0].(map[string]any)
+	if fcutil.Num(first["startMs"]) != 6100 || fcutil.Num(first["endMs"]) != 192620 {
+		t.Fatalf("在线结果丢失播放切点：%#v", first)
+	}
+	entry, ok := audiodrm.NarrationMapping("re0-book", "re0-prologue", "re0-abook")
+	if !ok {
+		t.Fatal("内容对齐映射未写入磁盘")
+	}
+	snapshot := entry.Points[0].(map[string]any)
+	cachedSegment := snapshot["segments"].([]any)[0].(map[string]any)
+	if fcutil.Num(cachedSegment["startMs"]) != 6100 || fcutil.Num(cachedSegment["endMs"]) != 192620 {
+		t.Fatalf("快照未保存切点：%#v", cachedSegment)
+	}
+
+	writeNarrationAudio(t, "re0-001")
+	provider.err = errors.New("断网后不应请求上游")
+	calls := provider.calls
+	netstate.MarkOffline()
+	defer netstate.MarkOnline()
+	value, err = svc.AudioNarration("re0-book", "re0-prologue", "re0-abook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info = value.(map[string]any)
+	first = info["segments"].([]any)[0].(map[string]any)
+	if info["cached"] != true || provider.calls != calls {
+		t.Fatalf("离线应直接恢复完整快照：info=%#v calls=%d/%d", info, provider.calls, calls)
+	}
+	if first["proxyUrl"] != "/audio/re0-001?tone=0&v="+audioProxyVersion ||
+		fcutil.Num(first["startMs"]) != 6100 || fcutil.Num(first["endMs"]) != 192620 {
+		t.Fatalf("离线恢复丢失代理或切点：%#v", first)
+	}
+}
+
 func TestAudioNarrationCacheHitRestoresEverySegmentProxy(t *testing.T) {
 	fcutil.SetRoot(t.TempDir())
 	writeNarrationAudio(t, "audio-1")
+	writeNarrationAudio(t, "audio-2")
 	provider := &fakeNarrationProvider{err: errors.New("缓存命中时不应请求上游")}
 	svc := &Service{narrationAPI: provider}
-
 	if err := audiodrm.RememberNarration("book-cache", "chapter-cache", "abook-cache", "audio-1", []any{map[string]any{
 		"schema": narrationCacheSchema,
 		"sync":   "para",
@@ -296,7 +433,6 @@ func TestAudioNarrationCacheHitRestoresEverySegmentProxy(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-
 	value, err := svc.AudioNarration("book-cache", "chapter-cache", "abook-cache")
 	if err != nil {
 		t.Fatal(err)
@@ -325,6 +461,78 @@ func TestAudioNarrationCacheHitRestoresEverySegmentProxy(t *testing.T) {
 	}
 }
 
+func TestAudioNarrationCacheRejectsMissingSegmentFile(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	writeNarrationAudio(t, "audio-1")
+	if err := audiodrm.RememberNarration("book-partial", "chapter-partial", "abook-partial", "audio-1", []any{map[string]any{
+		"schema": narrationCacheSchema,
+		"sync":   "para",
+		"segments": []any{
+			map[string]any{"itemId": "audio-1", "title": "001", "index": 0, "points": []any{}},
+			map[string]any{"itemId": "audio-2", "title": "002", "index": 1, "points": []any{}},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := audiodrm.NarrationMapping("book-partial", "chapter-partial", "abook-partial")
+	if !ok {
+		t.Fatal("测试映射未写入")
+	}
+	if info, complete := cachedNarrationInfo(entry); complete {
+		t.Fatalf("第二集文件缺失时不能返回完整的离线缓存：%#v", info)
+	}
+}
+
+func TestAudioNarrationOfflineRestoresLegacySingleEpisodeCache(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	writeNarrationAudio(t, "legacy-audio-offline")
+	if err := audiodrm.RememberNarration("book-legacy", "chapter-legacy", "abook-legacy", "legacy-audio-offline", []any{
+		map[string]any{"para": json.Number("1"), "start": json.Number("0"), "end": json.Number("1000")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	netstate.MarkOffline()
+	defer netstate.MarkOnline()
+	provider := &fakeNarrationProvider{err: errors.New("断网时不应请求上游")}
+	svc := &Service{narrationAPI: provider}
+	value, err := svc.AudioNarration("book-legacy", "chapter-legacy", "abook-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := value.(map[string]any)
+	if info["cached"] != true || info["proxyUrl"] != "/audio/legacy-audio-offline?tone=0&v="+audioProxyVersion {
+		t.Fatalf("旧缓存未恢复代理：%#v", info)
+	}
+	if provider.calls != 0 {
+		t.Fatalf("断网旧缓存不应回源，实际调用 %d 次", provider.calls)
+	}
+}
+
+func TestAudioOfflineUsesCachedFileAndDoesNotWaitForUpstream(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	writeNarrationAudio(t, "cached-tts")
+	netstate.MarkOffline()
+	defer netstate.MarkOnline()
+
+	svc := &Service{}
+	value, err := svc.AudioPlay("cached-tts", "0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.(map[string]any)["cached"] != true {
+		t.Fatalf("离线缓存字段不符：%#v", value)
+	}
+	if _, err := svc.AudioPlay("missing-tts", "0"); err == nil {
+		t.Fatal("离线且未缓存时应立即报本地无缓存")
+	}
+	if timeline, err := svc.AudioTimeline("book", "missing-tts", "0"); err != nil || len(timeline.([]any)) != 0 {
+		t.Fatalf("离线时间轴应快速返回空：value=%#v err=%v", timeline, err)
+	}
+	if _, err := svc.AudioTones("book"); err == nil {
+		t.Fatal("离线音色列表应失败，让前端转入本地缓存探测")
+	}
+}
+
 func TestAudioNarrationLegacyCacheFallsBackToRebuild(t *testing.T) {
 	fcutil.SetRoot(t.TempDir())
 	writeNarrationAudio(t, "legacy-audio")
@@ -340,7 +548,6 @@ func TestAudioNarrationLegacyCacheFallsBackToRebuild(t *testing.T) {
 		"points":      []any{map[string]any{"para": 4, "start": 0, "end": 60000}},
 	}}
 	svc := &Service{narrationAPI: provider}
-
 	value, err := svc.AudioNarration("book-old", "chapter-old", "abook-old")
 	if err != nil {
 		t.Fatal(err)
@@ -356,6 +563,178 @@ func TestAudioNarrationLegacyCacheFallsBackToRebuild(t *testing.T) {
 	if len(entry.Points) != 1 || entry.Points[0].(map[string]any)["schema"] != narrationCacheSchema {
 		t.Fatalf("重建后应升级缓存快照：%+v", entry)
 	}
+}
+
+func TestCacheNarrationTextPersistsForOffline(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	cacheProvider := &directTextNarrationProvider{
+		script: appapi.Chapter{Paragraphs: []string{"主播口播稿"}, ParaIdx: []int64{1}},
+		cues:   []appapi.NarrationCue{{Para: 0, Start: 0, End: 1000}},
+	}
+	_, _ = cacheProvider.NarrationScript("1234567890", "9876543210")
+	_, _ = cacheProvider.NarrationCues("1234567890", "9876543210")
+	svc := &Service{narrationAPI: cacheProvider}
+	state, err := svc.CacheNarrationText("1234567890", "9876543210")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := state.(map[string]any)
+	if got["script"] != true || got["cues"] != true {
+		t.Fatalf("字幕与口播稿应落盘：%#v", got)
+	}
+	script, err := svc.NarrationScript("1234567890", "9876543210")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if script.(map[string]any)["cached"] != true {
+		t.Fatalf("回读应标记本地缓存：%#v", script)
+	}
+	offline := &Service{narrationAPI: &fakeTextNarrationProvider{}}
+	if _, err := offline.NarrationScript("1234567890", "9876543210"); err != nil {
+		t.Fatalf("断网回读口播稿失败：%v", err)
+	}
+	if _, err := offline.NarrationCues("1234567890", "9876543210"); err != nil {
+		t.Fatalf("断网回读字幕失败：%v", err)
+	}
+}
+
+type directTextNarrationProvider struct {
+	fakeNarrationProvider
+	script appapi.Chapter
+	cues   []appapi.NarrationCue
+}
+
+func (f *directTextNarrationProvider) NarrationScript(_, _ string) (appapi.Chapter, error) {
+	return f.script, nil
+}
+
+func (f *directTextNarrationProvider) NarrationCues(_, _ string) ([]appapi.NarrationCue, error) {
+	return f.cues, nil
+}
+
+func TestCacheNarrationTextPendingKeepsExistingCache(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	svc := &Service{narrationAPI: &directTextNarrationProvider{
+		script: appapi.Chapter{Paragraphs: []string{"已缓存口播稿"}, ParaIdx: []int64{1}},
+		cues:   []appapi.NarrationCue{{Para: 0, Start: 0, End: 1000}},
+	}}
+	if _, err := svc.CacheNarrationText("7699833705317125144", "7702119667120407102"); err != nil {
+		t.Fatal(err)
+	}
+	svc.narrationAPI = &pendingTextNarrationProvider{
+		scriptErr: appapi.NarrationScriptPendingError{},
+		cuesErr:   errors.New("timepoint 101041"),
+	}
+	stateValue, err := svc.CacheNarrationText("7699833705317125144", "7702119667120407102")
+	if err != nil {
+		t.Fatalf("pending 缓存不应让下载失败: %v", err)
+	}
+	if stateValue.(map[string]any)["pending"] != true {
+		t.Fatalf("上游 pending 应反馈给下载任务：%#v", stateValue)
+	}
+	offlineAPI := &appapi.AppApi{}
+	scriptValue, err := offlineAPI.NarrationScript("7699833705317125144", "7702119667120407102")
+	if err != nil {
+		t.Fatalf("pending 不应覆盖已缓存口播稿: %v", err)
+	}
+	if len(scriptValue.Paragraphs) == 0 {
+		t.Fatalf("pending 后口播稿为空: %+v", scriptValue)
+	}
+	cuesValue, err := offlineAPI.NarrationCues("7699833705317125144", "7702119667120407102")
+	if err != nil || len(cuesValue) == 0 {
+		t.Fatalf("pending 不应覆盖已缓存字幕: cues=%+v err=%v", cuesValue, err)
+	}
+}
+
+func TestPreheatNarrationNextDeduplicatesQueue(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	svc := &Service{narrationCatalogAPI: &fakeNarrationCatalogProvider{episodes: []appapi.NarrationEpisode{
+		{ID: "7702119667120407100"},
+		{ID: "7702119667120407101"},
+		{ID: "7702119667120407102"},
+	}}}
+	svc.preheating = true
+	for range 4 {
+		if _, err := svc.PreheatNarrationNext("7699833705317125144", "7702119667120407100"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc.preheatMu.Lock()
+	if len(svc.preheatQueue) != 1 || svc.preheatQueue[0] != "7702119667120407101/0" {
+		svc.preheatMu.Unlock()
+		t.Fatalf("重复预热应只入队一次：%#v", svc.preheatQueue)
+	}
+	svc.preheatQueue = nil
+	svc.preheatMu.Unlock()
+	if _, err := svc.PreheatNarrationNext("7699833705317125144", "7702119667120407100"); err != nil {
+		t.Fatal(err)
+	}
+	svc.preheatMu.Lock()
+	defer svc.preheatMu.Unlock()
+	if len(svc.preheatQueue) != 0 {
+		t.Fatalf("已在处理中的下一集不应重复入队：%#v", svc.preheatQueue)
+	}
+}
+
+func TestRunAudioPreheatUsesPrepareAudioAndIsolatesFailure(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	prepared := make(chan string, 4)
+	var mu sync.Mutex
+	calls := []string{}
+	svc := &Service{
+		audioInfoAPI: &fakeAudioInfoProvider{infos: []map[string]any{
+			{"url": "https://cdn.example/a", "encryptionKey": "key-a"},
+			{"url": "https://cdn.example/b", "encryptionKey": "key-b"},
+		}},
+		prepareAudio: func(id, _, _, _ string, _ func(string, ...any)) (string, error) {
+			mu.Lock()
+			calls = append(calls, id)
+			mu.Unlock()
+			prepared <- id
+			return id + ".m4a", nil
+		},
+	}
+	svc.preheating = true
+	svc.preheatQueue = []string{"audio-a/0", "audio-b/0"}
+	svc.preheatDoing = map[string]bool{"audio-a": true, "audio-b": true}
+	done := make(chan struct{})
+	go func() {
+		svc.runAudioPreheat()
+		close(done)
+	}()
+	for range 2 {
+		select {
+		case id := <-prepared:
+			if id != "audio-a" && id != "audio-b" {
+				t.Fatalf("预热调用了意外的音频项: %s", id)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("等待预热完成超时")
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("预热队列没有结束")
+	}
+	svc.preheatMu.Lock()
+	defer svc.preheatMu.Unlock()
+	if len(svc.preheatQueue) != 0 || len(svc.preheatDoing) != 0 || svc.preheating {
+		t.Fatalf("预热结束后状态未清理：queue=%#v doing=%#v preheating=%v", svc.preheatQueue, svc.preheatDoing, svc.preheating)
+	}
+	if len(calls) != 2 || calls[0] != "audio-a" || calls[1] != "audio-b" {
+		t.Fatalf("预热应按顺序调用 PrepareAudio: %#v", calls)
+	}
+}
+
+type fakeTextNarrationProvider struct{ fakeNarrationProvider }
+
+func (f *fakeTextNarrationProvider) NarrationScript(_, _ string) (appapi.Chapter, error) {
+	return appapi.Chapter{Paragraphs: []string{"主播口播稿"}, ParaIdx: []int64{1}}, nil
+}
+
+func (f *fakeTextNarrationProvider) NarrationCues(_, _ string) ([]appapi.NarrationCue, error) {
+	return []appapi.NarrationCue{{Para: 0, Start: 0, End: 1000}}, nil
 }
 
 type fakeAudioInfoProvider struct {
@@ -392,7 +771,6 @@ func TestPrepareAudioRefetchesAndRotatesCDN(t *testing.T) {
 			return "prepared.m4a", nil
 		},
 	}
-
 	path, err := svc.PrepareAudio("audio-1", "0")
 	if err != nil {
 		t.Fatal(err)
@@ -417,7 +795,6 @@ func TestMergeShelfItemsDropsDramaPollution(t *testing.T) {
 	dramaPollution := map[string]any{"id": "d1", "title": "旧短剧", "drama": true}
 	seriesPollution := map[string]any{"id": "d2", "title": "旧短剧2", "seriesId": "d2"}
 	video := map[string]any{"id": "d1", "title": "短剧", "drama": true}
-
 	items := []any{
 		map[string]any{"book": novel},
 		map[string]any{"book": dramaPollution},
@@ -465,7 +842,6 @@ func TestApplyVideoWatchProgress(t *testing.T) {
 		},
 	}
 	applyVideoWatchProgress(shelf, watch)
-
 	item, _ := shelf[0].(map[string]any)
 	if item["lastReadChapterId"] != "v7" || item["lastReadChapterTitle"] != "第7集" {
 		t.Fatalf("观看进度未覆盖：%#v", item)
@@ -493,7 +869,6 @@ func TestRememberDramaEpisodePersistsManifest(t *testing.T) {
 		Index:        3,
 	}
 	svc.rememberDramaEpisode("service-video-1", meta)
-
 	path := filepath.Join(fcutil.DataDir(), "drama", "_drama-index.json")
 	text, err := os.ReadFile(path)
 	if err != nil {

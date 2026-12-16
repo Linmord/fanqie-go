@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/netstate"
 )
 
 func TestNarrationScriptPendingDetection(t *testing.T) {
@@ -33,9 +34,89 @@ func TestNarrationScriptCacheRoundTrip(t *testing.T) {
 	}
 	wantCues := []NarrationCue{{Para: 1, Start: 1000, End: 2000}}
 	saveNarrationCuesCache("7699833705317125144", "7702119667120407102", wantCues)
+	saveNarrationTextState("7699833705317125144", "7702119667120407102", true, true)
 	gotCues, ok := loadNarrationCuesCache("7699833705317125144", "7702119667120407102")
 	if !ok || !reflect.DeepEqual(gotCues, wantCues) {
 		t.Fatalf("字幕缓存往返不符：ok=%v got=%+v", ok, gotCues)
+	}
+	scriptExists, cuesExist, updatedAt := NarrationTextState("7699833705317125144", "7702119667120407102")
+	if !scriptExists || !cuesExist || updatedAt <= 0 {
+		t.Fatalf("字幕落盘状态不符：script=%v cues=%v updatedAt=%d", scriptExists, cuesExist, updatedAt)
+	}
+}
+
+func TestNarrationCatalogCacheRoundTrip(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	want := []narrationChapter{
+		{id: "1001", title: "第1集", index: 0},
+		{id: "1002", title: "第2集", index: 1},
+	}
+	saveNarrationCatalogCache("7699833705317125144", want)
+	got, ok := loadNarrationCatalogCache("7699833705317125144")
+	if !ok || !reflect.DeepEqual(got, want) {
+		t.Fatalf("目录落盘往返不符：ok=%v got=%+v", ok, got)
+	}
+	if _, ok := loadNarrationCatalogCache("../bad"); ok {
+		t.Fatal("非法目录 id 不应读缓存")
+	}
+}
+
+func TestNarrationCatalogOnlineRefreshesStaleDisk(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	netstate.MarkOnline()
+	defer netstate.MarkOnline()
+	old := []narrationChapter{{id: "1001", title: "第1集", index: 0}}
+	saveNarrationCatalogCache("7699833705317125144", old)
+	fresh := []narrationChapter{
+		{id: "1001", title: "第1集", index: 0},
+		{id: "1002", title: "新增第2集", index: 1},
+	}
+	calls := 0
+	got, err := (&AppApi{}).cachedNarrationCatalogWithFetcher("7699833705317125144", func() ([]narrationChapter, error) {
+		calls++
+		return fresh, nil
+	})
+	if err != nil || !reflect.DeepEqual(got, fresh) || calls != 1 {
+		t.Fatalf("在线应优先刷新上游：calls=%d got=%+v err=%v", calls, got, err)
+	}
+	if cached, ok := loadNarrationCatalogCache("7699833705317125144"); !ok || !reflect.DeepEqual(cached, fresh) {
+		t.Fatalf("刷新后的目录应覆盖磁盘：ok=%v cached=%+v", ok, cached)
+	}
+}
+
+func TestNarrationCatalogFallsBackToDiskOnlyWhenNeeded(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	disk := []narrationChapter{{id: "1001", title: "离线第1集", index: 0}}
+	saveNarrationCatalogCache("7699833705317125145", disk)
+	app := &AppApi{}
+
+	netstate.MarkOffline()
+	defer netstate.MarkOnline()
+	calls := 0
+	got, err := app.cachedNarrationCatalogWithFetcher("7699833705317125145", func() ([]narrationChapter, error) {
+		calls++
+		return nil, errors.New("离线不应调用上游")
+	})
+	if err != nil || !reflect.DeepEqual(got, disk) || calls != 0 {
+		t.Fatalf("离线应直接回退磁盘：calls=%d got=%+v err=%v", calls, got, err)
+	}
+
+	netstate.MarkOnline()
+	got, err = app.cachedNarrationCatalogWithFetcher("7699833705317125145", func() ([]narrationChapter, error) {
+		calls++
+		return nil, errors.New("上游暂时失败")
+	})
+	if err != nil || !reflect.DeepEqual(got, disk) || calls != 1 {
+		t.Fatalf("在线请求失败应回退磁盘：calls=%d got=%+v err=%v", calls, got, err)
+	}
+
+	fresh := []narrationChapter{{id: "1002", title: "网络恢复后的新分集", index: 0}}
+	got, err = app.cachedNarrationCatalogWithFetcher("7699833705317125145", func() ([]narrationChapter, error) {
+		calls++
+		return fresh, nil
+	})
+	if err != nil || !reflect.DeepEqual(got, fresh) || calls != 2 {
+		t.Fatalf("磁盘兜底不应写入内存并遮住恢复后的上游刷新：calls=%d got=%+v err=%v", calls, got, err)
 	}
 }
 

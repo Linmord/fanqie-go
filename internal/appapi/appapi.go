@@ -20,6 +20,7 @@ import (
 
 	"fanqie-go/internal/fcrypto"
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/netstate"
 )
 
 const (
@@ -993,14 +994,59 @@ func (a *AppApi) audioCall(path string, extra [][2]string) (any, error) {
 	return payload, nil
 }
 
-// AudioTones 本书可用的音色：真人主播在前，AI 朗读按官方推荐顺序；
-// key 里带上类型，播放时据此走不同接口（对应 appapi.rs audio_tones）
+// AudioTones 本书可用的音色。bookID 是正文版 id。
+//
+// toneinfo 按 book_id 分侧返回：正文版只给 AI 朗读，有声版只给真人主播。
+// 只查一边就会缺一半——只查有声版时 AI 音色全空，被迫落进 defaultTTSTones，
+// 而那张硬编码表里的音色多数被上游按章拒绝（101019）。
 func (a *AppApi) AudioTones(bookID string) (any, error) {
-	payload, err := a.audioCall("/bookapi/audio/toneinfo/", [][2]string{{"book_id", bookID}})
-	if err != nil {
-		return nil, err
+	return a.AudioTonesFor(bookID, "")
+}
+
+// AudioTonesFor 同时查正文版与有声版，真人主播排在 AI 朗读前面。
+func (a *AppApi) AudioTonesFor(bookID, abookID string) (any, error) {
+	var payloads []any
+	var firstErr error
+	probed := map[string]bool{}
+	for _, id := range []string{strings.TrimSpace(bookID), strings.TrimSpace(abookID)} {
+		if id == "" || probed[id] {
+			continue
+		}
+		probed[id] = true
+		payload, err := a.audioCall("/bookapi/audio/toneinfo/", [][2]string{{"book_id", id}})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		payloads = append(payloads, payload)
 	}
-	data := at(payload, "data")
+	out := collectAudioTones(payloads...)
+	if len(out) == 0 {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
+// collectAudioTones 合并多份 toneinfo 响应：主播在前、AI 在后，按 key 去重。
+func collectAudioTones(payloads ...any) []any {
+	var narrators, tts []any
+	for _, payload := range payloads {
+		data := at(payload, "data")
+		narrators = append(narrators, narratorTones(data)...)
+		tts = append(tts, ttsTones(data)...)
+	}
+	out := dedupeTones(append(narrators, tts...))
+	// 有些书只返回真人主播、不带 tts_tones，但同一章的 AI 音色其实可用。
+	// 补一套官方常用音色，主播缺章时前端才能自动切过去。
+	if !hasKind(out, "tts") {
+		out = append(out, defaultTTSTones()...)
+	}
+	return out
+}
+
+func narratorTones(data any) []any {
 	out := []any{}
 	for _, t := range arrAt(data, "audio_tones") {
 		if !fcutil.Truthy(at(t, "abook_id")) {
@@ -1020,6 +1066,11 @@ func (a *AppApi) AudioTones(bookID string) (any, error) {
 			"kind": "narrator", "title": title, "description": "",
 		})
 	}
+	return out
+}
+
+func ttsTones(data any) []any {
+	out := []any{}
 	for _, t := range arrAt(data, "tts_tones") {
 		if !fcutil.Truthy(at(t, "id")) {
 			continue
@@ -1044,12 +1095,22 @@ func (a *AppApi) AudioTones(bookID string) (any, error) {
 			"description": fcutil.StrOf(at(t, "description")),
 		})
 	}
-	// 有些书只返回真人主播、不带 tts_tones，但同一章的 AI 音色其实可用。
-	// 补一套官方常用音色，主播缺章时前端才能自动切过去。
-	if !hasKind(out, "tts") {
-		out = append(out, defaultTTSTones()...)
+	return out
+}
+
+// dedupeTones 按 key 去掉重复音色，保持原有顺序（上游偶尔两边都返回同一主播）。
+func dedupeTones(list []any) []any {
+	seen := map[string]bool{}
+	out := make([]any, 0, len(list))
+	for _, raw := range list {
+		key := fcutil.StrOf(at(raw, "key"))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, raw)
 	}
-	return out, nil
+	return out
 }
 
 func hasKind(list []any, kind string) bool {
@@ -1065,18 +1126,15 @@ func defaultTTSTones() []any {
 	type tone struct {
 		id, title, desc string
 	}
+	// 只保留逐章实测可用的音色。硬编码表里其余音色上游按书拒绝（101019），
+	// 列出来只会让自动切 AI 也失败。
 	list := []tone{
-		{"97", "升级版（自然流畅）多角色", "自然流畅"},
-		{"51", "经典版（很多人听）多角色", "很多人听"},
 		{"74", "成熟大叔音升级版", "超自然"},
-		{"64", "成熟大叔音", "经典"},
-		{"115", "从容淑女音", "自然清晰"},
+		{"4", "成熟大叔音", "经典"},
 		{"1", "甜美少女音", "感染力"},
-		{"100", "俏皮御姐音", "灵慧之声"},
 		{"5", "开朗青年音", "轻快"},
 		{"2", "清亮青叔音", "活力"},
 		{"6", "温柔淑女音", "温暖"},
-		{"29", "儒雅大叔音", "自然"},
 	}
 	out := make([]any, 0, len(list))
 	for _, t := range list {
@@ -1157,7 +1215,7 @@ type narrationStart struct {
 // text_para_match_data[abook] 直接给出「正文段 → 有声集/有声段/起点」，
 // 一章跨多集也能拼出来，不再依赖标题。表缺失时才退回：
 //   - 旧 para_match_data 行（narrationFromLegacy）
-//   - 有声目录标题匹配（narrationFromCatalog）
+//   - 有声目录标题匹配（narrationFromCatalog；一个正文章节拆成多集时按标题主体分组）
 func (a *AppApi) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	linkInfo, linkErr := a.narrationFromLink(bookID, itemID, abookID)
 	if linkErr == nil {
@@ -1187,7 +1245,9 @@ func (a *AppApi) AudioNarration(bookID, itemID, abookID string) (any, error) {
 	}
 	info, err := a.narrationFromCatalog(bookID, itemID, abookID)
 	if err == nil {
-		info["sync"] = "title"
+		if _, ok := info["sync"]; !ok {
+			info["sync"] = "title"
+		}
 		return info, nil
 	}
 	if linkErr != nil {
@@ -1318,7 +1378,10 @@ func (a *AppApi) narrationFromCatalog(bookID, itemID, abookID string) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	bodyItem, _ := findNarrationChapter(body, itemID)
+	bodyItem, foundBody := findNarrationChapter(body, itemID)
+	if !foundBody {
+		return nil, errors.New("正文目录中找不到这一章")
+	}
 	audio, err := a.cachedNarrationCatalog(abookID)
 	if err != nil {
 		return nil, err
@@ -1326,22 +1389,90 @@ func (a *AppApi) narrationFromCatalog(bookID, itemID, abookID string) (map[strin
 	if len(audio) == 0 {
 		return nil, errors.New("有声目录为空，主播还没录到这一章")
 	}
-	audioItem, ok := matchNarrationChapter(bodyItem, body, audio)
-	if !ok {
-		return nil, errors.New("本章真人主播音频与正文不一致或缺失，暂未支持听读同步，可以换 AI 音色")
-	}
-	starts := []narrationStart{}
-	if payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
-		{"book_id", abookID}, {"item_id", audioItem.id}, {"tone_id", "0"}, {"req_type", "2"},
-	}); err == nil {
-		for _, r := range arrAt(at(payload, "data"), "time_points") {
-			starts = append(starts, narrationStart{para: fcutil.Num(at(r, "start_para")), start: fcutil.Num(at(r, "start_time"))})
+	if cached, ok := loadNarrationAlignment(bookID, itemID, abookID); ok && narrationAlignmentMatchesCatalog(cached, audio) {
+		if clips, clipsOK := narrationClipsFromAlignment(cached, audio); clipsOK {
+			if info, infoErr := narrationFromCatalogClips(clips); infoErr == nil {
+				info["sync"] = "content"
+				return info, nil
+			}
 		}
 	}
-	return narrationInfo(a, audioItem.id, starts)
+	if audioItem, ok := matchNarrationChapter(bodyItem, body, audio); ok {
+		clips := a.applyNeighborAlignmentClips(bookID, abookID, body, bodyItem, []narrationChapter{audioItem})
+		if len(clips) == 1 && clips[0].startMs == 0 && clips[0].endMs == 0 {
+			starts := []narrationStart{}
+			if payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
+				{"book_id", abookID}, {"item_id", audioItem.id}, {"tone_id", "0"}, {"req_type", "2"},
+			}); err == nil {
+				for _, r := range arrAt(at(payload, "data"), "time_points") {
+					starts = append(starts, narrationStart{para: fcutil.Num(at(r, "start_para")), start: fcutil.Num(at(r, "start_time"))})
+				}
+			}
+			info, infoErr := narrationInfo(a, audioItem.id, starts)
+			if infoErr != nil {
+				return nil, infoErr
+			}
+			info["title"] = audioItem.title
+			info["index"] = fcutil.NumJSON(float64(audioItem.index))
+			return info, nil
+		}
+		if info, infoErr := narrationFromCatalogClips(clips); infoErr == nil {
+			info["sync"] = "title"
+			return info, nil
+		} else {
+			return nil, infoErr
+		}
+	}
+	if parts, ok := matchNarrationParts(bodyItem, body, audio); ok {
+		clips := a.applyNeighborAlignmentClips(bookID, abookID, body, bodyItem, parts)
+		if info, infoErr := narrationFromCatalogClips(clips); infoErr == nil {
+			info["sync"] = "title"
+			return info, nil
+		} else {
+			return nil, infoErr
+		}
+	}
+	if entry, ok := a.resolveNarrationContentAlignment(bookID, itemID, abookID, bodyItem, body, audio); ok {
+		if clips, clipsOK := narrationClipsFromAlignment(entry, audio); clipsOK {
+			if info, infoErr := narrationFromCatalogClips(clips); infoErr == nil {
+				info["sync"] = "content"
+				return info, nil
+			}
+		}
+	}
+	return nil, errors.New("本章真人主播音频与正文不一致或缺失，暂未支持听读同步，可以换 AI 音色")
 }
 
 func (a *AppApi) cachedNarrationCatalog(bookID string) ([]narrationChapter, error) {
+	return a.cachedNarrationCatalogWithFetcher(bookID, func() ([]narrationChapter, error) {
+		raw, err := a.Catalog(bookID)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]narrationChapter, 0, len(raw))
+		for i, r := range raw {
+			m, ok := r.(map[string]any)
+			if !ok {
+				continue
+			}
+			id := fcutil.StrOf(at(m, "item_id"))
+			if id == "" {
+				continue
+			}
+			title := fcutil.StrOf(at(m, "title"))
+			if title == "" {
+				title = fmt.Sprintf("第%d章", i+1)
+			}
+			items = append(items, narrationChapter{id: id, title: title, index: i})
+		}
+		return items, nil
+	})
+}
+
+// cachedNarrationCatalogWithFetcher 先尝试刷新在线目录，只有离线或上游失败才回退落盘快照。
+// 内存 15 分钟缓存只保存最近一次在线成功结果；从磁盘兜底的数据不写回内存，
+// 否则网络恢复后会继续把旧目录当成新鲜的，平台新增分集要等过期才看得到。
+func (a *AppApi) cachedNarrationCatalogWithFetcher(bookID string, fetch func() ([]narrationChapter, error)) ([]narrationChapter, error) {
 	now := time.Now()
 	a.narrationMu.Lock()
 	if ent, ok := a.narration[bookID]; ok && now.Sub(ent.at) < 15*time.Minute {
@@ -1351,25 +1482,20 @@ func (a *AppApi) cachedNarrationCatalog(bookID string) ([]narrationChapter, erro
 	}
 	a.narrationMu.Unlock()
 
-	raw, err := a.Catalog(bookID)
-	if err != nil {
-		return nil, err
+	if netstate.Offline() {
+		if cached, ok := loadNarrationCatalogCache(bookID); ok {
+			return cached, nil
+		}
+		return nil, errors.New("离线状态下没有缓存的主播目录")
 	}
-	items := make([]narrationChapter, 0, len(raw))
-	for i, r := range raw {
-		m, ok := r.(map[string]any)
-		if !ok {
-			continue
+
+	items, err := fetch()
+	if err != nil {
+		netstate.Note(err)
+		if cached, ok := loadNarrationCatalogCache(bookID); ok {
+			return cached, nil
 		}
-		id := fcutil.StrOf(at(m, "item_id"))
-		if id == "" {
-			continue
-		}
-		title := fcutil.StrOf(at(m, "title"))
-		if title == "" {
-			title = fmt.Sprintf("第%d章", i+1)
-		}
-		items = append(items, narrationChapter{id: id, title: title, index: i})
+		return nil, err
 	}
 
 	a.narrationMu.Lock()
@@ -1388,6 +1514,7 @@ func (a *AppApi) cachedNarrationCatalog(bookID string) ([]narrationChapter, erro
 	}
 	a.narration[bookID] = narrationCatalog{at: now, items: items}
 	a.narrationMu.Unlock()
+	saveNarrationCatalogCache(bookID, items)
 	return items, nil
 }
 
@@ -1409,11 +1536,18 @@ var (
 func narrationTitleKey(title string, stripPart bool) string {
 	s := strings.TrimSpace(title)
 	for {
-		t := narrationLeading.ReplaceAllString(s, "")
-		if t == s {
+		before := s
+		t := strings.TrimSpace(narrationLeading.ReplaceAllString(s, ""))
+		if t != "" {
+			s = t
+		}
+		t = narrationStripSpecialTitle(s)
+		if t != "" {
+			s = t
+		}
+		if s == before {
 			break
 		}
-		s = strings.TrimSpace(t)
 	}
 	if stripPart {
 		for {
@@ -1428,6 +1562,9 @@ func narrationTitleKey(title string, stripPart bool) string {
 }
 
 func matchNarrationChapter(body narrationChapter, bodyAll, audio []narrationChapter) (narrationChapter, bool) {
+	if narrationBodyTitleConflict(body, bodyAll) {
+		return narrationChapter{}, false
+	}
 	hit, ok := exactNarrationMatch(body, audio)
 	if !ok {
 		return narrationChapter{}, false
@@ -1437,6 +1574,9 @@ func matchNarrationChapter(body narrationChapter, bodyAll, audio []narrationChap
 	// 也不能把后面的章节播成前面的内容。
 	for _, other := range bodyAll {
 		if other.id == body.id || (body.index >= 0 && other.index >= body.index) {
+			continue
+		}
+		if narrationBodyTitleConflict(other, bodyAll) {
 			continue
 		}
 		if h, ok := exactNarrationMatch(other, audio); ok && h.id == hit.id {

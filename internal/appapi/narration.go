@@ -29,8 +29,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/netstate"
 )
 
 type NarrationScriptPendingError struct{}
@@ -47,6 +49,13 @@ func IsNarrationScriptPending(err error) bool {
 type narrationScriptCache struct {
 	Paragraphs []string `json:"paragraphs"`
 	ParaIdx    []int64  `json:"paraIdx"`
+}
+
+type narrationTextCacheState struct {
+	Schema       string `json:"schema"`
+	ScriptExists bool   `json:"scriptExists"`
+	CuesExist    bool   `json:"cuesExist"`
+	UpdatedAt    int64  `json:"updatedAt"`
 }
 
 func validNarrationCacheID(id string) bool {
@@ -105,6 +114,61 @@ func narrationCuesCachePath(abookID, itemID string) (string, bool) {
 	return filepath.Join(fcutil.DataDir(), "narration", "cues", abookID, itemID+".json"), true
 }
 
+func narrationTextStatePath(abookID, itemID string) (string, bool) {
+	if !validNarrationCacheID(abookID) || !validNarrationCacheID(itemID) {
+		return "", false
+	}
+	return filepath.Join(fcutil.DataDir(), "narration", "state", abookID, itemID+".json"), true
+}
+
+func loadNarrationTextState(abookID, itemID string) (narrationTextCacheState, bool) {
+	path, ok := narrationTextStatePath(abookID, itemID)
+	if !ok {
+		return narrationTextCacheState{}, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return narrationTextCacheState{}, false
+	}
+	var state narrationTextCacheState
+	if json.Unmarshal(raw, &state) != nil || state.Schema != "fanqie-narration-text-v1" {
+		return narrationTextCacheState{}, false
+	}
+	return state, true
+}
+
+func saveNarrationTextState(abookID, itemID string, scriptExists, cuesExist bool) {
+	path, ok := narrationTextStatePath(abookID, itemID)
+	if !ok {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	raw, err := json.Marshal(narrationTextCacheState{
+		Schema:       "fanqie-narration-text-v1",
+		ScriptExists: scriptExists,
+		CuesExist:    cuesExist,
+		UpdatedAt:    time.Now().Unix(),
+	})
+	if err == nil {
+		_ = os.WriteFile(path, raw, 0o644)
+	}
+}
+
+// RememberNarrationText 持久保存一次下载得到的口播稿与字幕时间轴。
+// 任一项为空只记另一项，避免制作中的文稿反复覆盖已有缓存。
+func RememberNarrationText(abookID, itemID string, script Chapter, cues []NarrationCue) {
+	if len(script.Paragraphs) > 0 {
+		saveNarrationScriptCache(abookID, itemID, script)
+	}
+	if len(cues) > 0 {
+		saveNarrationCuesCache(abookID, itemID, cues)
+	}
+	scriptExists, cuesExist, _ := NarrationTextState(abookID, itemID)
+	saveNarrationTextState(abookID, itemID, scriptExists, cuesExist)
+}
+
 func loadNarrationCuesCache(abookID, itemID string) ([]NarrationCue, bool) {
 	path, ok := narrationCuesCachePath(abookID, itemID)
 	if !ok {
@@ -136,6 +200,15 @@ func saveNarrationCuesCache(abookID, itemID string, cues []NarrationCue) {
 	if err == nil {
 		_ = os.WriteFile(path, raw, 0o644)
 	}
+}
+
+func NarrationTextState(abookID, itemID string) (scriptExists, cuesExist bool, updatedAt int64) {
+	_, scriptExists = loadNarrationScriptCache(abookID, itemID)
+	_, cuesExist = loadNarrationCuesCache(abookID, itemID)
+	if state, ok := loadNarrationTextState(abookID, itemID); ok {
+		updatedAt = state.UpdatedAt
+	}
+	return scriptExists, cuesExist, updatedAt
 }
 
 // NarrationEpisode 有声书目录里的一集。
@@ -171,23 +244,92 @@ func (a *AppApi) NarrationCatalog(abookID string) ([]NarrationEpisode, error) {
 	if id == "" {
 		return nil, errors.New("abook_id 不能为空")
 	}
-	raw, err := a.Catalog(id)
+	raw, err := a.cachedNarrationCatalog(id)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]NarrationEpisode, 0, len(raw))
 	for i, it := range raw {
-		item := fcutil.StrOf(at(it, "item_id"))
+		item := strings.TrimSpace(it.id)
 		if item == "" {
 			continue
 		}
-		title := fcutil.StrOf(at(it, "title"))
+		title := strings.TrimSpace(it.title)
 		if title == "" {
 			title = fmt.Sprintf("第%d集", i+1)
 		}
-		out = append(out, NarrationEpisode{ID: item, Title: title, Index: i})
+		out = append(out, NarrationEpisode{ID: item, Title: title, Index: it.index})
 	}
 	return out, nil
+}
+
+type narrationCatalogCache struct {
+	Schema string                      `json:"schema"`
+	Items  []narrationCatalogCacheItem `json:"items"`
+}
+
+type narrationCatalogCacheItem struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Index int    `json:"index"`
+}
+
+func narrationCatalogCachePath(abookID string) (string, bool) {
+	if !validNarrationCacheID(abookID) {
+		return "", false
+	}
+	return filepath.Join(fcutil.DataDir(), "narration", "catalogs", abookID+".json"), true
+}
+
+func loadNarrationCatalogCache(abookID string) ([]narrationChapter, bool) {
+	path, ok := narrationCatalogCachePath(abookID)
+	if !ok {
+		return nil, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var cached narrationCatalogCache
+	if json.Unmarshal(raw, &cached) != nil || cached.Schema != "fanqie-narration-catalog-v1" || len(cached.Items) == 0 {
+		return nil, false
+	}
+	out := make([]narrationChapter, 0, len(cached.Items))
+	for i, it := range cached.Items {
+		if strings.TrimSpace(it.ID) == "" {
+			continue
+		}
+		index := it.Index
+		if index < 0 {
+			index = i
+		}
+		title := strings.TrimSpace(it.Title)
+		if title == "" {
+			title = fmt.Sprintf("第%d集", index+1)
+		}
+		out = append(out, narrationChapter{id: it.ID, title: title, index: index})
+	}
+	return out, len(out) > 0
+}
+
+func saveNarrationCatalogCache(abookID string, items []narrationChapter) {
+	path, ok := narrationCatalogCachePath(abookID)
+	if !ok || len(items) == 0 {
+		return
+	}
+	cached := narrationCatalogCache{Schema: "fanqie-narration-catalog-v1", Items: make([]narrationCatalogCacheItem, 0, len(items))}
+	for i, it := range items {
+		index := it.index
+		if index < 0 {
+			index = i
+		}
+		cached.Items = append(cached.Items, narrationCatalogCacheItem{ID: it.id, Title: it.title, Index: index})
+	}
+	raw, err := json.Marshal(cached)
+	if err != nil || os.MkdirAll(filepath.Dir(path), 0o755) != nil {
+		return
+	}
+	_ = os.WriteFile(path, raw, 0o644)
 }
 
 // NarrationLink 把正文章节对齐到有声集：返回覆盖本章的集列表与逐段映射。
@@ -245,6 +387,9 @@ func (a *AppApi) NarrationScript(abookID, itemID string) (Chapter, error) {
 	if cached, ok := loadNarrationScriptCache(abook, item); ok {
 		return cached, nil
 	}
+	if netstate.Offline() {
+		return Chapter{}, errors.New("离线状态下这一集没有缓存口播稿")
+	}
 	raw, err := a.FetchChapters([]string{item}, abook, 3)
 	if err != nil {
 		return Chapter{}, err
@@ -258,6 +403,8 @@ func (a *AppApi) NarrationScript(abookID, itemID string) (Chapter, error) {
 		return Chapter{}, errors.New("剧本正文解析为空")
 	}
 	saveNarrationScriptCache(abook, item, ch)
+	state, _ := loadNarrationTextState(abook, item)
+	saveNarrationTextState(abook, item, true, state.CuesExist)
 	return ch, nil
 }
 
@@ -270,6 +417,9 @@ func (a *AppApi) NarrationCues(abookID, itemID string) ([]NarrationCue, error) {
 	}
 	if cached, ok := loadNarrationCuesCache(abook, item); ok {
 		return cached, nil
+	}
+	if netstate.Offline() {
+		return nil, errors.New("离线状态下这一集没有缓存字幕")
 	}
 	payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
 		{"book_id", abook}, {"item_id", item}, {"tone_id", "0"}, {"req_type", "2"},
@@ -289,6 +439,8 @@ func (a *AppApi) NarrationCues(abookID, itemID string) ([]NarrationCue, error) {
 		})
 	}
 	saveNarrationCuesCache(abook, item, out)
+	state, _ := loadNarrationTextState(abook, item)
+	saveNarrationTextState(abook, item, state.ScriptExists, true)
 	return out, nil
 }
 

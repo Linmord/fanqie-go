@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"fanqie-go/internal/fcutil"
+	"fanqie-go/internal/netstate"
 )
 
 // BookInfo 取一本书的 App 侧详情（未整形，字段名与接口一致）。
@@ -56,6 +57,9 @@ func (a *AppApi) Catalog(bookID string) ([]any, error) {
 	id := strings.TrimSpace(bookID)
 	if id == "" {
 		return nil, errors.New("book_id 不能为空")
+	}
+	if netstate.Offline() {
+		return nil, errors.New("离线状态下无法请求在线目录")
 	}
 	text, err := a.CellChange("/bookapi/directory/all_items/v1/", [][2]string{{"book_id", id}}, "")
 	if err != nil {

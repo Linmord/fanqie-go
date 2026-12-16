@@ -361,6 +361,13 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			pickN(p, "watchSeconds", "watch_seconds"),
 		)
 	}
+	// dramaCommentDelete(commentId): 删除自己的短剧剧评/集评。
+	m["dramaCommentDelete"] = func(p map[string]any) (any, error) {
+		return svc.DramaCommentDelete(
+			pickS(p, "commentId", "comment_id", "id"),
+			int64(pickN(p, "serviceId", "service_id")),
+		)
+	}
 	// dramaDanmakuAdd(videoId, seriesId, text, offsetMs): post one danmaku.
 	m["dramaDanmakuAdd"] = func(p map[string]any) (any, error) {
 		return svc.DramaDanmakuAdd(
@@ -464,6 +471,12 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 	m["narrationCues"] = func(p map[string]any) (any, error) {
 		return svc.NarrationCues(pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"))
+	}
+	m["cacheNarrationText"] = func(p map[string]any) (any, error) {
+		return svc.CacheNarrationText(pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"))
+	}
+	m["preheatNarrationNext"] = func(p map[string]any) (any, error) {
+		return svc.PreheatNarrationNext(pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"))
 	}
 	m["audioCacheStats"] = func(p map[string]any) (any, error) {
 		return audioCacheStats(svc, p)
@@ -746,7 +759,7 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if err != nil {
 			return nil, err
 		}
-		hit := chapters.CachedIDs(ids)
+		hit := chapters.CachedIDs(ids, bookID)
 		out := make([]any, 0, len(hit))
 		for _, id := range ids {
 			if hit[id] {
@@ -802,8 +815,10 @@ func localImages(images []appapi.ComicImage) []any {
 // offlineItem 转成前端直接能用的 JSON 形状（字段名与 Rust 侧 camelCase 对齐）
 func offlineItem(it offline.Item) map[string]any {
 	pct := 0
-	if it.Total > 0 {
-		pct = it.Done * 100 / it.Total
+	// 离线卡片画的是「本地已有多少章」，不能用本次任务新下章数；
+	// 迁移后的旧书 Done 可能还是 0，按磁盘实查结果重算才不会显示空进度。
+	if it.Chapters > 0 {
+		pct = it.Cached * 100 / it.Chapters
 		if pct > 100 {
 			pct = 100
 		}

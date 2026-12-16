@@ -226,7 +226,7 @@ func flattenDramaComments(data any) any {
 		if !fcutil.Truthy(comment) {
 			continue
 		}
-		flat, _ := flattenComment(comment, false).(map[string]any)
+		flat, _ := flattenDramaComment(comment, false).(map[string]any)
 		if flat == nil || strings.TrimSpace(fcutil.StrOf(flat["text"])) == "" {
 			continue
 		}

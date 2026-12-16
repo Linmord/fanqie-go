@@ -94,6 +94,15 @@ func (a *AppApi) EmoticonList(bookID, cookie string) (string, error) {
 
 // dramaSharkParam 短剧评论的场景标记，官方客户端每条都带。
 func dramaSharkParam() map[string]any {
+	return map[string]any{
+		"enter_from":    "",
+		"previous_page": "",
+		"page_list":     "",
+		"comment_type":  "playlet_comment",
+	}
+}
+
+func dramaDanmakuSharkParam() map[string]any {
 	return map[string]any{"type": "short_play", "aid": AID}
 }
 
@@ -101,9 +110,9 @@ func dramaSharkParam() map[string]any {
 // kind: "series" 剧评（挂 seriesId，带 score）/ "ep" 集评（挂 videoId）。
 // watchSeconds 是观看秒数，官方以字符串放进 trans_param.watch_duration。
 //
-// 剧评与集评只有 data_type / commit_source 不同，均已线上实测通过：
+// 剧评正文走 Book(data_type=2)，纯评分走 FakeBook(data_type=3)，集评走 NewItem(data_type=4)：
 //
-//	剧评：data_type=3(FakeBook)  commit_source=12(NovelPlayletCommentAdd)
+//	剧评：data_type=2(Book) / 3(FakeBook)  commit_source=12(NovelPlayletCommentAdd)
 //	集评：data_type=4(NewItem)   commit_source=3 (NovelItemCommentAdd)
 //
 // 两者 group_type 都是 1(Book)，group_id 分别是 seriesId / videoId，
@@ -122,7 +131,10 @@ func dramaCommentBody(targetID, kind, seriesID, text string, score, watchSeconds
 		"trans_param": map[string]any{"watch_duration": strconv.Itoa(watchSeconds)},
 		"shark_param": dramaSharkParam(),
 	}
-	dataType, commitSource := 3, 12
+	dataType, commitSource := 2, 12
+	if strings.TrimSpace(text) == "" {
+		dataType = 3
+	}
 	if kind == "ep" {
 		dataType, commitSource = 4, 3
 	}
@@ -164,7 +176,7 @@ func dramaDanmakuBody(videoID, seriesID, text string, offsetMS int64) map[string
 		"business_param": map[string]any{
 			"book_id":     bookID,
 			"offset":      offsetMS,
-			"shark_param": dramaSharkParam(),
+			"shark_param": dramaDanmakuSharkParam(),
 		},
 	}
 }
@@ -180,7 +192,7 @@ func dramaReplyBody(groupID, rootID, toUserID, toReplyID, text string) map[strin
 		"text":                text,
 		"group_id":            bookID,
 		"group_type":          1,  // Book
-		"data_type":           2,  // Book（回复沿用评论的 data_type）
+		"data_type":           2,  // Book：短剧回复构造器固定 Book，不跟随父评论的 3/4
 		"comment_type":        0,  // UserActualComment
 		"commit_source":       13, // NovelPlayletReplyAdd
 		"reply_to_comment_id": strings.TrimSpace(rootID),
@@ -200,8 +212,9 @@ func (a *AppApi) DramaCommentAdd(targetID, kind, seriesID, text string, score, w
 	if id == "" {
 		return nil, errors.New("目标 ID 不能为空")
 	}
-	if strings.TrimSpace(text) == "" {
-		return nil, errors.New("评论内容不能为空")
+	kind, text, err := NormalizeDramaCommentInput(kind, text, score)
+	if err != nil {
+		return nil, err
 	}
 	body := dramaCommentBody(id, kind, seriesID, text, score, watchSeconds)
 	data, err := a.commentCall("/comment/add/v1/", marshalBody(body), true, COMMENT_BASE, cookie)
@@ -215,7 +228,54 @@ func (a *AppApi) DramaCommentAdd(targetID, kind, seriesID, text string, score, w
 	if !fcutil.Truthy(c) {
 		return nil, errors.New("番茄没有确认评论发送结果，请稍后刷新查看")
 	}
-	return flattenComment(c, false), nil
+	return flattenDramaComment(c, false), nil
+}
+
+// NormalizeDramaCommentInput 校验并规范化短剧评论参数。
+// 纯星级剧评允许空正文，但正文与评分不能同时为空；集评必须正文非空。
+func NormalizeDramaCommentInput(kind, text string, score int) (string, string, error) {
+	kind = strings.TrimSpace(kind)
+	text = strings.TrimSpace(text)
+	if kind != "series" && kind != "ep" {
+		return "", "", errors.New("评论类型不正确")
+	}
+	if score < 0 || score > 10 {
+		return "", "", errors.New("评分必须在 0 到 10 分之间")
+	}
+	if text == "" && !(kind == "series" && score > 0) {
+		return "", "", errors.New("评论内容不能为空")
+	}
+	if len([]rune(text)) > 1000 {
+		return "", "", errors.New("评论内容超过 1000 字")
+	}
+	return kind, text, nil
+}
+
+// DramaCommentDelete 删除自己的短剧剧评/集评。
+// 删除目标类型固定为 Comment(4)，service_id 沿用评论自身的 service_id；上游会校验评论归属。
+func (a *AppApi) DramaCommentDelete(commentID string, serviceID int, cookie string) (any, error) {
+	id := strings.TrimSpace(commentID)
+	if id == "" {
+		return nil, errors.New("评论 ID 不能为空")
+	}
+	if serviceID < 2 || serviceID > 4 {
+		return nil, errors.New("评论类型不正确")
+	}
+	body := dramaCommentDeleteBody(id, serviceID)
+	data, err := a.commentCall("/comment/del/v1/", marshalBody(body), true, COMMENT_BASE, cookie)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func dramaCommentDeleteBody(commentID string, serviceID int) map[string]any {
+	return map[string]any{
+		"aid":        AID,
+		"comment_id": commentID,
+		"data_type":  4,
+		"service_id": serviceID,
+	}
 }
 
 // DramaDanmakuAdd 发一条弹幕。offsetMS 是相对本集开头的毫秒数。
@@ -266,5 +326,5 @@ func (a *AppApi) DramaReplyAdd(groupID, rootID, toUserID, toReplyID, text, cooki
 	if !fcutil.Truthy(r) {
 		return nil, errors.New("番茄没有确认回复发送结果，请稍后刷新查看")
 	}
-	return flattenComment(r, true), nil
+	return flattenDramaComment(r, true), nil
 }
