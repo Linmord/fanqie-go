@@ -505,22 +505,34 @@ func RegisterBook(bookID string, chapterIDs []string) {
 
 // GetChapter 取一章正文；没缓存时连同后面几章一次取回（对应 chapters.rs get_chapter）
 func GetChapter(api *appapi.AppApi, itemID string) (ChapterData, error) {
+	return getChapter(api, itemID, false)
+}
+
+// RefreshChapter 强制从上游重取一章，拿到新的图片签名地址和章级密钥。
+// 旧缓存不先删除：刷新失败时仍可保留原有正文，等用户再次重试。
+func RefreshChapter(api *appapi.AppApi, itemID string) (ChapterData, error) {
+	return getChapter(api, itemID, true)
+}
+
+func getChapter(api *appapi.AppApi, itemID string, force bool) (ChapterData, error) {
 	id := itemID
-	if hit, ok := readCached(id); ok {
-		// 空壳缓存要当未命中处理：既没有正文也没有图的那种（老版本解析失败时也落了盘）。
-		// 以前在这里直接 return，于是那章永远显示「本章没有图片 / 空白页」，只能手动清缓存。
-		//
-		// 有图但「取不回来」的缓存同样算坏缓存：加密章缺 encrypt_key 时，
-		// 每张图走到 /comic-img 都会 502（用户报的「好多图片 502」就是这个），
-		// 必须重拉正文把密钥补回来，而不是把这份缓存原样交出去。
-		if (hit.Content != "" || len(hit.Images) > 0) && ImagesResolvable(hit.Images) {
-			return hit, nil
+	if !force {
+		if hit, ok := readCached(id); ok {
+			// 空壳缓存要当未命中处理：既没有正文也没有图的那种（老版本解析失败时也落了盘）。
+			// 以前在这里直接 return，于是那章永远显示「本章没有图片 / 空白页」，只能手动清缓存。
+			//
+			// 有图但「取不回来」的缓存同样算坏缓存：加密章缺 encrypt_key 时，
+			// 每张图走到 /comic-img 都会 502（用户报的「好多图片 502」就是这个），
+			// 必须重拉正文把密钥补回来，而不是把这份缓存原样交出去。
+			if (hit.Content != "" || len(hit.Images) > 0) && ImagesResolvable(hit.Images) {
+				return hit, nil
+			}
+			if hit.Content == "" && len(hit.Images) == 0 {
+				Reset(id)
+			}
+			// 重拉时顺带看一眼：密钥到底是「正文没给」还是「解析时丢了」。
+			// 老缓存里 encrypted 标记也是后加的，可能是 false，不能只依赖它。
 		}
-		if hit.Content == "" && len(hit.Images) == 0 {
-			Reset(id)
-		}
-		// 重拉时顺带看一眼：密钥到底是「正文没给」还是「解析时丢了」。
-		// 老缓存里 encrypted 标记也是后加的，可能是 false，不能只依赖它。
 	}
 
 	type sender struct {

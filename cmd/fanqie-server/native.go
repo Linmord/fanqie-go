@@ -257,6 +257,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if itemID == "" {
 			return nil, errItemID
 		}
+		force := false
+		if v, ok := p["force"].(bool); ok {
+			force = v
+		}
 		// 断网时一次上游都不会发：正文这条路失败要干等 15~30 秒超时，最后
 		// 还是抛一句 dial 错误，前端只能把它翻成"网络连接失败"，用户根本不知道
 		// 是「这章没下到本地」。有缓存就给缓存，没有就明说。
@@ -266,8 +270,18 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			}
 			return nil, errors.New("这一章还没有缓存到本地，联网后再打开一次")
 		}
-		// 先走 App 接口 + 本地缓存（含后台预取），失败再退网页端
-		if d, err := chapters.GetChapter(svc.API(), itemID); err == nil {
+		// 先走 App 接口 + 本地缓存（含后台预取），失败再退网页端。
+		// force 用于漫画单页重试：绕过章节缓存，拿回新的图片签名地址。
+		var (
+			d   chapters.ChapterData
+			err error
+		)
+		if force {
+			d, err = chapters.RefreshChapter(svc.API(), itemID)
+		} else {
+			d, err = chapters.GetChapter(svc.API(), itemID)
+		}
+		if err == nil {
 			// 老缓存缺 encrypt_key 的重拉已经在 chapters.GetChapter 里做了（ImagesResolvable 判据），
 			// 这里不再重复请求，否则每打开一次坏缓存章就多打一次网络。
 			return chapterPayload(d), nil
@@ -471,6 +485,11 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 	m["narrationCues"] = func(p map[string]any) (any, error) {
 		return svc.NarrationCues(pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"))
+	}
+	m["narrationEpisodeLocation"] = func(p map[string]any) (any, error) {
+		return svc.API().NarrationEpisodeLocation(
+			pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"),
+		)
 	}
 	m["cacheNarrationText"] = func(p map[string]any) (any, error) {
 		return svc.CacheNarrationText(pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"))

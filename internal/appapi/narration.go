@@ -218,6 +218,139 @@ type NarrationEpisode struct {
 	Index int
 }
 
+// NarrationEpisodeChapterMark 一集有声内容在某个时间点对应的小说章节。
+// 一集可能跨多章，所以按 episode 内的毫秒起点保留一条章边界。
+type NarrationEpisodeChapterMark struct {
+	StartMs      int64  `json:"startMs"`
+	ChapterID    string `json:"chapterId"`
+	ChapterTitle string `json:"chapterTitle"`
+	Para         int    `json:"para"`
+}
+
+type NarrationEpisodeLocation struct {
+	Marks []NarrationEpisodeChapterMark `json:"marks"`
+}
+
+type narrationEpisodeLocationCache struct {
+	Schema string                        `json:"schema"`
+	Marks  []NarrationEpisodeChapterMark `json:"marks"`
+}
+
+func narrationEpisodeLocationCachePath(abookID, itemID string) (string, bool) {
+	if !validNarrationCacheID(abookID) || !validNarrationCacheID(itemID) {
+		return "", false
+	}
+	return filepath.Join(fcutil.DataDir(), "narration", "locations", abookID, itemID+".json"), true
+}
+
+func loadNarrationEpisodeLocation(abookID, itemID string) (NarrationEpisodeLocation, bool) {
+	path, ok := narrationEpisodeLocationCachePath(abookID, itemID)
+	if !ok {
+		return NarrationEpisodeLocation{}, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return NarrationEpisodeLocation{}, false
+	}
+	var cached narrationEpisodeLocationCache
+	if json.Unmarshal(raw, &cached) != nil || cached.Schema != "fanqie-narration-location-v1" || len(cached.Marks) == 0 {
+		return NarrationEpisodeLocation{}, false
+	}
+	return NarrationEpisodeLocation{Marks: cached.Marks}, true
+}
+
+func saveNarrationEpisodeLocation(abookID, itemID string, loc NarrationEpisodeLocation) {
+	path, ok := narrationEpisodeLocationCachePath(abookID, itemID)
+	if !ok || len(loc.Marks) == 0 {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	raw, err := json.Marshal(narrationEpisodeLocationCache{
+		Schema: "fanqie-narration-location-v1",
+		Marks:  loc.Marks,
+	})
+	if err == nil {
+		_ = os.WriteFile(path, raw, 0o644)
+	}
+}
+
+// NarrationEpisodeLocation 反查一集有声内容覆盖哪些小说章节（req_type=3）。
+//
+// 有声集和小说章不是一一对应：目录里点第 8 集后，如果还沿用起播时的第 1 章，
+// 正文高亮和“回到正文”都会一直停在旧章。这里把 audio_para_match_data 里的
+// 章边界翻成按播放时间递增的列表，前端据此在跨章时更新 chapterId。
+func (a *AppApi) NarrationEpisodeLocation(abookID, itemID string) (NarrationEpisodeLocation, error) {
+	abook := strings.TrimSpace(abookID)
+	item := strings.TrimSpace(itemID)
+	if abook == "" || item == "" {
+		return NarrationEpisodeLocation{}, errors.New("abook_id 与 item_id 都不能为空")
+	}
+	if cached, ok := loadNarrationEpisodeLocation(abook, item); ok {
+		return cached, nil
+	}
+	if netstate.Offline() {
+		return NarrationEpisodeLocation{}, errors.New("离线状态下还没有这一集的章节映射")
+	}
+	payload, err := a.audioCall("/reader/audio/timepoint/", [][2]string{
+		{"book_id", abook}, {"item_id", item}, {"tone_id", "0"}, {"req_type", "3"},
+	})
+	if err != nil {
+		return NarrationEpisodeLocation{}, err
+	}
+	pm := narrationParaMatch(payload)
+	if pm == nil {
+		return NarrationEpisodeLocation{}, errors.New("章节反向对齐表为空")
+	}
+	byBook, _ := at(pm, "audio_para_match_data").(map[string]any)
+	if len(byBook) == 0 {
+		return NarrationEpisodeLocation{}, errors.New("章节反向对齐表没有数据")
+	}
+	marks := make([]NarrationEpisodeChapterMark, 0)
+	seen := map[string]bool{}
+	for _, rawRows := range byBook {
+		rows, _ := rawRows.([]any)
+		for _, rawRow := range rows {
+			row, _ := rawRow.(map[string]any)
+			if row == nil {
+				continue
+			}
+			idValue := at(row, "item_id")
+			if idValue == nil {
+				idValue = at(row, "itemId")
+			}
+			chapterID := strings.TrimSpace(fcutil.StrOf(idValue))
+			if chapterID == "" {
+				continue
+			}
+			titleValue := at(row, "item_title")
+			if titleValue == nil {
+				titleValue = at(row, "itemTitle")
+			}
+			mark := NarrationEpisodeChapterMark{
+				StartMs:      int64(fcutil.Num(at(row, "start_time"))),
+				ChapterID:    chapterID,
+				ChapterTitle: strings.TrimSpace(fcutil.StrOf(titleValue)),
+				Para:         int(fcutil.Num(at(row, "start_para"))),
+			}
+			key := fmt.Sprintf("%d|%s|%d", mark.StartMs, mark.ChapterID, mark.Para)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			marks = append(marks, mark)
+		}
+	}
+	if len(marks) == 0 {
+		return NarrationEpisodeLocation{}, errors.New("这一集没有章节映射")
+	}
+	sort.SliceStable(marks, func(i, j int) bool { return marks[i].StartMs < marks[j].StartMs })
+	loc := NarrationEpisodeLocation{Marks: marks}
+	saveNarrationEpisodeLocation(abook, item, loc)
+	return loc, nil
+}
+
 // NarrationRow 正文段落到有声音频的映射行。
 type NarrationRow struct {
 	Container int    // 正文段落序号
