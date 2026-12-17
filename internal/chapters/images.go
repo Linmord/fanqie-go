@@ -217,8 +217,15 @@ func ImageResolvable(im appapi.ComicImage) bool {
 	return im.URL != "" || im.OriginURL != ""
 }
 
-// imageClient 图片下载用的 HTTP 客户端（单张 30 秒够，图片最大也就几 MB）
-var imageClient = &http.Client{Timeout: 30 * time.Second}
+// imageClient 图片下载用的 HTTP 客户端（单张 30 秒够，图片最大也就几 MB）。
+//
+// 图片 CDN 不认桌面环境继承的本地代理：同一个签名地址直连是 200，经 SOCKS
+// 代理却会返回 404。这里显式关闭代理解析，其他接口仍走系统代理。
+var imageClient = func() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return &http.Client{Timeout: 30 * time.Second, Transport: tr}
+}()
 
 // FetchImage 下载一张图并解出**明文图片**：先试签名地址，失败回落原图。
 //
