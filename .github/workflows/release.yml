@@ -323,7 +323,12 @@ jobs:
         run: |
           set -eu
           VERSION="${GITHUB_REF_NAME#v}"
-          NOTES="$(grep -v '^[[:space:]]*$' .github/public-release-notes.md | sed -n '3,6p' | tr '\n' ' ' | cut -c1-200)"
+          # 约定：第 3 个非空行是一句话版本摘要，只取这一整行，避免截断摘要或混入后续小标题/条目。
+          NOTES="$(awk 'NF { n++ } n == 3 { print; exit }' .github/public-release-notes.md)"
+          if [ -z "$NOTES" ]; then
+            echo "未找到版本摘要：public-release-notes.md 需要至少 3 个非空行" >&2
+            exit 1
+          fi
           BODY="$(jq -nc --arg v "$VERSION" --arg n "$NOTES" '{version:$v,notes:$n}')"
           CONTENT="$(printf '%s' "$BODY" | base64 -w0)"
           SHA="$(gh api "repos/${FRONTEND_REPO}/contents/version.json" --jq .sha 2>/dev/null || true)"
