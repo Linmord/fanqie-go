@@ -11,18 +11,17 @@ import (
 	"fanqie-go/internal/webapi"
 )
 
-// handleDramaStream 把一集短剧变成浏览器能直接播的 H.264：
+// handleDramaStream 把一集短剧变成浏览器能直接播的 MP4：
 //
 //	/drama-stream/<video_id>
 //	/drama-stream/<video_id>?q=1080p
 //
 // 番茄下发的片源是 bytevc1(HEVC) / bytevc2(VVC) + CENC-AES-CTR 加密的，<video> 拿到只会黑屏。
-// 这里先看本地有没有转好的成品，没有就下载密文、用 spade_a 推密钥、ffmpeg 解密转
-// H.264/AAC 落盘，再按 Range 吐给前端。整段是阻塞的：首次点开要等十几秒，第二次
-// 起就是本地读文件。
+// HEVC/H.264 源走 CENC 按 Range 就地解密，解完直接交给 <video>（不下载整集、不转码）；
+// VVC 源按纯 Go 校验后直接返回不支持，不再调用外部转码器。
 //
 // 官网回退通道下发的本来就是明文 H.264 MP4（支持 Range），这种片源不再下载转码，
-// 直接透明代理给 <video>，首帧从半分钟降到一秒内；只有拿不到明文源时才走转码链路。
+// 直接透明代理给 <video>，首帧从半分钟降到一秒内；加密片源走纯 Go 解密直出。
 func (g *gateway) handleDramaStream() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimPrefix(r.URL.Path, "/drama-stream/")
@@ -41,6 +40,11 @@ func (g *gateway) handleDramaStream() http.HandlerFunc {
 			src, serr := g.svc.DramaSource(id, quality)
 			if serr == nil && src.Direct {
 				if g.proxyDramaStream(w, r, id, quality, src) {
+					return
+				}
+			}
+			if serr == nil && src.Encrypt && !isDramaVVCCodec(src.Codec) {
+				if g.proxyDramaCencStream(w, r, id, quality, src) {
 					return
 				}
 			}

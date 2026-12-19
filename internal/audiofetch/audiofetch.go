@@ -1,8 +1,7 @@
 // Package audiofetch 用 uTLS 伪装浏览器指纹下载番茄 CDN 的音频。
 //
-// 番茄 CDN（v6-fq-tts 等节点）按 TLS 指纹挑客户端：Go 的 crypto/tls 会被
-// nginx 直接 403，而浏览器/ffmpeg/Node(OpenSSL) 能过。uTLS 用 Chrome 的
-// ClientHello 指纹可以过。
+// 番茄 CDN（v6-fq-tts 等节点）按 TLS 指纹挑客户端：Opus 节点认 Chrome 指纹，
+// AAC 节点认 Go 指纹，失败时在 uTLS 指纹间切换即可。
 //
 // 还有两个必须照做的细节：
 //  1. ALPN 不能设——设了 h2 或 http/1.1 都会被 403，不设（nil）才放行；
@@ -33,6 +32,14 @@ const UA = "com.dragon.read/70132 (Linux; U; Android 14; zh_CN; 23127PN0CC; Buil
 // maxHops 跟随重定向的上限。
 const maxHops = 5
 
+// 某些 CDN 节点会静默断开单一 TLS 指纹；失败时换浏览器指纹再试。
+var tlsProfiles = []utls.ClientHelloID{
+	utls.HelloChrome_Auto,
+	utls.HelloGolang,
+	utls.HelloFirefox_Auto,
+	utls.HelloSafari_Auto,
+}
+
 // Fetch 下载 url 的全部内容，自动跟随重定向（不带 Referer）。
 // onProgress 可为 nil；有内容长度时按已读字节回调，用来给前端显示真实进度。
 func Fetch(rawURL string, onProgress func(loaded, total int64)) ([]byte, error) {
@@ -52,22 +59,38 @@ func Fetch(rawURL string, onProgress func(loaded, total int64)) ([]byte, error) 
 		}
 		path := u.RequestURI()
 
-		code, loc, body, err := get(host, port, path, onProgress)
-		if err != nil {
-			return nil, err
-		}
-		if code == 200 || code == 206 {
-			return body, nil
-		}
-		if code >= 300 && code < 400 && loc != "" {
-			next, err := u.Parse(loc)
+		var hopErr error
+		redirected := false
+		for _, profile := range tlsProfiles {
+			code, loc, body, err := get(host, port, path, profile, onProgress)
 			if err != nil {
-				return nil, fmt.Errorf("重定向地址无效: %w", err)
+				hopErr = err
+				continue
 			}
-			cur = next.String()
+			if code == 200 || code == 206 {
+				return body, nil
+			}
+			if code >= 300 && code < 400 && loc != "" {
+				next, err := u.Parse(loc)
+				if err != nil {
+					return nil, fmt.Errorf("重定向地址无效: %w", err)
+				}
+				cur = next.String()
+				redirected = true
+				break
+			}
+			hopErr = fmt.Errorf("音频源站返回 HTTP %d", code)
+			if code == 403 || code == 429 || code >= 500 {
+				continue
+			}
+			return nil, hopErr
+		}
+		if redirected {
 			continue
 		}
-		return nil, fmt.Errorf("音频源站返回 HTTP %d", code)
+		if hopErr != nil {
+			return nil, hopErr
+		}
 	}
 	return nil, errors.New("音频地址重定向次数过多")
 }
@@ -100,38 +123,56 @@ func FetchToFile(rawURL, path string, onProgress func(loaded, total int64)) erro
 		if port == "" {
 			port = "443"
 		}
-		code, loc, err := getToFile(host, port, u.RequestURI(), f, onProgress)
-		if err != nil {
-			return err
-		}
-		if code == 200 || code == 206 {
-			if err := f.Close(); err != nil {
-				return err
+		var hopErr error
+		redirected := false
+		for _, profile := range tlsProfiles {
+			_, _ = f.Seek(0, io.SeekStart)
+			_ = f.Truncate(0)
+			code, loc, err := getToFile(host, port, u.RequestURI(), profile, f, onProgress)
+			if err != nil {
+				hopErr = err
+				continue
 			}
-			keep = true
-			if err := os.Rename(tmp, path); err != nil {
-				_ = os.Remove(path)
-				if err := os.Rename(tmp, path); err != nil {
+			if code == 200 || code == 206 {
+				if err := f.Close(); err != nil {
 					return err
 				}
+				keep = true
+				if err := os.Rename(tmp, path); err != nil {
+					_ = os.Remove(path)
+					if err := os.Rename(tmp, path); err != nil {
+						return err
+					}
+				}
+				return nil
 			}
-			return nil
+			if code >= 300 && code < 400 && loc != "" {
+				next, err := u.Parse(loc)
+				if err != nil {
+					return fmt.Errorf("重定向地址无效: %w", err)
+				}
+				cur = next.String()
+				redirected = true
+				break
+			}
+			hopErr = fmt.Errorf("源站返回 HTTP %d", code)
+			if code == 403 || code == 429 || code >= 500 {
+				continue
+			}
+			return hopErr
 		}
-		if code >= 300 && code < 400 && loc != "" {
-			next, err := u.Parse(loc)
-			if err != nil {
-				return fmt.Errorf("重定向地址无效: %w", err)
-			}
-			cur = next.String()
+		if redirected {
 			continue
 		}
-		return fmt.Errorf("源站返回 HTTP %d", code)
+		if hopErr != nil {
+			return hopErr
+		}
 	}
 	return errors.New("下载地址重定向次数过多")
 }
 
 // get 用 uTLS + 手写 HTTP/1.1 请求，返回状态码、Location 和响应体。
-func get(host, port, path string, onProgress func(loaded, total int64)) (int, string, []byte, error) {
+func get(host, port, path string, profile utls.ClientHelloID, onProgress func(loaded, total int64)) (int, string, []byte, error) {
 	d := &net.Dialer{Timeout: 20 * time.Second}
 	raw, err := d.Dial("tcp", net.JoinHostPort(host, port))
 	if err != nil {
@@ -141,7 +182,7 @@ func get(host, port, path string, onProgress func(loaded, total int64)) (int, st
 
 	// 关键：NextProtos 留空。设了 ALPN 会被 CDN 判成非浏览器客户端。
 	cfg := &utls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-	conn := utls.UClient(raw, cfg, utls.HelloChrome_Auto)
+	conn := utls.UClient(raw, cfg, profile)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := conn.HandshakeContext(ctx); err != nil {
@@ -216,7 +257,7 @@ func get(host, port, path string, onProgress func(loaded, total int64)) (int, st
 	return code, loc, body, nil
 }
 
-func getToFile(host, port, requestPath string, dst io.Writer, onProgress func(loaded, total int64)) (int, string, error) {
+func getToFile(host, port, requestPath string, profile utls.ClientHelloID, dst io.Writer, onProgress func(loaded, total int64)) (int, string, error) {
 	d := &net.Dialer{Timeout: 20 * time.Second}
 	raw, err := d.Dial("tcp", net.JoinHostPort(host, port))
 	if err != nil {
@@ -225,7 +266,7 @@ func getToFile(host, port, requestPath string, dst io.Writer, onProgress func(lo
 	defer raw.Close()
 
 	cfg := &utls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-	conn := utls.UClient(raw, cfg, utls.HelloChrome_Auto)
+	conn := utls.UClient(raw, cfg, profile)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := conn.HandshakeContext(ctx); err != nil {

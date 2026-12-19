@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -972,50 +973,88 @@ func dramaCachedVariantKeys(videoID, quality string) []string {
 // CachedDramaVariantPath 在短剧成品目录里解析某一集对应清晰度的文件。
 // 兼容旧无后缀成品和各清晰度独立成品；元数据缺失时，自动档会再扫一次同集
 // 已存在的 `<videoID>_*.mp4`，避免已缓存却仍被当成未下载。
+var (
+	dramaLocalPath        = dramavid.LocalPath
+	dramaLocalPathVariant = dramavid.LocalPathVariant
+)
+
 func CachedDramaVariantPath(dir, videoID, quality string) (string, bool) {
 	videoID = strings.TrimSpace(videoID)
 	if !dramavid.ValidID(videoID) {
 		return "", false
 	}
 	for _, key := range dramaCachedVariantKeys(videoID, quality) {
-		if path, ok := dramavid.LocalPath(dir, key); ok {
+		if path, ok := dramaLocalPath(dir, key); ok {
 			return path, true
 		}
 	}
 	if strings.TrimSpace(quality) != "" {
 		return "", false
 	}
-	patterns := []string{
-		filepath.Join(dir, "*", videoID+"_*.mp4"),
-		filepath.Join(dir, "_items", videoID+"_*.mp4"),
-		filepath.Join(dir, videoID+"_*.mp4"),
-	}
-	var found []string
-	for _, pattern := range patterns {
-		hits, _ := filepath.Glob(pattern)
-		found = append(found, hits...)
-	}
-	if len(found) == 0 {
-		return "", false
-	}
-	sort.SliceStable(found, func(i, j int) bool {
-		ai, ei := os.Stat(found[i])
-		aj, ej := os.Stat(found[j])
-		if ei == nil && ej == nil && !ai.ModTime().Equal(aj.ModTime()) {
-			return ai.ModTime().After(aj.ModTime())
-		}
-		return found[i] < found[j]
-	})
-	for _, hit := range found {
-		key := strings.TrimSuffix(filepath.Base(hit), ".mp4")
-		if !strings.HasPrefix(key, videoID+"_") {
+	return dramaLocalPathVariant(dir, videoID)
+}
+
+// CachedDramaVariantPaths 批量解析已缓存成品，目录索引复用 + 有限并发探测，
+// 避免几百集恢复时逐集串行检查把 60 秒的 RPC 拖超时。
+func CachedDramaVariantPaths(dir string, videoIDs []string, quality string) map[string]string {
+	out := make(map[string]string)
+	ids := make([]string, 0, len(videoIDs))
+	seen := make(map[string]bool, len(videoIDs))
+	for _, raw := range videoIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] || !dramavid.ValidID(id) {
 			continue
 		}
-		if path, ok := dramavid.LocalPath(dir, key); ok {
-			return path, true
-		}
+		seen[id] = true
+		ids = append(ids, id)
 	}
-	return "", false
+	if len(ids) == 0 {
+		return out
+	}
+	workers := runtime.NumCPU()
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > 12 {
+		workers = 12
+	}
+	if workers > len(ids) {
+		workers = len(ids)
+	}
+	jobs := make(chan string)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for id := range jobs {
+				found := ""
+				for _, key := range dramaCachedVariantKeys(id, quality) {
+					if path, ok := dramaLocalPath(dir, key); ok {
+						found = path
+						break
+					}
+				}
+				if found == "" && strings.TrimSpace(quality) == "" {
+					if path, ok := dramaLocalPathVariant(dir, id); ok {
+						found = path
+					}
+				}
+				if found != "" {
+					mu.Lock()
+					out[id] = found
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, id := range ids {
+		jobs <- id
+	}
+	close(jobs)
+	wg.Wait()
+	return out
 }
 
 func dramaQualityMetaPath(videoID string) string {

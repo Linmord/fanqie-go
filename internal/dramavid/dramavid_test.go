@@ -1,76 +1,25 @@
 package dramavid
 
 import (
-	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func writeFakeFFmpeg(t *testing.T, name string) string {
+func writeMinimalMP4(t *testing.T, name string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(path, []byte("fake ffmpeg"), 0o755); err != nil {
+	data := []byte{
+		0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0,
+		0, 0, 0, 8, 'm', 'o', 'o', 'v',
+		0, 0, 0, 8, 'm', 'd', 'a', 't',
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return path
-}
-
-func writeExternalFFmpeg(t *testing.T, cfgDir, ffmpeg string) {
-	t.Helper()
-	data, err := json.Marshal(map[string]string{"ffmpeg": ffmpeg})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "external.json"), data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestExternalFFmpegPriorityAndReset(t *testing.T) {
-	cfgDir := t.TempDir()
-	t.Setenv("FANQIE_CONFIG_DIR", cfgDir)
-	t.Setenv("FANQIE_FFMPEG", "")
-	ResetFFmpegCache()
-	t.Cleanup(ResetFFmpegCache)
-
-	ffA := writeFakeFFmpeg(t, "ffmpeg-a.exe")
-	ffB := writeFakeFFmpeg(t, "ffmpeg-b.exe")
-	ffC := writeFakeFFmpeg(t, "ffmpeg-c.exe")
-
-	// 配置文件里的路径排在 PATH 前面。
-	writeExternalFFmpeg(t, cfgDir, ffA)
-	if got := externalFFmpeg(); got != ffA {
-		t.Fatalf("externalFFmpeg() = %q, want %q", got, ffA)
-	}
-	got, err := FindFFmpeg()
-	if err != nil || got != ffA {
-		t.Fatalf("FindFFmpeg() = %q, %v; want %q", got, err, ffA)
-	}
-
-	// 没 Reset 时继续用缓存，改了 external.json 也不会变。
-	writeExternalFFmpeg(t, cfgDir, ffB)
-	got, err = FindFFmpeg()
-	if err != nil || got != ffA {
-		t.Fatalf("缓存应继续返回 %q，得到 %q, %v", ffA, got, err)
-	}
-
-	ResetFFmpegCache()
-	got, err = FindFFmpeg()
-	if err != nil || got != ffB {
-		t.Fatalf("Reset 后 FindFFmpeg() = %q, %v; want %q", got, err, ffB)
-	}
-
-	// FANQIE_FFMPEG 优先级最高，盖过配置目录里的文件。
-	t.Setenv("FANQIE_FFMPEG", ffC)
-	ResetFFmpegCache()
-	got, err = FindFFmpeg()
-	if err != nil || got != ffC {
-		t.Fatalf("环境变量优先级不符: got %q, %v; want %q", got, err, ffC)
-	}
 }
 
 func TestKeyHex(t *testing.T) {
@@ -109,24 +58,97 @@ func TestValidID(t *testing.T) {
 	}
 }
 
-func TestParseFFProgressSeconds(t *testing.T) {
-	cases := []struct {
-		key  string
-		val  string
-		want float64
-		ok   bool
-	}{
-		{"out_time_us", "125000000", 125, true},
-		{"out_time_ms", "800000", 0.8, true},
-		{"out_time", "00:01:02.500000", 62.5, true},
-		{"out_time_us", "N/A", 0, false},
-		{"out_time", "bad", 0, false},
-		{"frame", "10", 0, false},
+func TestLocatePathUsesSeriesDirectoryIndex(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() { invalidateDirIndex(dir) })
+
+	firstID := "7709460605186346001"
+	firstDir := filepath.Join(dir, "series-a")
+	if err := os.MkdirAll(firstDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		got, ok := parseFFProgressSeconds(tc.key, tc.val)
-		if ok != tc.ok || (ok && got != tc.want) {
-			t.Fatalf("parseFFProgressSeconds(%q, %q) = %v, %v; want %v, %v", tc.key, tc.val, got, ok, tc.want, tc.ok)
+	firstPath := filepath.Join(firstDir, firstID+".mp4")
+	if err := os.WriteFile(firstPath, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := locatePath(dir, firstID); !ok || got != firstPath {
+		t.Fatalf("locatePath(%q) = %q, %v; want %q", firstID, got, ok, firstPath)
+	}
+
+	secondID := "7709460605186346002"
+	secondDir := filepath.Join(dir, "series-b")
+	if err := os.MkdirAll(secondDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secondPath := filepath.Join(secondDir, secondID+".mp4")
+	if err := os.WriteFile(secondPath, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := locatePath(dir, secondID); ok {
+		t.Fatal("目录索引未失效前不应看到刚新增的文件")
+	}
+	invalidateDirIndex(dir)
+	if got, ok := locatePath(dir, secondID); !ok || got != secondPath {
+		t.Fatalf("失效重建后 locatePath(%q) = %q, %v; want %q", secondID, got, ok, secondPath)
+	}
+}
+
+func TestDirectDownloadClientBypassesEnvironmentProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	transport, ok := directDownloadClient.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		t.Fatalf("directDownloadClient.Transport = %T", directDownloadClient.Transport)
+	}
+	if transport.Proxy != nil {
+		t.Fatal("短剧片源下载器不应走环境代理")
+	}
+}
+
+func TestDirectDownloadClientDropsRefererOnRedirect(t *testing.T) {
+	var gotReferer string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/file", http.StatusFound)
+			return
+		}
+		gotReferer = r.Header.Get("Referer")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	resp, err := directDownloadClient.Get(server.URL + "/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if gotReferer != "" {
+		t.Fatalf("redirect referer = %q, want empty", gotReferer)
+	}
+}
+
+func TestValidMP4File(t *testing.T) {
+	good := writeMinimalMP4(t, "good.mp4")
+	if !validMP4File(good) {
+		t.Fatal("完整的 ftyp/moov/mdat 应判定可用")
+	}
+	dir := t.TempDir()
+	cases := map[string][]byte{
+		"fake.mp4":      []byte("video"),
+		"ftyp-only.mp4": {0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0},
+		"truncated.mp4": {0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0},
+		"payload.mp4":   {0, 0, 0, 20, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0, 0, 0, 0, 8},
+	}
+	for name, data := range cases {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if validMP4File(path) {
+			t.Fatalf("%s 不应判定可用", name)
 		}
 	}
 }

@@ -4,26 +4,10 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"fanqie-go/internal/fcutil"
 )
-
-func TestAppendAudioUserAgentOnlyForRemoteInputs(t *testing.T) {
-	base := []string{"-decryption_key", "secret", "-i"}
-	local := appendAudioUserAgent(append([]string(nil), base...), `D:\fanqie_data\audio\001.encrypted.m4a`)
-	if reflect.DeepEqual(local, base) == false {
-		t.Fatalf("本地密文不应带网络 UA 参数：%#v", local)
-	}
-	for _, target := range []string{"https://cdn.example/audio.m4a", "http://cdn.example/audio.m4a"} {
-		remote := appendAudioUserAgent(append([]string(nil), base...), target)
-		want := []string{"-decryption_key", "secret", "-i", "-user_agent", audioUA}
-		if len(remote) != len(want) || !reflect.DeepEqual(remote[:3], want[:3]) || remote[3] != "-user_agent" || remote[4] != audioUA {
-			t.Fatalf("远程地址应带网络 UA：target=%s args=%#v", target, remote)
-		}
-	}
-}
 
 func writeTestAudio(t *testing.T, path string, size int) {
 	t.Helper()

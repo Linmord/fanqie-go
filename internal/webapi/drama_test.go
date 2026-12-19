@@ -2,6 +2,7 @@ package webapi
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"testing"
 
 	"fanqie-go/internal/fcutil"
@@ -287,6 +288,78 @@ func TestDramaCachedVariantKeys(t *testing.T) {
 	}
 	if got, want := dramaCachedVariantKeys(legacyVideo, "1080p"), []string{legacyVideo + "_1080p"}; !equalStrings(got, want) {
 		t.Fatalf("legacy 1080p candidates = %v, want %v", got, want)
+	}
+}
+
+func TestCachedDramaVariantPathsBatch(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	origPath, origVariant := dramaLocalPath, dramaLocalPathVariant
+	t.Cleanup(func() {
+		dramaLocalPath = origPath
+		dramaLocalPathVariant = origVariant
+	})
+
+	dir := filepath.Join(fcutil.DataDir(), "drama")
+	first := "7600000000000001001"
+	second := "7600000000000001002"
+	missing := "7600000000000001003"
+	explicit := "7600000000000001004"
+	variantOnly := "7600000000000001005"
+	writeDramaQualityMeta(first, []dramaResolution{
+		{label: "1080p", height: 1080},
+		{label: "720p", height: 720},
+	})
+
+	available := map[string]string{
+		first + "_720p":       dir + string(filepath.Separator) + "series" + string(filepath.Separator) + first + "_720p.mp4",
+		second:                dir + string(filepath.Separator) + "series" + string(filepath.Separator) + second + ".mp4",
+		explicit:              dir + string(filepath.Separator) + "series" + string(filepath.Separator) + explicit + ".mp4",
+		variantOnly + "_540p": dir + string(filepath.Separator) + "series" + string(filepath.Separator) + variantOnly + "_540p.mp4",
+	}
+	dramaLocalPath = func(_ string, key string) (string, bool) {
+		if key == variantOnly+"_540p" {
+			return "", false
+		}
+		path, ok := available[key]
+		return path, ok
+	}
+	dramaLocalPathVariant = func(_ string, videoID string) (string, bool) {
+		if videoID == variantOnly {
+			return available[variantOnly+"_540p"], true
+		}
+		return "", false
+	}
+
+	got := CachedDramaVariantPaths(
+		dir,
+		[]string{first, second, missing, explicit, variantOnly},
+		"",
+	)
+	if got[first] != available[first+"_720p"] {
+		t.Fatalf("first = %q", got[first])
+	}
+	if got[second] != available[second] {
+		t.Fatalf("second = %q", got[second])
+	}
+	if _, ok := got[missing]; ok {
+		t.Fatal("missing 不应返回")
+	}
+	if got[explicit] != available[explicit] {
+		t.Fatalf("explicit = %q", got[explicit])
+	}
+	if got[variantOnly] != available[variantOnly+"_540p"] {
+		t.Fatalf("variantOnly = %q", got[variantOnly])
+	}
+
+	got720 := CachedDramaVariantPaths(dir, []string{first, explicit, variantOnly}, "720p")
+	if got720[first] != available[first+"_720p"] {
+		t.Fatalf("720p first = %q", got720[first])
+	}
+	if got720[explicit] != available[explicit] {
+		t.Fatalf("720p explicit legacy = %q", got720[explicit])
+	}
+	if _, ok := got720[variantOnly]; ok {
+		t.Fatal("显式档位不应走缺元数据的模糊兜底")
 	}
 }
 

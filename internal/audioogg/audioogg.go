@@ -2,8 +2,7 @@
 //
 // 听书音频是 MP4 容器 + Opus 音轨 + CENC-AES-CTR 加密（ivsize=8，senc 里每样本
 // 8 字节 IV，无 subsample）。浏览器对「MP4 里的 Opus」支持不稳，但 Ogg Opus
-// 是 WebView2/Chromium 原生支持的，所以这里只做解密 + 重封装，不转码——
-// 整条路纯 Go，不依赖 ffmpeg。
+// 是 WebView2/Chromium 原生支持的，所以这里只做解密 + 重封装，不转码。
 package audioogg
 
 import (
@@ -16,24 +15,27 @@ import (
 )
 
 // ErrNotOpus 表示源音频不是 Opus（番茄有一部分音源是 AAC/M4A）。
-// 调用方应改走 ffmpeg 解密转码，而不是把 AAC 帧硬封成 Ogg Opus。
+// 调用方应改走纯 Go 的 AAC/M4A 解密直出，而不是把 AAC 帧硬封成 Ogg Opus。
 var ErrNotOpus = errors.New("音频不是 Opus 编码")
 
 type stscEntry struct{ first, spc, desc uint32 }
 
 type track struct {
-	sizes     []uint32
-	chunks    []uint64
-	stsc      []stscEntry
-	ivs       [][]byte
-	ivSize    int
-	senc      []byte
-	tencFound bool
-	constIV   []byte
-	codec     string
-	dops      []byte
-	stts      []uint32
-	timescale uint32
+	sizes      []uint32
+	chunks     []uint64
+	stsc       []stscEntry
+	ivs        [][]byte
+	ivSize     int
+	senc       []byte
+	tencFound  bool
+	constIV    []byte
+	codec      string
+	dops       []byte
+	stts       []uint32
+	timescale  uint32
+	channels   uint16
+	sampleRate uint32
+	asc        []byte
 }
 
 func u32(b []byte) uint32 { return binary.BigEndian.Uint32(b) }
@@ -148,6 +150,12 @@ func parseTrack(data []byte) (*track, error) {
 				}
 			case "dOps":
 				t.dops = append([]byte(nil), body...)
+			case "esds":
+				if len(body) >= 4 {
+					if asc := parseESDSAsc(body[4:]); len(asc) > 0 {
+						t.asc = asc
+					}
+				}
 			case "stts":
 				n := int(u32(body[4:]))
 				if len(body) < 8+n*8 {
@@ -169,7 +177,13 @@ func parseTrack(data []byte) (*track, error) {
 				rec(body[8:], depth+1)
 				return
 			}
-			if typ == "enca" && len(body) > 28 {
+			if (typ == "enca" || typ == "mp4a") && len(body) > 28 {
+				if t.channels == 0 {
+					t.channels = binary.BigEndian.Uint16(body[16:18])
+				}
+				if t.sampleRate == 0 {
+					t.sampleRate = u32(body[24:28]) >> 16
+				}
 				rec(body[28:], depth+1)
 				return
 			}
@@ -197,6 +211,65 @@ func parseTrack(data []byte) (*track, error) {
 		return nil, errors.New("音频缺少 chunk 映射")
 	}
 	return t, nil
+}
+
+func parseDescriptorSize(b []byte) (int, int, bool) {
+	size := 0
+	for i := 0; i < 4 && i < len(b); i++ {
+		size = (size << 7) | int(b[i]&0x7f)
+		if b[i]&0x80 == 0 {
+			return size, i + 1, true
+		}
+	}
+	return 0, 0, false
+}
+
+func parseESDSAsc(b []byte) []byte {
+	for off := 0; off+2 <= len(b); {
+		tag := b[off]
+		off++
+		size, n, ok := parseDescriptorSize(b[off:])
+		if !ok {
+			return nil
+		}
+		off += n
+		if off+size > len(b) {
+			return nil
+		}
+		payload := b[off : off+size]
+		switch tag {
+		case 0x05:
+			return append([]byte(nil), payload...)
+		case 0x03:
+			if len(payload) < 3 {
+				return nil
+			}
+			pos := 3
+			flags := payload[2]
+			if flags&0x80 != 0 {
+				pos += 2
+			}
+			if flags&0x40 != 0 && pos < len(payload) {
+				pos += 1 + int(payload[pos])
+			}
+			if flags&0x20 != 0 {
+				pos += 2
+			}
+			if pos < len(payload) {
+				if asc := parseESDSAsc(payload[pos:]); len(asc) > 0 {
+					return asc
+				}
+			}
+		case 0x04:
+			if len(payload) >= 13 {
+				if asc := parseESDSAsc(payload[13:]); len(asc) > 0 {
+					return asc
+				}
+			}
+		}
+		off += size
+	}
+	return nil
 }
 
 // parseSenc 按 tenc 里的 iv_size 解析 senc。没找到 tenc 时按历史行为用 8 字节。
@@ -426,5 +499,300 @@ func Convert(src []byte, key []byte, onProgress func(done, total int)) ([]byte, 
 	if written == 0 {
 		return nil, errors.New("没有解出任何音频帧")
 	}
+	return out, nil
+}
+
+var aacFreqRates = []uint32{
+	96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+	16000, 12000, 11025, 8000, 7350,
+}
+
+func parseAACConfig(asc []byte) (uint32, uint16) {
+	if len(asc) < 2 {
+		return 0, 0
+	}
+	freqIdx := int((asc[0]&0x07)<<1 | asc[1]>>7)
+	channels := uint16((asc[1] >> 3) & 0x0f)
+	if freqIdx >= 0 && freqIdx < len(aacFreqRates) {
+		return aacFreqRates[freqIdx], channels
+	}
+	return 0, channels
+}
+
+func makeAACConfig(sampleRate uint32, channels uint16) []byte {
+	freqIdx := 4
+	bestDiff := ^uint32(0)
+	for i, rate := range aacFreqRates {
+		diff := uint32(0)
+		if sampleRate > rate {
+			diff = sampleRate - rate
+		} else {
+			diff = rate - sampleRate
+		}
+		if diff < bestDiff {
+			bestDiff = diff
+			freqIdx = i
+		}
+	}
+	if channels == 0 || channels > 7 {
+		channels = 2
+	}
+	return []byte{
+		byte(2<<3) | byte(freqIdx>>1),
+		byte(freqIdx&1)<<7 | byte(channels)<<3,
+	}
+}
+
+func m4U16(v uint16) []byte {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	return b[:]
+}
+
+func m4U32(v uint32) []byte {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], v)
+	return b[:]
+}
+
+func m4Box(typ string, parts ...[]byte) []byte {
+	body := make([]byte, 0, 64)
+	for _, part := range parts {
+		body = append(body, part...)
+	}
+	out := make([]byte, 8, 8+len(body))
+	binary.BigEndian.PutUint32(out, uint32(8+len(body)))
+	copy(out[4:8], typ)
+	return append(out, body...)
+}
+
+func m4FullBox(typ string, version byte, flags uint32, parts ...[]byte) []byte {
+	head := []byte{version, byte(flags >> 16), byte(flags >> 8), byte(flags)}
+	return m4Box(typ, append([][]byte{head}, parts...)...)
+}
+
+func m4DescriptorSize(n int) []byte {
+	switch {
+	case n < 0x80:
+		return []byte{byte(n)}
+	case n < 0x4000:
+		return []byte{byte(0x80 | n>>7), byte(n & 0x7f)}
+	case n < 0x200000:
+		return []byte{byte(0x80 | n>>14), byte(0x80 | n>>7&0x7f), byte(n & 0x7f)}
+	default:
+		return []byte{
+			byte(0x80 | n>>21&0x7f),
+			byte(0x80 | n>>14&0x7f),
+			byte(0x80 | n>>7&0x7f),
+			byte(n & 0x7f),
+		}
+	}
+}
+
+func m4Descriptor(tag byte, payload []byte) []byte {
+	out := []byte{tag}
+	out = append(out, m4DescriptorSize(len(payload))...)
+	return append(out, payload...)
+}
+
+func m4ESDS(asc []byte) []byte {
+	dsi := m4Descriptor(0x05, asc)
+	dcdPayload := []byte{0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	dcdPayload = append(dcdPayload, dsi...)
+	dcd := m4Descriptor(0x04, dcdPayload)
+	sl := []byte{0x06, 0x01, 0x02}
+	esPayload := append([]byte{0, 0, 0}, dcd...)
+	esPayload = append(esPayload, sl...)
+	return m4FullBox("esds", 0, 0, m4Descriptor(0x03, esPayload))
+}
+
+func putM4Matrix(dst []byte) {
+	matrix := [9]uint32{0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000}
+	for i, v := range matrix {
+		binary.BigEndian.PutUint32(dst[i*4:], v)
+	}
+}
+
+func m4Moov(
+	timescale uint32,
+	duration uint64,
+	sampleRate uint32,
+	channels uint16,
+	asc []byte,
+	sizes []uint32,
+	deltas []uint32,
+	chunkOffset uint32,
+) []byte {
+	if duration > 0xffffffff {
+		duration = 0xffffffff
+	}
+	dur32 := uint32(duration)
+
+	mvhdPayload := make([]byte, 96)
+	binary.BigEndian.PutUint32(mvhdPayload[8:], timescale)
+	binary.BigEndian.PutUint32(mvhdPayload[12:], dur32)
+	binary.BigEndian.PutUint32(mvhdPayload[16:], 0x00010000)
+	binary.BigEndian.PutUint16(mvhdPayload[20:], 0x0100)
+	putM4Matrix(mvhdPayload[32:])
+	binary.BigEndian.PutUint32(mvhdPayload[92:], 2)
+	mvhd := m4FullBox("mvhd", 0, 0, mvhdPayload)
+
+	tkhdPayload := make([]byte, 80)
+	binary.BigEndian.PutUint32(tkhdPayload[8:], 1)
+	binary.BigEndian.PutUint32(tkhdPayload[16:], dur32)
+	binary.BigEndian.PutUint16(tkhdPayload[32:], 0x0100)
+	putM4Matrix(tkhdPayload[36:])
+	tkhd := m4FullBox("tkhd", 0, 7, tkhdPayload)
+
+	mdhdPayload := make([]byte, 20)
+	binary.BigEndian.PutUint32(mdhdPayload[8:], timescale)
+	binary.BigEndian.PutUint32(mdhdPayload[12:], dur32)
+	binary.BigEndian.PutUint16(mdhdPayload[16:], 0x55c4)
+	mdhd := m4FullBox("mdhd", 0, 0, mdhdPayload)
+
+	hdlr := m4FullBox("hdlr", 0, 0, m4U32(0), []byte("soun"), make([]byte, 12), []byte("SoundHandler\x00"))
+	smhd := m4FullBox("smhd", 0, 0, make([]byte, 4))
+	url := m4FullBox("url ", 0, 1)
+	dref := m4FullBox("dref", 0, 0, m4U32(1), url)
+	dinf := m4Box("dinf", dref)
+
+	sampleEntry := make([]byte, 28)
+	binary.BigEndian.PutUint16(sampleEntry[6:], 1)
+	binary.BigEndian.PutUint16(sampleEntry[16:], channels)
+	binary.BigEndian.PutUint16(sampleEntry[18:], 16)
+	binary.BigEndian.PutUint32(sampleEntry[24:], sampleRate<<16)
+	mp4a := m4Box("mp4a", sampleEntry, m4ESDS(asc))
+	stsd := m4FullBox("stsd", 0, 0, m4U32(1), mp4a)
+
+	type run struct {
+		count uint32
+		delta uint32
+	}
+	runs := make([]run, 0, 4)
+	for _, delta := range deltas {
+		if len(runs) > 0 && runs[len(runs)-1].delta == delta {
+			runs[len(runs)-1].count++
+		} else {
+			runs = append(runs, run{count: 1, delta: delta})
+		}
+	}
+	sttsParts := [][]byte{m4U32(uint32(len(runs)))}
+	for _, r := range runs {
+		sttsParts = append(sttsParts, m4U32(r.count), m4U32(r.delta))
+	}
+	stts := m4FullBox("stts", 0, 0, sttsParts...)
+	stsc := m4FullBox("stsc", 0, 0, m4U32(1), m4U32(1), m4U32(uint32(len(sizes))), m4U32(1))
+	stszParts := [][]byte{m4U32(0), m4U32(uint32(len(sizes)))}
+	for _, size := range sizes {
+		stszParts = append(stszParts, m4U32(size))
+	}
+	stsz := m4FullBox("stsz", 0, 0, stszParts...)
+	stco := m4FullBox("stco", 0, 0, m4U32(1), m4U32(chunkOffset))
+	stbl := m4Box("stbl", stsd, stts, stsc, stsz, stco)
+	minf := m4Box("minf", smhd, dinf, stbl)
+	mdia := m4Box("mdia", mdhd, hdlr, minf)
+	trak := m4Box("trak", tkhd, mdia)
+	return m4Box("moov", mvhd, trak)
+}
+
+// ConvertAAC 把番茄 AAC CENC 密文 MP4 解密并重封装为普通 M4A。
+func ConvertAAC(src []byte, key []byte, onProgress func(done, total int)) ([]byte, error) {
+	if len(key) != 16 {
+		return nil, fmt.Errorf("音频密钥长度不对：%d", len(key))
+	}
+	t, err := parseTrack(src)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(t.codec, "mp4a") {
+		return nil, fmt.Errorf("音频不是 AAC 编码（%s）", t.codec)
+	}
+	sampleRate := t.sampleRate
+	channels := t.channels
+	asc := append([]byte(nil), t.asc...)
+	if len(asc) >= 2 {
+		parsedRate, parsedChannels := parseAACConfig(asc)
+		if sampleRate == 0 {
+			sampleRate = parsedRate
+		}
+		if channels == 0 {
+			channels = parsedChannels
+		}
+	} else {
+		if sampleRate == 0 {
+			sampleRate = t.timescale
+		}
+		if sampleRate == 0 {
+			sampleRate = 48000
+		}
+		if channels == 0 {
+			channels = 2
+		}
+		asc = makeAACConfig(sampleRate, channels)
+	}
+	if channels == 0 {
+		channels = 2
+	}
+	if sampleRate == 0 {
+		sampleRate = 48000
+	}
+	timescale := t.timescale
+	if timescale == 0 {
+		timescale = sampleRate
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	offs := sampleOffsets(t)
+	n := len(t.sizes)
+	if len(offs) != n {
+		return nil, errors.New("样本偏移表不完整")
+	}
+	sizes := append([]uint32(nil), t.sizes...)
+	deltas := make([]uint32, n)
+	var duration uint64
+	for i := 0; i < n; i++ {
+		delta := uint32(1024)
+		if i < len(t.stts) && t.stts[i] > 0 {
+			delta = t.stts[i]
+		}
+		deltas[i] = delta
+		duration += uint64(delta)
+	}
+
+	plain := make([]byte, 0, len(src))
+	for i := 0; i < n; i++ {
+		end := offs[i] + uint64(t.sizes[i])
+		if end > uint64(len(src)) {
+			return nil, fmt.Errorf("第 %d 个样本越界", i)
+		}
+		ct := src[offs[i]:end]
+		iv := make([]byte, 16)
+		if len(t.ivs) > 0 {
+			copy(iv, t.ivs[i])
+		} else {
+			copy(iv, t.constIV)
+		}
+		frame := make([]byte, len(ct))
+		cipher.NewCTR(block, iv).XORKeyStream(frame, ct)
+		plain = append(plain, frame...)
+		if onProgress != nil && ((i+1)%256 == 0 || i == n-1) {
+			onProgress(i+1, n)
+		}
+	}
+	if len(plain) == 0 {
+		return nil, errors.New("没有解出任何音频帧")
+	}
+
+	ftyp := m4Box("ftyp", []byte("M4A "), m4U32(0), []byte("M4A "), []byte("mp42"), []byte("isom"))
+	moov0 := m4Moov(timescale, duration, sampleRate, channels, asc, sizes, deltas, 0)
+	offset := uint32(len(ftyp) + len(moov0) + 8)
+	moov := m4Moov(timescale, duration, sampleRate, channels, asc, sizes, deltas, offset)
+	mdat := m4Box("mdat", plain)
+	out := make([]byte, 0, len(ftyp)+len(moov)+len(mdat))
+	out = append(out, ftyp...)
+	out = append(out, moov...)
+	out = append(out, mdat...)
 	return out, nil
 }

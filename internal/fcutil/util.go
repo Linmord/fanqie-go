@@ -99,8 +99,6 @@ func MigrateLegacyConfig(legacyRoot string) error {
 	for _, name := range legacyConfigFiles {
 		record(copyFileIfMissing(filepath.Join(legacyRoot, "data", name), filepath.Join(dest, name)))
 	}
-	// external.json 旧版在数据根本身，现在也放到固定配置目录。
-	record(copyFileIfMissing(filepath.Join(legacyRoot, "external.json"), filepath.Join(dest, "external.json")))
 	return firstErr
 }
 

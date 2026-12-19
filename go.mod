@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	github.com/coder/websocket v1.8.15
 	github.com/egoist/mygo v0.10.0
+	github.com/gen2brain/h265 v0.3.3
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/webview/webview_go v0.0.0-20240831120633-6173450d4dd6
 )
