@@ -108,3 +108,25 @@ func TestValidID(t *testing.T) {
 		}
 	}
 }
+
+func TestParseFFProgressSeconds(t *testing.T) {
+	cases := []struct {
+		key  string
+		val  string
+		want float64
+		ok   bool
+	}{
+		{"out_time_us", "125000000", 125, true},
+		{"out_time_ms", "800000", 0.8, true},
+		{"out_time", "00:01:02.500000", 62.5, true},
+		{"out_time_us", "N/A", 0, false},
+		{"out_time", "bad", 0, false},
+		{"frame", "10", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := parseFFProgressSeconds(tc.key, tc.val)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Fatalf("parseFFProgressSeconds(%q, %q) = %v, %v; want %v, %v", tc.key, tc.val, got, ok, tc.want, tc.ok)
+		}
+	}
+}

@@ -361,7 +361,8 @@ type NarrationRow struct {
 	Start     int64  // 该段在这一集音频里的起点（毫秒）
 }
 
-// NarrationCue 主播剧本字幕块：段落 + 字符偏移 + 毫秒。
+// NarrationCue 主播剧本字幕块：段落 + 毫秒。
+// start_para_off/end_para_off 实测与口播稿切段不一致，不再参与前端对时。
 type NarrationCue struct {
 	Para     int
 	StartOff int

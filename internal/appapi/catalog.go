@@ -19,6 +19,7 @@ package appapi
 // 报 100103 book_id无效，所以不做批量合并。
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -28,28 +29,107 @@ import (
 )
 
 // BookInfo 取一本书的 App 侧详情（未整形，字段名与接口一致）。
+//
+// 2026-12 起 /bookapi/multi-detail/ 对普通书也返回空包（实测），改用 /bookapi/detail/v1/：
+// data 直接是一本书的字段（含 comic_book_type），小说/漫画/有声书都能取到。
 func (a *AppApi) BookInfo(bookID string) (map[string]any, error) {
 	id := strings.TrimSpace(bookID)
 	if id == "" {
 		return nil, errors.New("book_id 不能为空")
 	}
-	text, err := a.CellChange("/bookapi/multi-detail/v1/", [][2]string{{"book_id", id}}, "")
+	text, err := a.CellChange("/bookapi/detail/v1/", [][2]string{{"book_id", id}}, "")
 	if err != nil {
 		return nil, err
 	}
+	return parseBookDetail(text, id)
+}
+
+func parseBookDetail(text, id string) (map[string]any, error) {
 	v, err := parseJSON([]byte(text))
 	if err != nil {
 		return nil, err
 	}
-	arr, _ := at(v, "data").([]any)
-	if len(arr) == 0 {
-		return nil, fmt.Errorf("App 详情接口没有返回 book_id=%s", id)
-	}
-	m, ok := arr[0].(map[string]any)
-	if !ok || len(m) == 0 {
+	m, _ := at(v, "data").(map[string]any)
+	if len(m) == 0 {
 		return nil, fmt.Errorf("App 详情接口返回了空书目：book_id=%s", id)
 	}
 	return m, nil
+}
+
+// AudioOrigin 听书反查原小说：
+//   - 有声版详情（book_type=1）的 related_novel_bookid 指向原小说正文；
+//   - 正文版详情（book_type=0）的 related_audio_bookids 指向它的有声版。
+//
+// 返回的 NovelID 为空表示这本有声书没有可打开的原小说正文，前端应保留旧的有声目录兜底。
+type AudioOrigin struct {
+	NovelID     string `json:"novelId"`
+	AudioBookID string `json:"audioBookId"`
+	FromAudio   bool   `json:"fromAudio"`
+}
+
+// ParseAudioOrigin 从 App 原始详情字段解析原小说与有声版关系（纯函数，方便单测）。
+func ParseAudioOrigin(info map[string]any) AudioOrigin {
+	id := relationID(fcutil.StrOf(at(info, "book_id")))
+	if id == "" {
+		return AudioOrigin{}
+	}
+	if strings.TrimSpace(fcutil.StrOf(at(info, "book_type"))) == "1" {
+		return AudioOrigin{
+			NovelID:     relationID(fcutil.StrOf(at(info, "related_novel_bookid"))),
+			AudioBookID: id,
+			FromAudio:   true,
+		}
+	}
+	audioID := firstRelatedAudioID(at(info, "related_audio_bookids"))
+	if audioID == "" {
+		audioID = relationID(fcutil.StrOf(at(info, "related_audio_book_id")))
+	}
+	return AudioOrigin{NovelID: id, AudioBookID: audioID}
+}
+
+// AudioOrigin 走 App 详情接口取原小说与有声版关系。
+func (a *AppApi) AudioOrigin(bookID string) (AudioOrigin, error) {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return AudioOrigin{}, errors.New("book_id 不能为空")
+	}
+	info, err := a.BookInfo(id)
+	if err != nil {
+		return AudioOrigin{}, err
+	}
+	return ParseAudioOrigin(info), nil
+}
+
+func relationID(raw string) string {
+	id := strings.TrimSpace(raw)
+	if id == "" || id == "0" || id == "null" {
+		return ""
+	}
+	return id
+}
+
+func firstRelatedAudioID(v any) string {
+	switch t := v.(type) {
+	case []any:
+		for _, item := range t {
+			if id := relationID(fcutil.StrOf(item)); id != "" {
+				return id
+			}
+		}
+	case string:
+		text := strings.TrimSpace(t)
+		if text == "" || !strings.HasPrefix(text, "[") {
+			return ""
+		}
+		var arr []any
+		dec := json.NewDecoder(strings.NewReader(text))
+		dec.UseNumber()
+		if dec.Decode(&arr) != nil {
+			return ""
+		}
+		return firstRelatedAudioID(arr)
+	}
+	return ""
 }
 
 // Catalog 取一本书的全量目录，按接口顺序（卷一 → 卷 N）返回 item_data_list 原样。

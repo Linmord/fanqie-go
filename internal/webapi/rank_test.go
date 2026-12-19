@@ -28,7 +28,7 @@ func TestRankBoardsCatalog(t *testing.T) {
 			}
 		}
 	}
-	for _, id := range []string{"recommend", "comic", "finish", "tomato", "dark_horse", "hot_search", "audio_hot", "top", "random"} {
+	for _, id := range []string{"recommend", "comic", "finish", "tomato", "dark_horse", "hot_search", "audio_hot", "audio", "top", "random"} {
 		if !seen[id] {
 			t.Fatalf("目录里缺 %s", id)
 		}
@@ -44,8 +44,8 @@ func TestRankBoardCells(t *testing.T) {
 	if b, ok := findRankBoard("hot_search"); !ok || b.sub != 4 {
 		t.Fatalf("热搜榜 sub 应为 4: %+v", b)
 	}
-	if b, ok := findRankBoard("audio_hot"); !ok || b.cell != audioCellID {
-		t.Fatalf("听书榜应走听书 cell: %+v", b)
+	if b, ok := findRankBoard("audio_hot"); !ok || b.cell != audioCellID || b.algo != audioHotAlgo || b.gender != 2 {
+		t.Fatalf("听书榜应走正确 cell/algo/gender: %+v", b)
 	}
 	// 走网页通道的两个榜不该有 cell
 	for _, id := range []string{"top", "random"} {
@@ -57,8 +57,53 @@ func TestRankBoardCells(t *testing.T) {
 	if b, ok := findRankBoard(comicBoardID); !ok || b.cell != "" || b.sub != 0 {
 		t.Fatalf("漫画榜不该带 cell: %+v", b)
 	}
+	// 听书是书城听书推荐流，不靠 cell 定位
+	if b, ok := findRankBoard(audioBoardID); !ok || b.cell != "" || b.sub != 0 {
+		t.Fatalf("听书推荐榜不该带 cell: %+v", b)
+	}
 	if _, ok := findRankBoard("nope"); ok {
 		t.Fatalf("未知 id 不该命中")
+	}
+}
+
+func TestAudioHotRankParams(t *testing.T) {
+	b, ok := findRankBoard("audio_hot")
+	if !ok {
+		t.Fatal("缺听书榜")
+	}
+	got := map[string]string{}
+	for _, pair := range rankCellParams(b) {
+		got[pair[0]] = pair[1]
+	}
+	want := map[string]string{
+		"cell_id":               "7098235271900037133",
+		"cell_gender":           "2",
+		"algo_type":             "201",
+		"list_type":             "daily",
+		"tab_type":              "2",
+		"client_req_type":       "1",
+		"limit":                 "12",
+		"genre_tab":             "6",
+		"rank_sub_info_id":      "6",
+		"rank_sub_info_type":    "0",
+		"rank_list_style_type":  "1",
+		"web_page_key":          "common-rank-list-v1",
+		"web_page_version_code": "1",
+		"main_algo_type":        "101,100,108,207,109,102,200,208,188,111,205",
+		"change_type":           "1",
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Fatalf("听书热播榜参数 %s=%q，期望 %q；全部=%v", key, got[key], value, got)
+		}
+	}
+	for _, key := range []string{"cell_sub_id", "category_id", "genre_type", "tts"} {
+		if _, ok := got[key]; ok {
+			t.Fatalf("听书榜不应再发 %s，全部=%v", key, got)
+		}
+	}
+	if _, ok := got["iid"]; ok {
+		t.Fatalf("听书榜不应覆盖 iid，应使用匿名设备注册的 install_id，全部=%v", got)
 	}
 }
 
@@ -85,6 +130,8 @@ func TestNormalizeRankBook(t *testing.T) {
 		"creation_status": "1",
 		"last_chapter_title": "书封页",
 		"read_count": "9131000",
+		"rank_score": "2529.4万热度",
+		"read_cnt_text": "6027人在听",
 		"all_bookshelf_count": 1200
 	}`)
 	n, ok := normalizeRankBook(v)
@@ -102,6 +149,9 @@ func TestNormalizeRankBook(t *testing.T) {
 	}
 	if n["readCount"] == nil || n["shelfCount"] == nil {
 		t.Fatalf("readCount/shelfCount 应保留: %v", n)
+	}
+	if n["rankScore"] != "2529.4万热度" || n["readCntText"] != "6027人在听" {
+		t.Fatalf("rankScore/readCntText 应保留: %v / %v", n["rankScore"], n["readCntText"])
 	}
 	if got := n["wordCount"]; got == nil {
 		t.Fatalf("wordCount 缺失")

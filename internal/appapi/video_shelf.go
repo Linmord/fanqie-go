@@ -33,6 +33,7 @@ const (
 	videoShelfMaxPages      = 5
 	videoShelfMaxEntries    = videoShelfPageSize * videoShelfMaxPages
 	videoShelfEnrichWorkers = 4
+	videoShelfTimeout       = 8
 )
 
 // VideoShelfEntry 是视频书架里的一条短剧收藏。
@@ -56,7 +57,7 @@ func videoShelfHeaders(req *fcutil.Req, cookie string) *fcutil.Req {
 		Header("x-ss-dp", AID).
 		Header("lc", "101").
 		Header("x-reading-request", fmt.Sprintf("%d-%d", time.Now().UnixMilli(), rand.Int31())).
-		Timeout(TIMEOUT)
+		Timeout(videoShelfTimeout)
 	if cookie != "" {
 		req = req.Header("Cookie", cookie)
 	}
@@ -80,11 +81,11 @@ func (a *AppApi) VideoShelf(cookie, uid string) ([]VideoShelfEntry, error) {
 	if ierr == nil && len(out) > 0 {
 		return out, nil
 	}
+	if ierr != nil {
+		return nil, ierr
+	}
 	fallback, ferr := a.videoShelfPage(cookie, uid, VideoShelfListPath)
 	if ferr != nil {
-		if ierr != nil {
-			return nil, ierr
-		}
 		return nil, ferr
 	}
 	a.enrichVideoShelfEntries(fallback, cookie)

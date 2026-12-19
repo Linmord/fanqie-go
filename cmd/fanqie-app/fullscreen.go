@@ -39,6 +39,7 @@ func installShell(w webview.WebView) {
 		return
 	}
 	w.Init(shellJS)
+	installWindowMaximizeHook(w)
 }
 
 // notifyFullscreen 把最新状态推回页面：前端要拿它更新按钮图标。

@@ -913,3 +913,17 @@ func TestDramaPlayEpisodesMapsEveryEpisode(t *testing.T) {
 		t.Fatalf("缺失序号应按位置补齐：%#v", got)
 	}
 }
+
+func TestDramaNextVideoIDUsesIntIndexes(t *testing.T) {
+	play := map[string]any{
+		"index": 2,
+		"episodes": []any{
+			map[string]any{"index": 1, "videoId": "ep-1", "needUnlock": false},
+			map[string]any{"index": 2, "videoId": "ep-2", "needUnlock": false},
+			map[string]any{"index": 3, "videoId": "ep-3", "needUnlock": false},
+		},
+	}
+	if got := dramaNextVideoID(play); got != "ep-3" {
+		t.Fatalf("dramaNextVideoID = %q, want ep-3", got)
+	}
+}

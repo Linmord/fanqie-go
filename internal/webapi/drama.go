@@ -11,8 +11,13 @@ package webapi
 // 实测只带 UA 就能 200 / Range 206，前端 <video src> 直接播，不用经网关中转。
 
 import (
+	"encoding/json"
 	"fmt"
+	"log"
+	"net/url"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +25,7 @@ import (
 	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -30,11 +36,6 @@ const (
 	dramaFeedWaves         = 3
 	dramaBoardDefaultLimit = 24
 	dramaBoardMaxLimit     = 48
-)
-
-var (
-	dramaIdxMu  sync.Mutex
-	dramaTabIdx = -1 // 看剧 tab 在 tab_item 里的下标，-1 = 还没定位
 )
 
 func dramaBoardLimit(limit int64) int {
@@ -53,10 +54,6 @@ func dramaBoardLimit(limit int64) int {
 // fetchDramaBoard pulls the first page, then follows the real cursor returned
 // by the API. Results are de-duplicated before they reach the home board.
 func fetchDramaBoard(api *appapi.AppApi, b RankBoard, limit int64, cookie string) (any, error) {
-	idx, err := resolveDramaTabIndex(api, cookie)
-	if err != nil {
-		return nil, err
-	}
 	target := dramaBoardLimit(limit)
 	shows := make([]any, 0, target)
 	seen := make(map[string]bool, target)
@@ -78,24 +75,20 @@ func fetchDramaBoard(api *appapi.AppApi, b RankBoard, limit int64, cookie string
 		return added
 	}
 
-	raw, err := api.DramaFeed(idx, 0, cookie)
+	// 第一次先拿游标并验证看剧页；tab_index=0 时服务端按 tab_type 选页并回传实际下标，
+	// 不必再单独发一次定位请求。后面的页只补还差的那几页（多要 1 页垫去重）。
+	raw, err := api.DramaFeed(0, 0, cookie)
 	if err != nil {
-		forgetDramaTabIndex()
 		return nil, err
 	}
-	page, _, cursor, err := parseDramaTabPage(raw, idx)
+	idx, page, _, cursor, err := parseDramaTabAuto(raw)
 	if err != nil {
-		forgetDramaTabIndex()
 		return nil, err
 	}
 	appendPage(page)
 	if len(shows) >= target || cursor <= 0 {
 		return dramaBoardResult(b, shows), nil
 	}
-
-	// The API returns six cards and next_offset=6. Advance by the real page
-	// size for each parallel request; this is the cursor increment seen in the
-	// feed, not fabricated content.
 	type feedResult struct {
 		shows []any
 		err   error
@@ -105,12 +98,21 @@ func fetchDramaBoard(api *appapi.AppApi, b RankBoard, limit int64, cookie string
 		pageSize = 6
 	}
 	var lastErr error
+	pagesRequested := 0
 	for wave := 0; wave < dramaFeedWaves && len(shows) < target; wave++ {
-		results := make([]feedResult, dramaFeedBatchSize)
+		need := (target - len(shows) + pageSize - 1) / pageSize
+		batch := need + 1
+		if batch < 1 {
+			break
+		}
+		if batch > dramaFeedBatchSize {
+			batch = dramaFeedBatchSize
+		}
+		results := make([]feedResult, batch)
 		var wg sync.WaitGroup
-		for i := 0; i < dramaFeedBatchSize; i++ {
+		for i := 0; i < batch; i++ {
 			at := i
-			next := cursor + (wave*dramaFeedBatchSize+i)*pageSize
+			next := cursor + (pagesRequested+i)*pageSize
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -134,10 +136,10 @@ func fetchDramaBoard(api *appapi.AppApi, b RankBoard, limit int64, cookie string
 				break
 			}
 		}
+		pagesRequested += batch
 	}
 	if len(shows) == 0 {
 		if lastErr != nil {
-			forgetDramaTabIndex()
 			return nil, lastErr
 		}
 		return nil, fmt.Errorf("短剧流这次没有下发内容，过一会儿再点换一批")
@@ -148,42 +150,25 @@ func fetchDramaBoard(api *appapi.AppApi, b RankBoard, limit int64, cookie string
 	return dramaBoardResult(b, shows), nil
 }
 
+// parseDramaTabAuto 按服务端回传的 tab_index 解析看剧页（tab_index=0 请求时服务端会选对页）。
+func parseDramaTabAuto(raw string) (int, []any, string, int, error) {
+	v, err := decodeStrict([]byte(raw))
+	if err != nil {
+		return 0, nil, "", 0, err
+	}
+	idx := int(fcutil.Num(at(at(v, "data"), "tab_index")))
+	if idx < 0 {
+		idx = 0
+	}
+	shows, desc, cursor, err := parseDramaTabPage(raw, idx)
+	return idx, shows, desc, cursor, err
+}
+
 func dramaBoardResult(b RankBoard, shows []any) map[string]any {
 	return map[string]any{
 		"id": b.ID, "name": b.Name, "desc": b.Desc,
 		"books": shows, "total": len(shows), "hasMore": true,
 	}
-}
-
-// resolveDramaTabIndex 定位看剧 tab 的下标（进程内缓存）。
-func resolveDramaTabIndex(api *appapi.AppApi, cookie string) (int, error) {
-	dramaIdxMu.Lock()
-	defer dramaIdxMu.Unlock()
-	if dramaTabIdx >= 0 {
-		return dramaTabIdx, nil
-	}
-	raw, err := api.DramaFeed(0, 0, cookie)
-	if err != nil {
-		return 0, err
-	}
-	v, err := decodeStrict([]byte(raw))
-	if err != nil {
-		return 0, err
-	}
-	items, _ := at(at(v, "data"), "tab_item").([]any)
-	for i, it := range items {
-		if int(fcutil.Num(at(it, "tab_type"))) == appapi.BookstoreTabTypeDrama {
-			dramaTabIdx = i
-			return i, nil
-		}
-	}
-	return 0, fmt.Errorf("当前账号没有下发看剧 tab，书城里看不到这个入口")
-}
-
-func forgetDramaTabIndex() {
-	dramaIdxMu.Lock()
-	dramaTabIdx = -1
-	dramaIdxMu.Unlock()
 }
 
 // parseDramaTab 从 tab 流响应里取出第 idx 页（看剧页）的短剧。
@@ -358,12 +343,48 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 	}
 	play := dramaURL{}
 	// 本地已经有转好的成品就不用再取一次播放地址：断网时换集也能直接播。
-	if _, ok := dramavid.LocalPath(filepath.Join(fcutil.DataDir(), "drama"), pick); !ok {
-		play, err = loadDramaModel(api, pick, cookie)
+	if _, ok := CachedDramaVariantPath(filepath.Join(fcutil.DataDir(), "drama"), pick, ""); !ok {
+		play, err = loadDramaModel(api, pick, "", cookie)
+		if err != nil && isWebDramaUnavailable(err) {
+			// 有些剧官网公开回退只认 v1_… 视频 id：用官网详情页的 vid_list 按集数顺序对齐后再试。
+			if perr := PrimeDramaWebVids(seriesID, episodes); perr == nil {
+				if again, aerr := loadDramaModel(api, pick, "", cookie); aerr == nil {
+					play, err = again, nil
+				}
+			}
+		}
+		if err != nil && isWebDramaUnavailable(err) {
+			// 这一集不在官网游客可播范围：最后再走一次 App 接口兜底，兼容其它内容类型。
+			if appPlay, aerr := loadDramaAppModel(api, pick, "", cookie); aerr == nil {
+				play, err = appPlay, nil
+			}
+		}
 		if err != nil {
+			if isWebDramaUnavailable(err) {
+				return nil, fmt.Errorf("这一集暂不可播：官网公开片源没有开放这一集")
+			}
 			return nil, err
 		}
+	} else if meta := readDramaQualityMeta(pick); len(meta) > 0 {
+		// 已缓存时用上次记下的清晰度列表，不必为了列表再联网；
+		// 真实切档时 handleDramaStream 会按需重新取地址。
+		play.resolutions = meta
+		if idx := pickDramaResolution(meta); idx >= 0 {
+			chosen := meta[idx]
+			play.quality = chosen.label
+			play.width = chosen.width
+			play.height = chosen.height
+			play.codec = chosen.codec
+		}
+	} else {
+		// 老缓存没有侧车文件：联网补一次，失败也让本地文件继续播
+		if fetched, ferr := loadDramaModel(api, pick, "", cookie); ferr == nil {
+			play = fetched
+		}
 	}
+	// 官网回退是单路明文源，本身不返回清晰度列表；只要之前 App 通道记过这份
+	// 列表（下载、切档或旧播放过的集），就补回响应，别让前端误以为只能播单路。
+	hydrateDramaResolutionMeta(&play, pick)
 	// 源是 HEVC + CENC 加密，浏览器既解不了 DRM 也基本不支持 HEVC；
 	// 统一走网关同源流，由网关解密转成 H.264 再喂 <video>。
 	streamURL := "/drama-stream/" + pick
@@ -391,6 +412,7 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 		"height":       play.height,
 		"drm":          play.spadeA != "",
 		"codec":        play.codec,
+		"direct":       play.direct,
 	}
 	if detail.book != nil {
 		out["book"] = detail.book
@@ -401,9 +423,68 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 	out["contentType"] = int(fcutil.Num(at(info, "content_type")))
 	out["videoCategory"] = fcutil.StrOf(at(info, "video_category_type"))
 	out["dramaType"] = classifyDrama(int(fcutil.Num(at(info, "content_type"))), fcutil.StrOf(at(info, "video_category_type")))
-	out["defaultResolution"] = play.quality
-	out["resolutions"] = play.resolutionList()
+	defaultQuality := play.quality
+	if best := bestDramaResolution(play.resolutions); best >= 0 {
+		defaultQuality = play.resolutions[best].label
+	}
+	out["defaultResolution"] = defaultQuality
+	out["playUrl"] = dramaStreamURL(pick, defaultQuality)
+	out["resolutions"] = play.resolutionList(pick)
 	return out, nil
+}
+
+// hydrateDramaResolutionMeta 把已落盘的清晰度列表补回单路直连模型；列表里的
+// default 仍按 720p 回退档标记，defaultResolution 由调用方按最高档单独给出。
+func hydrateDramaResolutionMeta(play *dramaURL, videoID string) {
+	if play == nil || len(play.resolutions) > 0 {
+		return
+	}
+	meta := readDramaQualityMeta(videoID)
+	if len(meta) == 0 {
+		return
+	}
+	play.resolutions = meta
+	if idx := pickDramaResolution(meta); idx >= 0 {
+		play.quality = meta[idx].label
+	}
+	if idx := bestDramaResolution(meta); idx >= 0 {
+		chosen := meta[idx]
+		play.width = chosen.width
+		play.height = chosen.height
+		play.codec = chosen.codec
+	}
+}
+
+// GetDramaResolutions 返回一集当前可切换的清晰度列表。已有本地元数据时直接返回；
+// 没有时走 App 多清晰度通道补一次并落盘，网页回退的单路源不能冒充多档。
+func GetDramaResolutions(api *appapi.AppApi, videoID, cookie string) (any, error) {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return nil, fmt.Errorf("video_id 不能为空")
+	}
+	meta := readDramaQualityMeta(videoID)
+	if len(meta) == 0 {
+		model, err := fetchDramaAppMultiURL(api, videoID, "", cookie)
+		if err != nil {
+			return nil, err
+		}
+		meta = model.resolutions
+		if len(meta) == 0 {
+			meta = readDramaQualityMeta(videoID)
+		}
+	}
+	model := dramaURL{resolutions: meta}
+	if idx := pickDramaResolution(meta); idx >= 0 {
+		model.quality = meta[idx].label
+	}
+	bestLabel := model.quality
+	if idx := bestDramaResolution(meta); idx >= 0 {
+		bestLabel = meta[idx].label
+	}
+	return map[string]any{
+		"resolutions":       model.resolutionList(videoID),
+		"defaultResolution": bestLabel,
+	}, nil
 }
 
 // DramaSeriesInfo 是给「这本书有没有改编短剧」用的轻量探活：
@@ -421,21 +502,96 @@ func DramaSeriesInfo(api *appapi.AppApi, seriesID, cookie string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return buildDramaSeriesInfo(api, seriesID, detail), nil
+}
+
+func buildDramaSeriesInfo(api *appapi.AppApi, seriesID string, detail dramaDetailEntry) map[string]any {
 	info := detail.info
 	count := int(fcutil.Num(at(info, "episode_cnt")))
 	if count == 0 {
 		count = len(detail.episodes)
+	}
+	contentType := int(fcutil.Num(at(info, "content_type")))
+	videoPlatform := int(fcutil.Num(at(info, "video_platform")))
+	videoCategory := fcutil.StrOf(at(info, "video_category_type"))
+	dramaType := classifyDrama(contentType, videoCategory)
+	if fcutil.Truthy(at(info, "ai_usage_type")) {
+		dramaType = "AI剧"
+	}
+	if contentType == 1 && videoPlatform == 0 {
+		dramaType = "真人讲书"
+	}
+	// 少数「真人讲书」在 App 详情里其实是 AI 剧（genre_type=180），
+	// 短剧详情只给 content_type=1，必须再问一次书目详情才能按 App 标签归类。
+	if dramaType == "真人讲书" {
+		if bookInfo, err := api.BookInfo(seriesID); err == nil &&
+			strings.TrimSpace(fcutil.StrOf(at(bookInfo, "genre_type"))) == "180" {
+			dramaType = "AI剧"
+		}
 	}
 	out := map[string]any{
 		"seriesId":      seriesID,
 		"title":         fcutil.StrOf(at(info, "series_title")),
 		"episodeCount":  count,
 		"playable":      len(detail.episodes) > 0,
-		"contentType":   int(fcutil.Num(at(info, "content_type"))),
-		"videoPlatform": int(fcutil.Num(at(info, "video_platform"))),
+		"contentType":   contentType,
+		"videoPlatform": videoPlatform,
+		"videoCategory": videoCategory,
+		"dramaType":     dramaType,
 	}
 	if id := fcutil.StrOf(at(info, "related_novel_book_id")); id != "" && id != "0" {
 		out["relatedNovelBookId"] = id
+	}
+	return out
+}
+
+// DramaSeriesInfoBatch 一次探活多部改编剧：已有缓存直接命中，未缓存的并发拉详情。
+// 失败的条目不出现在结果里，调用方可按缺失键回退到单条探活。
+func DramaSeriesInfoBatch(api *appapi.AppApi, seriesIDs []string, cookie string) (map[string]any, error) {
+	if api == nil {
+		return nil, fmt.Errorf("短剧需要 APP 通道，客户端未初始化")
+	}
+	ids := make([]string, 0, len(seriesIDs))
+	seen := make(map[string]bool, len(seriesIDs))
+	for _, raw := range seriesIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	out := make(map[string]any, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	now := time.Now()
+	missing := make([]string, 0, len(ids))
+	details := make(map[string]dramaDetailEntry, len(ids))
+	for _, id := range ids {
+		if entry, ok := cachedDramaDetail(id, now); ok {
+			details[id] = entry
+			continue
+		}
+		missing = append(missing, id)
+	}
+	if len(missing) > 0 {
+		results := api.VideoSeriesV2Batch(missing, cookie, 6)
+		for _, id := range missing {
+			result, ok := results[id]
+			if !ok || result.Err != nil || strings.TrimSpace(result.Raw) == "" {
+				continue
+			}
+			entry, err := parseDramaDetail(id, result.Raw)
+			if err != nil {
+				continue
+			}
+			storeDramaDetail(id, entry)
+			details[id] = entry
+		}
+	}
+	for id, entry := range details {
+		out[id] = buildDramaSeriesInfo(api, id, entry)
 	}
 	return out, nil
 }
@@ -482,6 +638,10 @@ type dramaResolution struct {
 	bitrate int64
 	codec   string
 	url     string
+	backup  string
+	spadeA  string
+	kid     string
+	size    int64
 }
 
 type dramaURL struct {
@@ -500,9 +660,12 @@ type dramaURL struct {
 	// quality 是默认选的清晰度；resolutions 只用于前端展示，不暴露多路直链。
 	quality     string
 	resolutions []dramaResolution
+	// direct 表示片源是可直接播放的明文 H.264 MP4（官网回退通道），
+	// /drama-stream 用 Range 透明代理，无需下载解密转码。
+	direct bool
 }
 
-func (u dramaURL) resolutionList() []any {
+func (u dramaURL) resolutionList(videoID string) []any {
 	out := make([]any, 0, len(u.resolutions))
 	for _, r := range u.resolutions {
 		out = append(out, map[string]any{
@@ -512,18 +675,105 @@ func (u dramaURL) resolutionList() []any {
 			"bitrate": r.bitrate,
 			"codec":   r.codec,
 			"default": r.label == u.quality,
+			"url":     dramaStreamURL(videoID, r.label),
 		})
 	}
 	return out
 }
 
-// fetchDramaURL 取一集的 mp4 直链。data.video_model 是 JSON 字符串，必须二次解析。
-func fetchDramaURL(api *appapi.AppApi, videoID, cookie string) (dramaURL, error) {
-	var out dramaURL
-	raw, err := api.VideoPlay(videoID, cookie)
-	if err != nil {
-		return out, err
+// dramaStreamURL 指向网关的指定清晰度。q 为空时仍走原来的默认档。
+func dramaStreamURL(videoID, quality string) string {
+	if strings.TrimSpace(quality) == "" {
+		return "/drama-stream/" + videoID
 	}
+	return "/drama-stream/" + videoID + "?q=" + url.QueryEscape(quality)
+}
+
+// fetchDramaURL 取一集的播放地址：先走官网网页播放器的公开回退通道（明文 H.264 + Range，
+// 可直接透明代理秒开）。官网明确不放开这一集时把 typed 错误交给调用方——GetDramaPlay 会
+// 先用官网详情页的 vid_list 建映射再重试；其余网络类失败保留旧的 App 接口兜底。
+func fetchDramaURL(api *appapi.AppApi, videoID, quality, cookie string) (dramaURL, error) {
+	explicitQuality := strings.TrimSpace(quality) != ""
+	// 明确选了档位时先走 App 多清晰度通道：官网回退只有单路明文源，
+	// 拿它冒充 480p/720p/1080p 会让菜单和实际画质对不上。
+	if explicitQuality {
+		u, err := fetchDramaAppMultiURL(api, videoID, quality, cookie)
+		if err != nil {
+			return dramaURL{}, err
+		}
+		return u, nil
+	}
+	// ① 官网公开回退（明文 H.264，秒开；游客只开放前几集）
+	web, webErr := fetchDramaWebDirect(videoID)
+	if webErr == nil {
+		return web, nil
+	}
+	if !explicitQuality && !isWebDramaUnavailable(webErr) {
+		log.Printf("短剧 %s 官网公开回退失败: %v，改走 App 多清晰度通道", videoID, webErr)
+	}
+	var appErr error
+	if u, err := fetchDramaAppMultiURL(api, videoID, quality, cookie); err == nil {
+		return u, nil
+	} else {
+		appErr = err
+	}
+	if isWebDramaUnavailable(webErr) {
+		return dramaURL{}, webErr
+	}
+	if appErr != nil {
+		return dramaURL{}, appErr
+	}
+	return dramaURL{}, webErr
+}
+
+// fetchDramaWebDirect 只取官网单路明文回退；先试已映射的 v1_ 视频 id，再试原 id。
+func fetchDramaWebDirect(videoID string) (dramaURL, error) {
+	if mapped := lookupWebVid(videoID); mapped != "" {
+		if web, err := fetchDramaWebURL(mapped); err == nil {
+			return web, nil
+		}
+	}
+	return fetchDramaWebURL(videoID)
+}
+
+// fetchDramaAppMultiURL 优先走番茄 App v5 签名 video_tab GET 门（任意集可用，
+// CENC/HEVC 走本地解密转码），失败再用旧 App 接口兜底。
+func fetchDramaAppMultiURL(api *appapi.AppApi, videoID, quality, cookie string) (dramaURL, error) {
+	if raw, verr := api.VideoPlayV5(videoID); verr == nil {
+		if u, perr := parseDramaPlayResponse(raw, videoID, quality); perr == nil {
+			return u, nil
+		} else {
+			log.Printf("短剧 %s v5 取流响应解析失败: %v", videoID, perr)
+		}
+	} else {
+		log.Printf("短剧 %s v5 取流失败: %v", videoID, verr)
+	}
+	u, aerr := fetchDramaAppURL(api, videoID, quality, cookie, false)
+	if aerr == nil {
+		return u, nil
+	}
+	return dramaURL{}, aerr
+}
+
+// fetchDramaAppURL 走 App 的旧播放信息接口。
+func fetchDramaAppURL(api *appapi.AppApi, videoID, quality, cookie string, once bool) (dramaURL, error) {
+	var raw string
+	var err error
+	if once {
+		raw, err = api.VideoPlayOnce(videoID, cookie)
+	} else {
+		raw, err = api.VideoPlay(videoID, cookie)
+	}
+	if err != nil {
+		return dramaURL{}, err
+	}
+	return parseDramaPlayResponse(raw, videoID, quality)
+}
+
+// parseDramaPlayResponse 解析播放信息响应：旧接口是 data.video_model（JSON 字符串），
+// v5 video_tab 门是 data.video_model_data.<videoID>.video_model。两者内部结构相同。
+func parseDramaPlayResponse(raw, videoID, quality string) (dramaURL, error) {
+	var out dramaURL
 	v, err := decodeStrict([]byte(raw))
 	if err != nil {
 		return out, err
@@ -533,6 +783,11 @@ func fetchDramaURL(api *appapi.AppApi, videoID, cookie string) (dramaURL, error)
 	}
 	data := at(v, "data")
 	model := at(data, "video_model")
+	if model == nil || !fcutil.Truthy(model) {
+		if vm := at(at(at(data, "video_model_data"), videoID), "video_model"); fcutil.Truthy(vm) {
+			model = vm
+		}
+	}
 	if s, ok := model.(string); ok {
 		if strings.TrimSpace(s) == "" {
 			return out, fmt.Errorf("这一集没有播放地址")
@@ -555,6 +810,12 @@ func fetchDramaURL(api *appapi.AppApi, videoID, cookie string) (dramaURL, error)
 		if url == "" {
 			continue
 		}
+		enc := at(rawItem, "encrypt_info")
+		spadeA, kid := "", ""
+		if fcutil.Truthy(at(enc, "encrypt")) {
+			spadeA = fcutil.StrOf(at(enc, "spade_a"))
+			kid = fcutil.StrOf(at(enc, "kid"))
+		}
 		out.resolutions = append(out.resolutions, dramaResolution{
 			label:   label,
 			width:   int(fcutil.Num(at(meta, "vwidth"))),
@@ -562,32 +823,30 @@ func fetchDramaURL(api *appapi.AppApi, videoID, cookie string) (dramaURL, error)
 			bitrate: int64(fcutil.Num(at(meta, "bitrate"))),
 			codec:   fcutil.StrOf(at(meta, "codec_type")),
 			url:     url,
+			backup:  fcutil.StrOf(at(rawItem, "backup_url")),
+			spadeA:  spadeA,
+			kid:     kid,
+			size:    int64(fcutil.Num(at(meta, "size"))),
 		})
 	}
 	if len(out.resolutions) == 0 {
 		return out, fmt.Errorf("这一集没给主链（可能要解锁）")
 	}
-	pick := pickDramaResolution(out.resolutions)
+	writeDramaQualityMeta(videoID, out.resolutions)
+	pick := selectDramaResolution(out.resolutions, quality)
+	if pick < 0 {
+		return out, fmt.Errorf("这一集不提供 %s 清晰度", strings.TrimSpace(quality))
+	}
 	chosen := out.resolutions[pick]
 	out.url = chosen.url
 	out.width = chosen.width
 	out.height = chosen.height
 	out.codec = chosen.codec
 	out.quality = chosen.label
-	for _, rawItem := range list {
-		if fcutil.StrOf(at(rawItem, "main_url")) != chosen.url {
-			continue
-		}
-		enc := at(rawItem, "encrypt_info")
-		if fcutil.Truthy(at(enc, "encrypt")) {
-			out.spadeA = fcutil.StrOf(at(enc, "spade_a"))
-			out.kid = fcutil.StrOf(at(enc, "kid"))
-		}
-		meta := at(rawItem, "video_meta")
-		out.size = int64(fcutil.Num(at(meta, "size")))
-		out.backup = fcutil.StrOf(at(rawItem, "backup_url"))
-		break
-	}
+	out.backup = chosen.backup
+	out.spadeA = chosen.spadeA
+	out.kid = chosen.kid
+	out.size = chosen.size
 	out.expireAt = int64(fcutil.Num(at(model, "url_expire")))
 	out.duration = fcutil.Num(at(model, "video_duration"))
 	if out.width <= 0 {
@@ -599,9 +858,224 @@ func fetchDramaURL(api *appapi.AppApi, videoID, cookie string) (dramaURL, error)
 	return out, nil
 }
 
+// selectDramaResolution 优先用调用方指定的档位；明确指定的档位不存在时返回 -1，
+// 不再偷偷降级成 720p 冒充用户选中的画质。空档位才走默认 720p 策略。
+func selectDramaResolution(list []dramaResolution, quality string) int {
+	want := strings.ToLower(strings.TrimSpace(quality))
+	if want != "" {
+		for i, r := range list {
+			if strings.ToLower(strings.TrimSpace(r.label)) == want {
+				return i
+			}
+		}
+		return -1
+	}
+	return pickDramaResolution(list)
+}
+
+// bestDramaResolution 返回最高一档（按分辨率，其次码率）。「自动」默认取它。
+func bestDramaResolution(list []dramaResolution) int {
+	best := -1
+	for i, r := range list {
+		if best < 0 || r.height > list[best].height ||
+			(r.height == list[best].height && r.bitrate > list[best].bitrate) {
+			best = i
+		}
+	}
+	return best
+}
+
+// dramaQualityMeta 只存清晰度的静态信息；直链带签名，不落盘。
+type dramaQualityMeta struct {
+	Label   string `json:"label"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
+	Bitrate int64  `json:"bitrate"`
+	Codec   string `json:"codec"`
+}
+
+// DramaVariantID 把清晰度编进本地成品缓存键：空档位/默认下载仍用原始 video_id，
+// 其他档加 `_1080p` 这类后缀，避免同一集不同清晰度互相覆盖。
+func DramaVariantID(videoID, quality string) string {
+	videoID = strings.TrimSpace(videoID)
+	quality = strings.ToLower(strings.TrimSpace(quality))
+	if quality == "" {
+		return videoID
+	}
+	var b strings.Builder
+	for _, c := range quality {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteRune(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return videoID + "_" + b.String()
+}
+
+// dramaCachedVariantKeys 返回按优先级排列的本地成品缓存键，顺序本身可单测。
+//
+//   - 明确档位：先找该档独立成品；只有本地默认回退档（720p，或没有 720p 时
+//     不高于 720p 的最高档）才兼容旧版/离线下载的无后缀成品。
+//   - 自动/空档位：先按分辨率从高到低找独立成品，最后兼容无后缀成品。
+//     断网时前端不带 q，也能播已经缓存的最高档。
+func dramaCachedVariantKeys(videoID, quality string) []string {
+	videoID = strings.TrimSpace(videoID)
+	if !dramavid.ValidID(videoID) {
+		return nil
+	}
+	meta := readDramaQualityMeta(videoID)
+	fallbackLabel := ""
+	if idx := pickDramaResolution(meta); idx >= 0 {
+		fallbackLabel = strings.ToLower(strings.TrimSpace(meta[idx].label))
+	}
+	want := strings.ToLower(strings.TrimSpace(quality))
+	keys := make([]string, 0, len(meta)+2)
+	seen := make(map[string]bool, len(meta)+2)
+	add := func(key string) {
+		if key == "" || seen[key] || !dramavid.ValidID(key) {
+			return
+		}
+		seen[key] = true
+		keys = append(keys, key)
+	}
+
+	if want != "" {
+		add(DramaVariantID(videoID, want))
+		if (fallbackLabel != "" && want == fallbackLabel) || (fallbackLabel == "" && want == "720p") {
+			add(videoID)
+		}
+		return keys
+	}
+
+	order := make([]int, len(meta))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		a, b := meta[order[i]], meta[order[j]]
+		if a.height != b.height {
+			return a.height > b.height
+		}
+		if a.bitrate != b.bitrate {
+			return a.bitrate > b.bitrate
+		}
+		return a.label < b.label
+	})
+	for _, idx := range order {
+		add(DramaVariantID(videoID, meta[idx].label))
+	}
+	add(videoID)
+	return keys
+}
+
+// CachedDramaVariantPath 在短剧成品目录里解析某一集对应清晰度的文件。
+// 兼容旧无后缀成品和各清晰度独立成品；元数据缺失时，自动档会再扫一次同集
+// 已存在的 `<videoID>_*.mp4`，避免已缓存却仍被当成未下载。
+func CachedDramaVariantPath(dir, videoID, quality string) (string, bool) {
+	videoID = strings.TrimSpace(videoID)
+	if !dramavid.ValidID(videoID) {
+		return "", false
+	}
+	for _, key := range dramaCachedVariantKeys(videoID, quality) {
+		if path, ok := dramavid.LocalPath(dir, key); ok {
+			return path, true
+		}
+	}
+	if strings.TrimSpace(quality) != "" {
+		return "", false
+	}
+	patterns := []string{
+		filepath.Join(dir, "*", videoID+"_*.mp4"),
+		filepath.Join(dir, "_items", videoID+"_*.mp4"),
+		filepath.Join(dir, videoID+"_*.mp4"),
+	}
+	var found []string
+	for _, pattern := range patterns {
+		hits, _ := filepath.Glob(pattern)
+		found = append(found, hits...)
+	}
+	if len(found) == 0 {
+		return "", false
+	}
+	sort.SliceStable(found, func(i, j int) bool {
+		ai, ei := os.Stat(found[i])
+		aj, ej := os.Stat(found[j])
+		if ei == nil && ej == nil && !ai.ModTime().Equal(aj.ModTime()) {
+			return ai.ModTime().After(aj.ModTime())
+		}
+		return found[i] < found[j]
+	})
+	for _, hit := range found {
+		key := strings.TrimSuffix(filepath.Base(hit), ".mp4")
+		if !strings.HasPrefix(key, videoID+"_") {
+			continue
+		}
+		if path, ok := dramavid.LocalPath(dir, key); ok {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+func dramaQualityMetaPath(videoID string) string {
+	return filepath.Join(fcutil.DataDir(), "drama", "_qualities", videoID+".json")
+}
+
+func writeDramaQualityMeta(videoID string, list []dramaResolution) {
+	if len(list) == 0 {
+		return
+	}
+	meta := make([]dramaQualityMeta, 0, len(list))
+	for _, r := range list {
+		meta = append(meta, dramaQualityMeta{
+			Label: r.label, Width: r.width, Height: r.height, Bitrate: r.bitrate, Codec: r.codec,
+		})
+	}
+	path := dramaQualityMetaPath(videoID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	body, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, body, 0o644)
+}
+
+func readDramaQualityMeta(videoID string) []dramaResolution {
+	path := dramaQualityMetaPath(videoID)
+	st, err := os.Stat(path)
+	if err != nil || time.Since(st.ModTime()) > 7*24*time.Hour {
+		return nil
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var meta []dramaQualityMeta
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return nil
+	}
+	out := make([]dramaResolution, 0, len(meta))
+	for _, m := range meta {
+		label := strings.TrimSpace(m.Label)
+		if label == "" {
+			continue
+		}
+		out = append(out, dramaResolution{
+			label: label, width: m.Width, height: m.Height, bitrate: m.Bitrate, codec: m.Codec,
+		})
+	}
+	return out
+}
+
 // pickDramaResolution 默认 720p，正好是现有转码链路的档位；没有 720p 就选不高于
 // 720p 的最高档，最后才退回最高档。1080p 不默认用，避免首次转码更慢、占更多磁盘。
 func pickDramaResolution(list []dramaResolution) int {
+	if len(list) == 0 {
+		return -1
+	}
 	best := -1
 	for i, r := range list {
 		if r.label == "720p" {
@@ -629,7 +1103,10 @@ func pickDramaResolution(list []dramaResolution) int {
 const (
 	dramaDetailTTL    = 30 * time.Minute
 	dramaModelTTL     = 5 * time.Minute
+	dramaModelMaxTTL  = 6 * time.Hour
 	dramaModelMinLife = 2 * time.Minute
+	dramaModelCacheV  = 2
+	dramaModelMaxSize = 1200
 )
 
 type dramaDetailEntry struct {
@@ -645,29 +1122,46 @@ type dramaModelEntry struct {
 }
 
 var (
-	dramaDetailMu sync.Mutex
-	dramaDetails  = make(map[string]dramaDetailEntry)
-	dramaModelMu  sync.Mutex
-	dramaModels   = make(map[string]dramaModelEntry)
+	dramaDetailMu     sync.Mutex
+	dramaDetails      = make(map[string]dramaDetailEntry)
+	dramaDetailFlight singleflight.Group
+	dramaModelMu      sync.Mutex
+	dramaModels       = make(map[string]dramaModelEntry)
+	dramaModelFlight  singleflight.Group
+	dramaModelLoaded  string
 )
 
 // loadDramaDetail 拿分集表和简介，命中缓存就不再发那 520KB 的详情请求。
 // 注意：缓存按 seriesID 存，请求里的 from_video_id 只是个推荐上下文提示，不影响分集本身。
 func loadDramaDetail(api *appapi.AppApi, seriesID, cookie string) (dramaDetailEntry, error) {
-	dramaDetailMu.Lock()
-	if e, ok := dramaDetails[seriesID]; ok && time.Since(e.at) < dramaDetailTTL {
-		dramaDetailMu.Unlock()
+	if e, ok := cachedDramaDetail(seriesID, time.Now()); ok {
 		return e, nil
 	}
-	dramaDetailMu.Unlock()
-
-	raw, err := api.VideoSeriesV2(seriesID, "", 0, cookie)
-	if err != nil {
-		raw, err = api.VideoSeries(seriesID, "", cookie)
-	}
+	v, err, _ := dramaDetailFlight.Do(seriesID, func() (any, error) {
+		if e, ok := cachedDramaDetail(seriesID, time.Now()); ok {
+			return e, nil
+		}
+		raw, err := api.VideoSeriesV2(seriesID, "", 0, cookie)
+		if err != nil {
+			raw, err = api.VideoSeries(seriesID, "", cookie)
+		}
+		if err != nil {
+			return nil, err
+		}
+		entry, err := parseDramaDetail(seriesID, raw)
+		if err != nil {
+			return nil, err
+		}
+		storeDramaDetail(seriesID, entry)
+		return entry, nil
+	})
 	if err != nil {
 		return dramaDetailEntry{}, err
 	}
+	return v.(dramaDetailEntry), nil
+}
+
+func parseDramaDetail(seriesID, raw string) (dramaDetailEntry, error) {
 	v, err := decodeStrict([]byte(raw))
 	if err != nil {
 		return dramaDetailEntry{}, err
@@ -682,13 +1176,24 @@ func loadDramaDetail(api *appapi.AppApi, seriesID, cookie string) (dramaDetailEn
 	}
 	episodes := buildDramaEpisodes(info, at(data, "dir_data"))
 	book := normalizeDramaBook(at(at(data, "video_relate_book"), "book_info"), fcutil.StrOf(at(info, "related_novel_book_id")))
-	entry := dramaDetailEntry{info: info, episodes: episodes, book: book, at: time.Now()}
+	return dramaDetailEntry{info: info, episodes: episodes, book: book, at: time.Now()}, nil
+}
 
+func storeDramaDetail(seriesID string, entry dramaDetailEntry) {
 	dramaDetailMu.Lock()
 	dramaDetails[seriesID] = entry
 	dropStaleDramaDetailsLocked()
 	dramaDetailMu.Unlock()
-	return entry, nil
+}
+
+func cachedDramaDetail(seriesID string, now time.Time) (dramaDetailEntry, bool) {
+	dramaDetailMu.Lock()
+	defer dramaDetailMu.Unlock()
+	e, ok := dramaDetails[seriesID]
+	if !ok || now.Sub(e.at) >= dramaDetailTTL {
+		return dramaDetailEntry{}, false
+	}
+	return e, true
 }
 
 // normalizeDramaBook 把新版详情的 video_relate_book.book_info 整形成前端 Book。
@@ -742,35 +1247,278 @@ func dropStaleDramaDetailsLocked() {
 }
 
 // loadDramaModel 拿一集的直链（含解密材料），缓存期间换集/重播都不再请求播放接口。
-func loadDramaModel(api *appapi.AppApi, videoID, cookie string) (dramaURL, error) {
-	now := time.Now()
-	dramaModelMu.Lock()
-	if e, ok := dramaModels[videoID]; ok && now.Sub(e.at) < dramaModelTTL &&
-		e.url.url != "" && e.url.expireAt-now.Unix() > int64(dramaModelMinLife/time.Second) {
-		dramaModelMu.Unlock()
-		return e.url, nil
-	}
-	dramaModelMu.Unlock()
+func loadDramaModel(api *appapi.AppApi, videoID, quality, cookie string) (dramaURL, error) {
+	cacheKey := videoID + "|" + strings.ToLower(strings.TrimSpace(quality))
+	return loadDramaModelFrom(cacheKey, "web|"+cacheKey, func() (dramaURL, error) {
+		return fetchDramaURL(api, videoID, quality, cookie)
+	})
+}
 
-	u, err := fetchDramaURL(api, videoID, cookie)
+// loadDramaAppModel 官网明确不放开这一集时的最后兜底：跳过官网通道，直接走 App 接口。
+func loadDramaAppModel(api *appapi.AppApi, videoID, quality, cookie string) (dramaURL, error) {
+	cacheKey := videoID + "|" + strings.ToLower(strings.TrimSpace(quality))
+	return loadDramaModelFrom(cacheKey, "app|"+cacheKey, func() (dramaURL, error) {
+		return fetchDramaAppURL(api, videoID, quality, cookie, true)
+	})
+}
+
+func loadDramaModelFrom(cacheKey, flightKey string, loader func() (dramaURL, error)) (dramaURL, error) {
+	if u, ok := cachedDramaModel(cacheKey, time.Now()); ok {
+		return u, nil
+	}
+	v, err, _ := dramaModelFlight.Do(flightKey, func() (any, error) {
+		if u, ok := cachedDramaModel(cacheKey, time.Now()); ok {
+			return u, nil
+		}
+		u, err := loader()
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now()
+		dramaModelMu.Lock()
+		ensureDramaModelCacheLocked()
+		dramaModels[cacheKey] = dramaModelEntry{url: u, at: now}
+		pruneDramaModelsLocked(now)
+		saveDramaModelsLocked()
+		dramaModelMu.Unlock()
+		return u, nil
+	})
 	if err != nil {
 		return dramaURL{}, err
 	}
+	return v.(dramaURL), nil
+}
+
+func dramaModelCachePath() string {
+	return filepath.Join(fcutil.DataDir(), "cache", "drama-models.json")
+}
+
+func dramaModelValid(e dramaModelEntry, now time.Time) bool {
+	if e.url.url == "" || e.at.IsZero() {
+		return false
+	}
+	if now.Sub(e.at) > dramaModelMaxTTL {
+		return false
+	}
+	if e.url.expireAt > 0 {
+		return e.url.expireAt-now.Unix() > int64(dramaModelMinLife/time.Second)
+	}
+	return now.Sub(e.at) < dramaModelTTL
+}
+
+func cachedDramaModel(cacheKey string, now time.Time) (dramaURL, bool) {
 	dramaModelMu.Lock()
-	dramaModels[videoID] = dramaModelEntry{url: u, at: time.Now()}
+	defer dramaModelMu.Unlock()
+	ensureDramaModelCacheLocked()
+	if e, ok := dramaModels[cacheKey]; ok && dramaModelValid(e, now) {
+		return e.url, true
+	}
+	videoID, quality, split := strings.Cut(cacheKey, "|")
+	if !split {
+		return dramaURL{}, false
+	}
+	for key, e := range dramaModels {
+		if !dramaModelValid(e, now) {
+			continue
+		}
+		id, _, ok := strings.Cut(key, "|")
+		if !ok || id != videoID {
+			continue
+		}
+		u, ok := dramaURLForQuality(e.url, quality)
+		if !ok {
+			continue
+		}
+		dramaModels[cacheKey] = dramaModelEntry{url: u, at: e.at}
+		return u, true
+	}
+	return dramaURL{}, false
+}
+
+func dramaURLForQuality(u dramaURL, quality string) (dramaURL, bool) {
+	want := strings.ToLower(strings.TrimSpace(quality))
+	if u.direct {
+		// 官网单路回退没有真实档位信息，只能用于「自动」；明确选 480p/720p
+		// 等档位时必须另取多清晰度源，不能把低清直连错误复用过去。
+		if want == "" {
+			return u, true
+		}
+		return dramaURL{}, false
+	}
+	if len(u.resolutions) == 0 {
+		have := strings.ToLower(strings.TrimSpace(u.quality))
+		if want == "" || want == have {
+			return u, true
+		}
+		return dramaURL{}, false
+	}
+	pick := selectDramaResolution(u.resolutions, quality)
+	if pick < 0 || pick >= len(u.resolutions) {
+		return dramaURL{}, false
+	}
+	chosen := u.resolutions[pick]
+	out := u
+	out.url = chosen.url
+	out.backup = chosen.backup
+	out.width = chosen.width
+	out.height = chosen.height
+	out.codec = chosen.codec
+	out.spadeA = chosen.spadeA
+	out.kid = chosen.kid
+	out.size = chosen.size
+	out.quality = chosen.label
+	return out, true
+}
+
+func pruneDramaModelsLocked(now time.Time) {
 	for k, e := range dramaModels {
-		if time.Since(e.at) > 2*dramaModelTTL {
+		if !dramaModelValid(e, now) {
 			delete(dramaModels, k)
 		}
 	}
-	dramaModelMu.Unlock()
-	return u, nil
+	for len(dramaModels) > dramaModelMaxSize {
+		oldestKey := ""
+		var oldest time.Time
+		for k, e := range dramaModels {
+			if oldestKey == "" || e.at.Before(oldest) {
+				oldestKey = k
+				oldest = e.at
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(dramaModels, oldestKey)
+	}
+}
+
+type dramaModelDiskFile struct {
+	Version int                            `json:"version"`
+	Entries map[string]dramaModelDiskEntry `json:"entries"`
+}
+
+type dramaModelDiskEntry struct {
+	URL         string                     `json:"url"`
+	Backup      string                     `json:"backup,omitempty"`
+	ExpireAt    int64                      `json:"expire_at,omitempty"`
+	Width       int                        `json:"width,omitempty"`
+	Height      int                        `json:"height,omitempty"`
+	SpadeA      string                     `json:"spade_a,omitempty"`
+	Kid         string                     `json:"kid,omitempty"`
+	Codec       string                     `json:"codec,omitempty"`
+	Size        int64                      `json:"size,omitempty"`
+	Duration    float64                    `json:"duration,omitempty"`
+	Quality     string                     `json:"quality,omitempty"`
+	Direct      bool                       `json:"direct,omitempty"`
+	Resolutions []dramaResolutionDiskEntry `json:"resolutions,omitempty"`
+	StoredAt    int64                      `json:"stored_at"`
+}
+
+type dramaResolutionDiskEntry struct {
+	Label   string `json:"label"`
+	Width   int    `json:"width,omitempty"`
+	Height  int    `json:"height,omitempty"`
+	Bitrate int64  `json:"bitrate,omitempty"`
+	Codec   string `json:"codec,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Backup  string `json:"backup,omitempty"`
+	SpadeA  string `json:"spade_a,omitempty"`
+	Kid     string `json:"kid,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+}
+
+func dramaModelEntryToDisk(e dramaModelEntry) dramaModelDiskEntry {
+	out := dramaModelDiskEntry{
+		URL: e.url.url, Backup: e.url.backup, ExpireAt: e.url.expireAt,
+		Width: e.url.width, Height: e.url.height, SpadeA: e.url.spadeA,
+		Kid: e.url.kid, Codec: e.url.codec, Size: e.url.size,
+		Duration: e.url.duration, Quality: e.url.quality, Direct: e.url.direct,
+		StoredAt: e.at.Unix(),
+	}
+	for _, r := range e.url.resolutions {
+		out.Resolutions = append(out.Resolutions, dramaResolutionDiskEntry{
+			Label: r.label, Width: r.width, Height: r.height,
+			Bitrate: r.bitrate, Codec: r.codec, URL: r.url,
+			Backup: r.backup, SpadeA: r.spadeA, Kid: r.kid, Size: r.size,
+		})
+	}
+	return out
+}
+
+func dramaModelDiskEntryToEntry(d dramaModelDiskEntry) dramaModelEntry {
+	u := dramaURL{
+		url: d.URL, backup: d.Backup, expireAt: d.ExpireAt,
+		width: d.Width, height: d.Height, spadeA: d.SpadeA,
+		kid: d.Kid, codec: d.Codec, size: d.Size, duration: d.Duration,
+		quality: d.Quality, direct: d.Direct,
+	}
+	for _, r := range d.Resolutions {
+		u.resolutions = append(u.resolutions, dramaResolution{
+			label: r.Label, width: r.Width, height: r.Height,
+			bitrate: r.Bitrate, codec: r.Codec, url: r.URL,
+			backup: r.Backup, spadeA: r.SpadeA, kid: r.Kid, size: r.Size,
+		})
+	}
+	return dramaModelEntry{url: u, at: time.Unix(d.StoredAt, 0)}
+}
+
+func ensureDramaModelCacheLocked() {
+	path := dramaModelCachePath()
+	if dramaModelLoaded == path {
+		return
+	}
+	dramaModelLoaded = path
+	dramaModels = make(map[string]dramaModelEntry)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var disk dramaModelDiskFile
+	if err := json.Unmarshal(raw, &disk); err != nil || disk.Version != dramaModelCacheV {
+		return
+	}
+	now := time.Now()
+	for k, item := range disk.Entries {
+		entry := dramaModelDiskEntryToEntry(item)
+		if dramaModelValid(entry, now) {
+			dramaModels[k] = entry
+		}
+	}
+}
+
+func saveDramaModelsLocked() {
+	path := dramaModelCachePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		log.Printf("短剧取流缓存目录创建失败：%v", err)
+		return
+	}
+	disk := dramaModelDiskFile{
+		Version: dramaModelCacheV,
+		Entries: make(map[string]dramaModelDiskEntry, len(dramaModels)),
+	}
+	for k, e := range dramaModels {
+		disk.Entries[k] = dramaModelEntryToDisk(e)
+	}
+	raw, err := json.MarshalIndent(disk, "", "  ")
+	if err != nil {
+		log.Printf("短剧取流缓存序列化失败：%v", err)
+		return
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		log.Printf("短剧取流缓存写入失败：%v", err)
+	}
 }
 
 // ForgetDramaModel 丢掉一集的地址缓存。直链提前失效时（比如 403）流处理器会用它。
 func ForgetDramaModel(videoID string) {
 	dramaModelMu.Lock()
-	delete(dramaModels, videoID)
+	ensureDramaModelCacheLocked()
+	for key := range dramaModels {
+		if key == videoID || strings.HasPrefix(key, videoID+"|") {
+			delete(dramaModels, key)
+		}
+	}
+	saveDramaModelsLocked()
 	dramaModelMu.Unlock()
 }
 
@@ -784,12 +1532,14 @@ type DramaSource struct {
 	Codec   string
 	Size    int64
 	Encrypt bool
+	// Direct 为真表示明文 H.264 MP4（官网回退通道），网关直接 Range 代理，不用下载转码。
+	Direct bool
 	// Duration 是源片时长（秒），VVC 转码靠它算帧率。
 	Duration float64
 }
 
 // GetDramaSource 取某一集的原始片源信息。
-func GetDramaSource(api *appapi.AppApi, videoID, cookie string) (DramaSource, error) {
+func GetDramaSource(api *appapi.AppApi, videoID, quality, cookie string) (DramaSource, error) {
 	videoID = strings.TrimSpace(videoID)
 	if videoID == "" {
 		return DramaSource{}, fmt.Errorf("video_id 不能为空")
@@ -797,7 +1547,7 @@ func GetDramaSource(api *appapi.AppApi, videoID, cookie string) (DramaSource, er
 	if api == nil {
 		return DramaSource{}, fmt.Errorf("短剧需要 APP 通道，客户端未初始化")
 	}
-	play, err := loadDramaModel(api, videoID, cookie)
+	play, err := loadDramaModel(api, videoID, quality, cookie)
 	if err != nil {
 		return DramaSource{}, err
 	}
@@ -809,6 +1559,7 @@ func GetDramaSource(api *appapi.AppApi, videoID, cookie string) (DramaSource, er
 		Codec:    play.codec,
 		Size:     play.size,
 		Encrypt:  play.spadeA != "",
+		Direct:   play.direct,
 		Duration: play.duration,
 	}, nil
 }

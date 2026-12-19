@@ -3,8 +3,8 @@
 //
 // 登录走字节 passport 网页扫码流程，拿到 sessionid 等 Cookie；
 // 书架与进度走官方 reading/bookapi 接口（fanqienovel.com 域，只认 Cookie，不需要签名）。
-// Cookie 存在固定配置目录的 account.json（仅当前用户可读）。
-// 全局单账号状态用包级 mutex 变量实现（对应 Rust 的 static ACCOUNT: Mutex<Option<Account>>）。
+// 多账号 Cookie 存在固定配置目录的 accounts.json（仅当前用户可读），当前账号同时镜像到
+// account.json 兼容旧版；账号切换、设备绑定均用包级 mutex 串行化。
 package account
 
 import (
@@ -42,12 +42,43 @@ var sessionKeys = [...]string{"sessionid", "sessionid_ss", "sid_tt"}
 type accState struct {
 	jar    map[string]string
 	user   any
+	id     string
 	loaded bool
 }
 
+type accountProfile struct {
+	ID          string                     `json:"id"`
+	User        any                        `json:"user"`
+	Jar         map[string]string          `json:"jar"`
+	DeviceID    string                     `json:"device_id,omitempty"`
+	DeviceIDs   []string                   `json:"device_ids,omitempty"`
+	Fingerprint *appapi.DeviceProfileInput `json:"fingerprint,omitempty"`
+	UpdatedAt   int64                      `json:"updated_at,omitempty"`
+}
+
+type accountsDisk struct {
+	Current  string           `json:"current"`
+	Accounts []accountProfile `json:"accounts"`
+}
+
+type AccountInfo struct {
+	ID            string                     `json:"id"`
+	Name          string                     `json:"name"`
+	Avatar        string                     `json:"avatar"`
+	IsVip         bool                       `json:"isVip"`
+	DeviceID      string                     `json:"deviceId"`
+	DeviceIDs     []string                   `json:"deviceIds,omitempty"`
+	Fingerprint   *appapi.DeviceProfileInput `json:"fingerprint,omitempty"`
+	Current       bool                       `json:"current"`
+	DeviceWarning string                     `json:"deviceWarning,omitempty"`
+}
+
 var (
-	accMu sync.Mutex
-	acc   = &accState{jar: map[string]string{}}
+	accMu        sync.Mutex
+	acc          = &accState{jar: map[string]string{}}
+	profiles     = map[string]accountProfile{}
+	currentAccID string
+	loginBackup  *accState
 )
 
 // at 取对象字段（非对象或缺失返回 nil，对应 serde_json 的 v["k"] → Null）
@@ -93,9 +124,110 @@ func withAcc(f func(a *accState)) {
 	f(acc)
 }
 
-// loadAccountFile 首次访问时从 account.json 恢复（进程内只读一次）
+func legacyAccountPath() string { return filepath.Join(fcutil.ConfigDir(), "account.json") }
+func accountsPath() string      { return filepath.Join(fcutil.ConfigDir(), "accounts.json") }
+
+func accountIDOf(user any) string {
+	if m, ok := user.(map[string]any); ok {
+		if id := strings.TrimSpace(fcutil.StrOf(m["id"])); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func snapshotAccount(a *accState) accountProfile {
+	jar := make(map[string]string, len(a.jar))
+	for k, v := range a.jar {
+		jar[k] = v
+	}
+	return accountProfile{ID: a.id, User: a.user, Jar: jar, UpdatedAt: time.Now().UnixMilli()}
+}
+
+func cloneAccState(a *accState) *accState {
+	out := &accState{user: a.user, id: a.id, loaded: true, jar: make(map[string]string, len(a.jar))}
+	for k, v := range a.jar {
+		out.jar[k] = v
+	}
+	return out
+}
+
+func normalizeProfileDevices(p *accountProfile) {
+	seen := make(map[string]bool, len(p.DeviceIDs)+1)
+	ids := make([]string, 0, len(p.DeviceIDs)+1)
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	add(p.DeviceID)
+	for _, id := range p.DeviceIDs {
+		add(id)
+	}
+	p.DeviceIDs = ids
+	if p.DeviceID == "" && len(ids) > 0 {
+		p.DeviceID = ids[0]
+	}
+}
+
+func removeProfileDevice(p *accountProfile, deviceID string) bool {
+	changed := false
+	if p.DeviceID == deviceID {
+		p.DeviceID = ""
+		changed = true
+	}
+	ids := p.DeviceIDs[:0]
+	for _, id := range p.DeviceIDs {
+		if id == deviceID {
+			changed = true
+			continue
+		}
+		ids = append(ids, id)
+	}
+	p.DeviceIDs = ids
+	if p.DeviceID == "" && len(p.DeviceIDs) > 0 {
+		p.DeviceID = p.DeviceIDs[0]
+	}
+	return changed
+}
+
+func loadStateFromProfile(p accountProfile) {
+	acc = &accState{jar: make(map[string]string, len(p.Jar)), user: p.User, id: p.ID, loaded: true}
+	for k, v := range p.Jar {
+		acc.jar[k] = v
+	}
+	currentAccID = p.ID
+}
+
+// loadAccountFile 首次访问时从 accounts.json 恢复，并兼容旧的 account.json。
 func loadAccountFile() {
-	text, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "account.json"))
+	if text, err := os.ReadFile(accountsPath()); err == nil {
+		var disk accountsDisk
+		if json.Unmarshal(text, &disk) == nil && len(disk.Accounts) > 0 {
+			profiles = make(map[string]accountProfile, len(disk.Accounts))
+			for _, p := range disk.Accounts {
+				if strings.TrimSpace(p.ID) == "" {
+					continue
+				}
+				normalizeProfileDevices(&p)
+				profiles[p.ID] = p
+			}
+			if p, ok := profiles[disk.Current]; ok {
+				loadStateFromProfile(p)
+				return
+			}
+			for _, p := range disk.Accounts {
+				if _, ok := profiles[p.ID]; ok {
+					loadStateFromProfile(p)
+					return
+				}
+			}
+		}
+	}
+	text, err := os.ReadFile(legacyAccountPath())
 	if err != nil {
 		return
 	}
@@ -115,6 +247,16 @@ func loadAccountFile() {
 	} else {
 		acc.user = nil
 	}
+	acc.id = accountIDOf(acc.user)
+	if acc.id == "" && hasSessionIn(acc) {
+		acc.id = fmt.Sprintf("local-%d", time.Now().UnixNano())
+	}
+	if acc.id != "" {
+		p := snapshotAccount(acc)
+		normalizeProfileDevices(&p)
+		profiles[acc.id] = p
+		currentAccID = acc.id
+	}
 }
 
 func hasSessionIn(a *accState) bool {
@@ -133,24 +275,80 @@ func hasSession() bool {
 }
 
 func persist() {
-	var text string
-	withAcc(func(a *accState) {
-		text = marshalCompact(map[string]any{"jar": a.jar, "user": a.user})
-	})
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	persistLocked()
+}
+
+func persistLocked() {
+	if hasSessionIn(acc) {
+		if acc.id == "" {
+			acc.id = accountIDOf(acc.user)
+		}
+		if acc.id == "" {
+			acc.id = fmt.Sprintf("local-%d", time.Now().UnixNano())
+		}
+		next := snapshotAccount(acc)
+		if previous, ok := profiles[acc.id]; ok {
+			next.DeviceID = previous.DeviceID
+			next.DeviceIDs = append([]string(nil), previous.DeviceIDs...)
+			if previous.Fingerprint != nil {
+				fingerprint := *previous.Fingerprint
+				next.Fingerprint = &fingerprint
+			}
+		}
+		profiles[acc.id] = next
+		currentAccID = acc.id
+	}
 	dir := fcutil.ConfigDir()
 	_ = os.MkdirAll(dir, 0o755)
-	file := filepath.Join(dir, "account.json")
-	if err := os.WriteFile(file, []byte(text), 0o644); err == nil && runtime.GOOS != "windows" {
-		_ = os.Chmod(file, 0o600)
+	list := make([]accountProfile, 0, len(profiles))
+	for _, p := range profiles {
+		list = append(list, p)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
+	if data, err := json.MarshalIndent(accountsDisk{Current: currentAccID, Accounts: list}, "", "  "); err == nil {
+		_ = os.WriteFile(accountsPath(), data, 0o600)
+	}
+	if hasSessionIn(acc) {
+		text := marshalCompact(map[string]any{"jar": acc.jar, "user": acc.user})
+		if err := os.WriteFile(legacyAccountPath(), []byte(text), 0o644); err == nil && runtime.GOOS != "windows" {
+			_ = os.Chmod(legacyAccountPath(), 0o600)
+		}
 	}
 }
 
 func clear() {
-	withAcc(func(a *accState) {
-		a.jar = map[string]string{}
-		a.user = nil
-	})
-	_ = os.Remove(filepath.Join(fcutil.ConfigDir(), "account.json"))
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	if acc.id != "" {
+		delete(profiles, acc.id)
+	}
+	next := ""
+	var latest int64 = -1
+	for id, p := range profiles {
+		if p.UpdatedAt > latest {
+			next = id
+			latest = p.UpdatedAt
+		}
+	}
+	if next != "" {
+		loadStateFromProfile(profiles[next])
+		persistLocked()
+		return
+	}
+	acc = &accState{jar: map[string]string{}, loaded: true}
+	currentAccID = ""
+	persistLocked()
+	_ = os.Remove(legacyAccountPath())
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -188,18 +386,31 @@ func mergeCookies(h http.Header) {
 func cookieHeaderRaw() string {
 	var out string
 	withAcc(func(a *accState) {
-		keys := make([]string, 0, len(a.jar))
-		for k := range a.jar {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, k := range keys {
-			parts = append(parts, k+"="+a.jar[k])
-		}
-		out = strings.Join(parts, "; ")
+		out = cookieHeaderFor(a)
 	})
 	return out
+}
+
+func cookieHeaderFor(a *accState) string {
+	keys := make([]string, 0, len(a.jar))
+	for k := range a.jar {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+a.jar[k])
+	}
+	return strings.Join(parts, "; ")
+}
+
+func sessionFingerprintIn(a *accState) string {
+	for _, key := range sessionKeys {
+		if value := a.jar[key]; value != "" {
+			return key + "=" + value
+		}
+	}
+	return ""
 }
 
 func getJarValue(key string) (string, bool) {
@@ -284,10 +495,16 @@ func GetCookieHeader() string {
 
 // GetQRCode 申请登录二维码：返回 { token, image(dataURL), expireTime(秒) }
 func GetQRCode() (any, error) {
-	withAcc(func(a *accState) {
-		a.jar = map[string]string{}
-		a.user = nil
-	})
+	accMu.Lock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	if hasSessionIn(acc) {
+		loginBackup = cloneAccState(acc)
+	}
+	acc = &accState{jar: map[string]string{}, loaded: true}
+	accMu.Unlock()
 	if _, err := request(loginPage, reqOpts{referer: loginPage}); err != nil {
 		return nil, err
 	}
@@ -363,8 +580,12 @@ func CheckQRCode(token string) (any, error) {
 		followRedirects(fcutil.StrOf(at(data, "redirect_url")))
 	}
 	if hasSession() {
+		user := GetUser()
+		accMu.Lock()
+		loginBackup = nil
+		accMu.Unlock()
 		persist()
-		return map[string]any{"status": "success", "user": GetUser()}, nil
+		return map[string]any{"status": "success", "user": user}, nil
 	}
 	if status == "expired" {
 		return map[string]any{"status": "expired"}, nil
@@ -387,6 +608,8 @@ func GetUser() any {
 	if !hasSession() {
 		return nil
 	}
+	var session string
+	withAcc(func(a *accState) { session = sessionFingerprintIn(a) })
 	// 番茄自己的资料（App 里的昵称和头像），passport 账号信息里只有字节默认昵称
 	if js, err := requestJSON(base+"/api/user/info/v2", defaultOpts()); err == nil {
 		d := at(js, "data")
@@ -401,11 +624,19 @@ func GetUser() any {
 				"avatar": fcutil.StrOf(at(d, "avatar")),
 				"isVip":  fcutil.Truthy(at(d, "isVip")),
 			}
-			withAcc(func(a *accState) { a.user = user })
-			persist()
+			accMu.Lock()
+			if sessionFingerprintIn(acc) == session {
+				acc.user = user
+				persistLocked()
+			}
+			accMu.Unlock()
 		} else if strings.Contains(fcutil.StrOf(at(js, "message")), "登录") {
 			// 登录态已失效
-			Logout()
+			var stillCurrent bool
+			withAcc(func(a *accState) { stillCurrent = sessionFingerprintIn(a) == session })
+			if stillCurrent {
+				Logout()
+			}
 			return nil
 		}
 	}
@@ -420,6 +651,333 @@ func Logout() {
 		_, _ = request(base+"/passport/web/logout/?"+passportQuery(nil), defaultOpts())
 	}
 	clear()
+}
+
+func CancelLogin() {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if loginBackup != nil {
+		if !hasSessionIn(acc) {
+			acc = loginBackup
+		} else {
+			persistLocked()
+		}
+		loginBackup = nil
+	}
+}
+
+func infoOfProfile(p accountProfile, current bool) AccountInfo {
+	info := AccountInfo{
+		ID:        p.ID,
+		DeviceID:  p.DeviceID,
+		DeviceIDs: append([]string(nil), p.DeviceIDs...),
+		Current:   current,
+	}
+	if p.Fingerprint != nil {
+		fingerprint := *p.Fingerprint
+		info.Fingerprint = &fingerprint
+	}
+	if m, ok := p.User.(map[string]any); ok {
+		info.Name = fcutil.StrOf(m["name"])
+		info.Avatar = fcutil.StrOf(m["avatar"])
+		info.IsVip = fcutil.Truthy(m["isVip"])
+	}
+	if info.Name == "" {
+		info.Name = "番茄账号"
+	}
+	return info
+}
+
+func ListAccounts() []AccountInfo {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	out := make([]AccountInfo, 0, len(profiles))
+	for _, p := range profiles {
+		out = append(out, infoOfProfile(p, p.ID == currentAccID))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Current != out[j].Current {
+			return out[i].Current
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func CurrentAccountID() string {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	return currentAccID
+}
+
+func AccountByID(id string) (AccountInfo, bool) {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	p, ok := profiles[id]
+	if !ok {
+		return AccountInfo{}, false
+	}
+	return infoOfProfile(p, id == currentAccID), true
+}
+
+func normalizeFingerprint(input appapi.DeviceProfileInput) appapi.DeviceProfileInput {
+	input.Brand = strings.TrimSpace(input.Brand)
+	input.Model = strings.TrimSpace(input.Model)
+	input.OsVersion = strings.TrimSpace(input.OsVersion)
+	input.BuildID = strings.TrimSpace(input.BuildID)
+	input.Resolution = strings.TrimSpace(input.Resolution)
+	input.Dpi = strings.TrimSpace(input.Dpi)
+	input.Language = strings.TrimSpace(input.Language)
+	if input.Language == "" {
+		input.Language = "zh-CN"
+	}
+	input.CpuAbi = strings.TrimSpace(input.CpuAbi)
+	if input.CpuAbi == "" {
+		input.CpuAbi = "arm64-v8a"
+	}
+	return input
+}
+
+func SaveAccountFingerprint(accountID string, input appapi.DeviceProfileInput) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return nil
+	}
+	fingerprint := normalizeFingerprint(input)
+	if fingerprint.Brand == "" || fingerprint.Model == "" {
+		return errors.New("设备指纹缺少品牌或型号")
+	}
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	p, ok := profiles[accountID]
+	if !ok {
+		return errors.New("账号不存在")
+	}
+	if p.Fingerprint != nil && appapi.DeviceProfileKey(*p.Fingerprint) == appapi.DeviceProfileKey(fingerprint) {
+		return nil
+	}
+	copyValue := fingerprint
+	p.Fingerprint = &copyValue
+	p.UpdatedAt = time.Now().UnixMilli()
+	profiles[accountID] = p
+	persistLocked()
+	return nil
+}
+
+func AccountFingerprint(accountID string) (appapi.DeviceProfileInput, bool) {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	p, ok := profiles[strings.TrimSpace(accountID)]
+	if !ok || p.Fingerprint == nil {
+		return appapi.DeviceProfileInput{}, false
+	}
+	return normalizeFingerprint(*p.Fingerprint), true
+}
+
+func OtherAccountFingerprints(exceptAccountID string) []appapi.DeviceProfileInput {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	out := make([]appapi.DeviceProfileInput, 0, len(profiles))
+	for id, p := range profiles {
+		if id == exceptAccountID || p.Fingerprint == nil {
+			continue
+		}
+		out = append(out, normalizeFingerprint(*p.Fingerprint))
+	}
+	return out
+}
+
+func UsedDeviceIDs(exceptAccountID string) map[string]bool {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	used := map[string]bool{}
+	for id, p := range profiles {
+		if id == exceptAccountID {
+			continue
+		}
+		if p.DeviceID != "" {
+			used[p.DeviceID] = true
+		}
+		for _, deviceID := range p.DeviceIDs {
+			if deviceID != "" {
+				used[deviceID] = true
+			}
+		}
+	}
+	return used
+}
+
+func BindDevice(accountID, deviceID string) error {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	p, ok := profiles[accountID]
+	if !ok {
+		return errors.New("账号不存在")
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	for id, other := range profiles {
+		if id != accountID && removeProfileDevice(&other, deviceID) {
+			other.UpdatedAt = time.Now().UnixMilli()
+			profiles[id] = other
+		}
+	}
+	p.DeviceID = deviceID
+	found := false
+	for _, id := range p.DeviceIDs {
+		if id == deviceID {
+			found = true
+			break
+		}
+	}
+	if !found && deviceID != "" {
+		p.DeviceIDs = append(p.DeviceIDs, deviceID)
+	}
+	p.UpdatedAt = time.Now().UnixMilli()
+	profiles[accountID] = p
+	if accountID == currentAccID {
+		acc.id = accountID
+	}
+	persistLocked()
+	return nil
+}
+
+func AccountsUsingDevice(deviceID string) []string {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	out := make([]string, 0, 1)
+	if deviceID == "" {
+		return out
+	}
+	for id, p := range profiles {
+		if p.DeviceID == deviceID {
+			out = append(out, id)
+			continue
+		}
+		for _, ownedID := range p.DeviceIDs {
+			if ownedID != deviceID {
+				continue
+			}
+			out = append(out, id)
+			break
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func UnbindDevice(deviceID string) []string {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	changed := make([]string, 0, 1)
+	if deviceID == "" {
+		return changed
+	}
+	for id, p := range profiles {
+		if removeProfileDevice(&p, deviceID) {
+			p.UpdatedAt = time.Now().UnixMilli()
+			profiles[id] = p
+			changed = append(changed, id)
+		}
+	}
+	if len(changed) > 0 {
+		persistLocked()
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+func SwitchAccount(accountID string) (AccountInfo, error) {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	p, ok := profiles[accountID]
+	if !ok {
+		return AccountInfo{}, errors.New("账号不存在")
+	}
+	loginBackup = nil
+	loadStateFromProfile(p)
+	persistLocked()
+	p = profiles[accountID]
+	return infoOfProfile(p, true), nil
+}
+
+func RemoveAccount(accountID string) error {
+	accMu.Lock()
+	defer accMu.Unlock()
+	if !acc.loaded {
+		acc.loaded = true
+		loadAccountFile()
+	}
+	if _, ok := profiles[accountID]; !ok {
+		return errors.New("账号不存在")
+	}
+	delete(profiles, accountID)
+	if currentAccID == accountID {
+		next := ""
+		var latest int64 = -1
+		for id, p := range profiles {
+			if p.UpdatedAt > latest {
+				next = id
+				latest = p.UpdatedAt
+			}
+		}
+		if next != "" {
+			loadStateFromProfile(profiles[next])
+		} else {
+			acc = &accState{jar: map[string]string{}, loaded: true}
+			currentAccID = ""
+		}
+	}
+	persistLocked()
+	if currentAccID == "" {
+		_ = os.Remove(legacyAccountPath())
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- 云书架
@@ -490,15 +1048,14 @@ func GetCloudShelf() (any, error) {
 	}
 	arr, _ := list.([]any)
 	shelf := []any{}
+	shelfTypes := make(map[string]string, len(arr))
 	for _, b := range arr {
-		bt := at(b, "book_type")
-		btStr := "0"
-		if bt != nil {
-			btStr = fcutil.StrOf(bt)
+		id, btStr, ok := cloudShelfBookIdentity(b)
+		if !ok {
+			continue
 		}
-		if fcutil.Truthy(at(b, "book_id")) && btStr == "0" {
-			shelf = append(shelf, b)
-		}
+		shelf = append(shelf, b)
+		shelfTypes[id] = btStr
 	}
 	if len(shelf) == 0 {
 		return []any{}, nil
@@ -523,9 +1080,34 @@ func GetCloudShelf() (any, error) {
 			progress = v
 		}
 		added := fcutil.Num(at(s, "add_shelf_time")) * 1000
-		out = append(out, buildShelfItem(id, details[id], progress, added))
+		detail := details[id]
+		if btStr := shelfTypes[id]; btStr != "" {
+			if dm, ok := detail.(map[string]any); ok {
+				dm["book_type"] = btStr
+			}
+		}
+		out = append(out, buildShelfItem(id, detail, progress, added))
 	}
 	return out, nil
+}
+
+// cloudShelfBookIdentity 返回书架条目的 id 与类型：0 小说、1 有声书。
+// 新版 App 书架会同时混杂两类，旧逻辑只收 0 会把有声书全过滤掉。
+func cloudShelfBookIdentity(raw any) (id, bookType string, ok bool) {
+	if !fcutil.Truthy(at(raw, "book_id")) {
+		return "", "", false
+	}
+	bt := at(raw, "book_type")
+	bookType = "0"
+	if bt != nil {
+		if value := strings.TrimSpace(fcutil.StrOf(bt)); value != "" {
+			bookType = value
+		}
+	}
+	if bookType != "0" && bookType != "1" {
+		return "", "", false
+	}
+	return fcutil.StrOf(at(raw, "book_id")), bookType, true
 }
 
 // GetReadHistory 拉取阅读历史。
@@ -863,11 +1445,21 @@ func AddToCloudShelf(bookID string) error {
 	return checkCode(js, "加入书架")
 }
 
-func RemoveFromCloudShelf(bookID string) error {
+func RemoveFromCloudShelf(bookID string, bookTypes ...string) error {
 	if err := ensureLogin(); err != nil {
 		return err
 	}
-	body := map[string]any{"identify_data": []any{map[string]any{"book_id": bookID}}}
+	bookType := "0"
+	if len(bookTypes) > 0 {
+		switch strings.TrimSpace(bookTypes[0]) {
+		case "0", "1":
+			bookType = strings.TrimSpace(bookTypes[0])
+		}
+	}
+	body := map[string]any{"identify_data": []any{map[string]any{
+		"book_id":   bookID,
+		"book_type": json.Number(bookType),
+	}}}
 	js, err := requestJSON(base+"/reading/bookapi/bookshelf/delete/v:version?"+shelfParams, bodyOpts(body))
 	if err != nil {
 		return err

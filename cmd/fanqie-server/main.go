@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/sync/singleflight"
 
 	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/chapters"
@@ -59,6 +60,7 @@ type methodFunc func(map[string]any) (any, error)
 type gateway struct {
 	svc     *service.Service
 	methods map[string]methodFunc
+	flight  singleflight.Group
 }
 
 func newGateway() *gateway {
@@ -152,6 +154,10 @@ func newGateway() *gateway {
 	g.methods["setDataDir"] = g.mSetDataDir
 	g.methods["setFFmpeg"] = g.mSetFFmpeg
 	g.methods["getExternal"] = func(p map[string]any) (any, error) { return getExternalConfig(), nil }
+	g.methods["deviceRegistration"] = g.mDeviceRegistration
+	g.methods["renewDevice"] = g.mRenewDevice
+	g.methods["updateDeviceProfile"] = g.mUpdateDeviceProfile
+	g.methods["setDeviceIdentity"] = g.mSetDeviceIdentity
 	// 短剧弹幕（复用评论列表接口）
 	g.methods["dramaDanmaku"] = g.mDramaDanmaku
 	return g
@@ -262,6 +268,8 @@ func main() {
 	// 这里按 md5 吐回去。文件名本身就是内容哈希，所以可以放心长缓存。
 	mux.HandleFunc("/offline-img/", serveOfflineImage)
 	mux.HandleFunc("/comic-img/", serveComicImage)
+	// 评论头像/配图是 .heic（Chromium 不解码），按需转成 JPEG 再吐给 <img>
+	mux.HandleFunc("/heic-img", serveHeicImage)
 	// 听书音频：CDN 挑 TLS 指纹，前端直接播必被断，网关下载后转发（Range 透传）
 	mux.HandleFunc("/audio/", g.handleAudioStream())
 	// 听书准备进度：前端「正在准备音频…」时轮询，显示下载/解码真实百分比
@@ -271,6 +279,8 @@ func main() {
 	// 短剧：源是 HEVC + CENC 加密，浏览器播不了。这里现场解密转成 H.264 再喂 <video>，
 	// 转好的成品落在 <root>/data/drama 下，第二次起直接发文件（支持 Range）。
 	mux.HandleFunc("/drama-stream/", g.handleDramaStream())
+	// 短剧准备进度：下载密文/ffmpeg 转码的实时百分比
+	mux.HandleFunc("/drama-progress", g.handleDramaProgress())
 	// 离线封面：下载离线时顺手把封面落盘，断网时详情页 / 书架指到这里，
 	// 否则只会挂一个指向远程的白框。一本书一张，内容不会再变，长缓存。
 	mux.HandleFunc("/offline-cover/", serveOfflineCover)
@@ -592,7 +602,7 @@ func (g *gateway) dispatch(ctx context.Context, raw []byte, send func(any) error
 		}
 		return
 	}
-	res, err := fn(req.Params)
+	res, err := g.invoke(req.Method, req.Params, fn)
 	if err != nil {
 		if err := send(response{ID: req.ID, OK: false, Error: &errInfo{Message: err.Error(), Code: service.ErrorCode(err)}}); err != nil {
 			fmt.Fprintf(os.Stderr, "发送执行出错响应失败: %v\n", err)
@@ -602,6 +612,32 @@ func (g *gateway) dispatch(ctx context.Context, raw []byte, send func(any) error
 	if err := send(response{ID: req.ID, OK: true, Result: res}); err != nil {
 		fmt.Fprintf(os.Stderr, "发送执行成功响应失败: %v\n", err)
 	}
+}
+
+var coalesceReadMethods = map[string]struct{}{
+	"search": {}, "bookDetail": {}, "chapters": {}, "chapterContent": {},
+	"categories": {}, "ranking": {}, "recommend": {}, "rankBoards": {}, "rankBoard": {},
+	"commentStats": {}, "commentList": {}, "commentReplies": {}, "commentEmojis": {}, "emojis": {},
+	"audioTones": {}, "audioOrigin": {}, "audioTimepoints": {}, "narrationCatalog": {},
+	"narrationScript": {}, "narrationCues": {}, "narrationEpisodeLocation": {},
+	"dramaTimePoint": {}, "dramaProbe": {}, "dramaProbeBatch": {}, "dramaPlay": {}, "dramaCommentFeed": {}, "dramaReplyFeed": {},
+	"history": {}, "getCloudShelf": {}, "getBookshelf": {}, "getShelfGroups": {},
+	"getBookmarks": {}, "getSettings": {}, "appPaths": {}, "cacheStats": {}, "cacheResources": {},
+	"getExternal": {}, "checkUpdate": {}, "appVersion": {}, "devicePool": {},
+}
+
+func (g *gateway) invoke(method string, params map[string]any, fn methodFunc) (any, error) {
+	if _, ok := coalesceReadMethods[method]; !ok {
+		return fn(params)
+	}
+	keyBytes, err := json.Marshal(params)
+	if err != nil {
+		return fn(params)
+	}
+	value, err, _ := g.flight.Do(method+"\x00"+string(keyBytes), func() (any, error) {
+		return fn(params)
+	})
+	return value, err
 }
 
 func decodeRequest(raw []byte) (request, error) {

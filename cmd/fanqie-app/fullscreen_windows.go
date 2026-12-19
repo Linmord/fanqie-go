@@ -22,13 +22,20 @@ var (
 	procMonitorFrom = fqUser32.NewProc("MonitorFromWindow")
 	procMonitorInfo = fqUser32.NewProc("GetMonitorInfoW")
 	procGetWndRect  = fqUser32.NewProc("GetWindowRect")
+	procSetWndPtr   = fqUser32.NewProc("SetWindowLongPtrW")
+	procCallWndProc = fqUser32.NewProc("CallWindowProcW")
 
 	fqMu    sync.Mutex
 	fqSaved *fqWindow
+
+	fqHookMu   sync.Mutex
+	fqHookOrig uintptr
+	fqHookView webview.WebView
 )
 
 // GWL_STYLE 是 -16，用 int32 变量存再转 uintptr，直接写常量会溢出
 var fqStyleIndex int32 = -16
+var fqWndProcIndex int32 = -4
 
 const (
 	fqWSCaption    = 0x00C00000
@@ -42,6 +49,10 @@ const (
 	fqSWShow          = 5
 
 	fqMonitorDefault = 0x00000002
+
+	fqWMSysCommand   = 0x0112
+	fqSCMaximize     = 0xF030
+	fqSysCommandMask = 0xFFF0
 )
 
 type fqRect struct{ left, top, right, bottom int32 }
@@ -56,6 +67,45 @@ type fqMonitorInfo struct {
 	rcMonitor fqRect
 	rcWork    fqRect
 	flags     uint32
+}
+
+var fqWndProc = syscall.NewCallback(fqWindowProc)
+
+func fqWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	fqHookMu.Lock()
+	orig := fqHookOrig
+	view := fqHookView
+	fqHookMu.Unlock()
+	if msg == fqWMSysCommand && wParam&fqSysCommandMask == fqSCMaximize && view != nil {
+		view.Dispatch(func() {
+			if setNativeFullscreen(view, true) {
+				notifyFullscreen(view, true)
+			}
+		})
+		return 0
+	}
+	if orig == 0 {
+		return 0
+	}
+	ret, _, _ := procCallWndProc.Call(orig, hwnd, msg, wParam, lParam)
+	return ret
+}
+
+func installWindowMaximizeHook(w webview.WebView) {
+	hwnd := w.Window()
+	if hwnd == nil {
+		return
+	}
+	fqHookMu.Lock()
+	defer fqHookMu.Unlock()
+	fqHookView = w
+	if fqHookOrig != 0 {
+		return
+	}
+	old, _, _ := procSetWndPtr.Call(uintptr(hwnd), uintptr(fqWndProcIndex), fqWndProc)
+	if old != 0 {
+		fqHookOrig = old
+	}
 }
 
 func setNativeFullscreen(w webview.WebView, on bool) bool {

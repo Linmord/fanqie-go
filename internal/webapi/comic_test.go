@@ -68,6 +68,23 @@ func TestParseComicTab(t *testing.T) {
 	if desc != "每天更新的漫画推荐" {
 		t.Fatalf("说明取 cell_abstract，得到 %q", desc)
 	}
+	if b["comic"] != true {
+		t.Fatalf("漫画 tab 的书应直接标 comic: %v", b["comic"])
+	}
+	if _, ok := b["comicCandidate"]; ok {
+		t.Fatalf("漫画 tab 的书不该再带 comicCandidate，否则会逐本查详情")
+	}
+}
+
+// 服务端会按 tab_type 选页并回传实际 tab_index，网关直接用这次响应解析，不再二次请求。
+func TestParseComicTabServer(t *testing.T) {
+	books, _, err := parseComicTabServer(comicTabPayload)
+	if err != nil {
+		t.Fatalf("按服务端 tab_index 解析应成功: %v", err)
+	}
+	if len(books) != 1 {
+		t.Fatalf("应有 1 本书，得到 %d", len(books))
+	}
 }
 
 // 服务端没开漫画页时会静默回退到别的页，必须当成失败，不能把推荐页的书当漫画发出去。
