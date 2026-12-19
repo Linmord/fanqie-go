@@ -5,12 +5,13 @@ package webapi
 // 漫画不是 cell 榜，而是书城 tab 流里的一页（/reading/bookapi/bookmall/tab/v1/）：
 // 服务端在 tab_item 里给出 tab_type=9 的一页，它下面通常只有一个 show_type=187 的 cell，
 // 书目放在 book_data（不是 books），一次 20 本、没有 has_more，每请求一次都重新排。
-// 这一页的下标由服务端按账号定（本机实测 8），写死会在别的账号上静默回退成推荐页，
-// 所以先拉一次列表定位下标，再按位置请求；定位结果进程内缓存，出错时清掉重来。
+//
+// App 的漫画页请求传 tab_index=0，服务端按 tab_type 选页并在 data.tab_index 回传实际下标。
+// 不能再按回传下标二次请求：实测第二次会偶发回退成 tab_index=0 导致解析失败，还多一次慢请求。
+// 另外这里拿到的书已经确定是漫画，直接打 comic 标记，不再逐本走详情复核（20 次详情要 1 分半）。
 
 import (
 	"fmt"
-	"sync"
 
 	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/fcutil"
@@ -21,66 +22,68 @@ const comicBoardID = "comic"
 // comicTabStream 漫画 tab 一次下发的书目数量，服务端固定 20，不接受别的值。
 const comicTabStream = 20
 
-var (
-	comicIdxMu  sync.Mutex
-	comicTabIdx = -1 // 漫画 tab 在服务端 tab_item 里的位置，-1 = 还没定位
-)
-
 // fetchComicBoard 拉漫画 tab 的书。
 func fetchComicBoard(api *appapi.AppApi, b RankBoard, cookie string) (any, error) {
-	idx, err := resolveComicTabIndex(api, cookie)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			// 漫画 tab 按设备/iid 灰度下发：这台设备只给 9 个 tab（没有漫画）时重新注册一台再试。
+			if err := api.RenewDevice(); err != nil {
+				lastErr = err
+				break
+			}
+		}
+		raw, err := api.BookmallTab(appapi.BookstoreTabTypeComic, 0, 0, comicTabStream, cookie)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		books, desc, perr := parseComicTabServer(raw)
+		if perr != nil {
+			lastErr = perr
+			if hasComicTab(raw) {
+				break // tab 在但解析失败，换设备也没用
+			}
+			continue
+		}
+		if desc == "" {
+			desc = b.Desc
+		}
+		return map[string]any{
+			"id": b.ID, "name": b.Name, "desc": desc,
+			"books": books, "total": len(books), "hasMore": false,
+		}, nil
 	}
-	raw, err := api.BookmallTab(appapi.BookstoreTabTypeComic, idx, 0, comicTabStream, cookie)
-	if err != nil {
-		// 真发出去失败了，缓存的定位可能已经过期，下次重新定位
-		forgetComicTabIndex()
-		return nil, err
+	if lastErr == nil {
+		lastErr = fmt.Errorf("漫画榜没有数据")
 	}
-	books, desc, err := parseComicTab(raw, idx)
-	if err != nil {
-		forgetComicTabIndex()
-		return nil, err
-	}
-	if desc == "" {
-		desc = b.Desc
-	}
-	return map[string]any{
-		"id": b.ID, "name": b.Name, "desc": desc,
-		"books": books, "total": len(books), "hasMore": false,
-	}, nil
+	return nil, lastErr
 }
 
-// resolveComicTabIndex 定位漫画 tab 在服务端列表里的下标（进程内缓存）。
-func resolveComicTabIndex(api *appapi.AppApi, cookie string) (int, error) {
-	comicIdxMu.Lock()
-	defer comicIdxMu.Unlock()
-	if comicTabIdx >= 0 {
-		return comicTabIdx, nil
-	}
-	raw, err := api.BookmallTab(appapi.BookstoreTabTypeComic, 0, 0, 0, cookie)
+// hasComicTab 看这次响应的 tab 列表里有没有漫画入口。
+func hasComicTab(raw string) bool {
+	payload, err := decodeStrict([]byte(raw))
 	if err != nil {
-		return 0, err
+		return false
 	}
-	v, err := decodeStrict([]byte(raw))
-	if err != nil {
-		return 0, err
-	}
-	items, _ := at(at(v, "data"), "tab_item").([]any)
-	for i, it := range items {
-		if int(fcutil.Num(at(it, "tab_type"))) == appapi.BookstoreTabTypeComic {
-			comicTabIdx = i
-			return i, nil
+	items, _ := at(at(payload, "data"), "tab_item").([]any)
+	for _, it := range items {
+		cells, _ := at(it, "cell_data").([]any)
+		if int(fcutil.Num(at(it, "tab_type"))) == appapi.BookstoreTabTypeComic && len(cells) > 0 {
+			return true
 		}
 	}
-	return 0, fmt.Errorf("当前账号没有下发漫画 tab，书城里看不到这个入口")
+	return false
 }
 
-func forgetComicTabIndex() {
-	comicIdxMu.Lock()
-	comicTabIdx = -1
-	comicIdxMu.Unlock()
+// parseComicTabServer 按服务端回传的 tab_index 解析，避免写死下标或二次请求。
+func parseComicTabServer(raw string) ([]any, string, error) {
+	payload, err := decodeStrict([]byte(raw))
+	if err != nil {
+		return nil, "", err
+	}
+	idx := int(fcutil.Num(at(at(payload, "data"), "tab_index")))
+	return parseComicTab(raw, idx)
 }
 
 // parseComicTab 从 tab 流响应里取出第 idx 页（漫画页）的书。
@@ -122,6 +125,9 @@ func parseComicTab(raw string, idx int) ([]any, string, error) {
 		}
 		for _, it := range arr {
 			if n, ok := normalizeRankBook(it); ok {
+				// 漫画 tab 下发的所有条目都按漫画处理，不再当 comicCandidate 去逐本查详情。
+				n["comic"] = true
+				delete(n, "comicCandidate")
 				books = append(books, n)
 			}
 		}

@@ -3,6 +3,7 @@ package appapi
 import (
 	"strconv"
 	"strings"
+	"sync"
 
 	"fanqie-go/internal/fcutil"
 )
@@ -104,6 +105,14 @@ func (a *AppApi) VideoSeriesV2(seriesID, fromVID string, contentType int, cookie
 
 // VideoSeriesV2Host 允许临时指定 host，便于确认新版 RPC 的部署域名。
 func (a *AppApi) VideoSeriesV2Host(seriesID, fromVID string, contentType int, host, cookie string) (string, error) {
+	body := videoSeriesV2Body(seriesID, fromVID, contentType)
+	if host == "" {
+		host = PLAYER_HOST
+	}
+	return a.PostAPPBase(host, VideoDetailPathV2, nil, marshalBody(body), cookie)
+}
+
+func videoSeriesV2Body(seriesID, fromVID string, contentType int) map[string]any {
 	if contentType <= 0 {
 		contentType = 1
 	}
@@ -120,10 +129,63 @@ func (a *AppApi) VideoSeriesV2Host(seriesID, fromVID string, contentType int, ho
 	if fromVID != "" {
 		body["biz_param"].(map[string]any)["from_video_id"] = fromVID
 	}
-	if host == "" {
-		host = PLAYER_HOST
+	return body
+}
+
+type VideoSeriesV2BatchResult struct {
+	Raw string
+	Err error
+}
+
+// VideoSeriesV2Batch 并发取多部短剧详情，跳过全局 1 秒节流。
+// 供「其他改编」批量探活使用；并发有上限，空响应仍走统一恢复流程。
+func (a *AppApi) VideoSeriesV2Batch(seriesIDs []string, cookie string, concurrency int) map[string]VideoSeriesV2BatchResult {
+	ids := make([]string, 0, len(seriesIDs))
+	seen := make(map[string]bool, len(seriesIDs))
+	for _, raw := range seriesIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
 	}
-	return a.PostAPPBase(host, VideoDetailPathV2, nil, marshalBody(body), cookie)
+	out := make(map[string]VideoSeriesV2BatchResult, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	if concurrency <= 0 {
+		concurrency = 6
+	}
+	if concurrency > 8 {
+		concurrency = 8
+	}
+	results := make([]VideoSeriesV2BatchResult, len(ids))
+	jobs := make(chan int, len(ids))
+	for i := range ids {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for worker := 0; worker < concurrency && worker < len(ids); worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range jobs {
+				seriesID := ids[index]
+				body := marshalBody(videoSeriesV2Body(seriesID, "", 0))
+				raw, err := a.withEmptyRecovery(func() (string, error) {
+					return a.postAPPOnceMode(PLAYER_HOST, VideoDetailPathV2, nil, body, cookie, false)
+				})
+				results[index] = VideoSeriesV2BatchResult{Raw: raw, Err: err}
+			}
+		}()
+	}
+	wg.Wait()
+	for i, id := range ids {
+		out[id] = results[i]
+	}
+	return out
 }
 
 // VideoPlay 取某一集的播放信息。返回的 data.video_model 是 JSON 字符串，调用方要二次解析。
@@ -134,7 +196,20 @@ func (a *AppApi) VideoPlay(videoID, cookie string) (string, error) {
 		// 不带这个开关只回一路 720p；带上才会给 360/480/540/720/1080 全档。
 		{"need_all_video_definition", "1"},
 	}
-	return a.CellChange(VideoModelPath, extra, cookie)
+	return a.withEmptyRecovery(func() (string, error) {
+		return a.legacyCellChangeOnce(VideoModelPath, extra, cookie)
+	})
+}
+
+// VideoPlayOnce 只发一次旧播放信息请求，不做空响应退避/换设备重试。
+// 用于官网公开通道明确不放开某一集时的快速兜底：老链路还能用就拿到，不能用也立刻失败。
+func (a *AppApi) VideoPlayOnce(videoID, cookie string) (string, error) {
+	extra := [][2]string{
+		{"video_id", videoID},
+		{"content_type", strconv.Itoa(VideoContentTypeDrama)},
+		{"need_all_video_definition", "1"},
+	}
+	return a.legacyCellChangeOnce(VideoModelPath, extra, cookie)
 }
 
 // VideoPlayV2Host 用新版 POST 接口取播放信息。allDefinitions=true 时请求全部清晰度，

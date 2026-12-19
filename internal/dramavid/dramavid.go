@@ -349,10 +349,19 @@ func buildWithProgress(dir string, src Source, logf func(string, ...any), progre
 
 	tmp := filepath.Join(outputDir, src.VideoID+".part.mp4")
 	logf("短剧 %s：下载完成，开始解密转码（%s）", src.VideoID, codecName(src.Codec))
-	report("transcoding", 60)
+	report("transcoding", 58)
+	transcodePct := func(pct int) {
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		report("transcoding", 58+pct*41/100)
+	}
 	if isVVC(src.Codec) {
 		// VVC 要先拆成裸流再喂给 ffmpeg，走不了单遍这条路。
-		if err := buildVVC(ff, key, enc, tmp, src, logf); err != nil {
+		if err := buildVVC(ff, key, enc, tmp, src, logf, transcodePct); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -364,7 +373,8 @@ func buildWithProgress(dir string, src Source, logf func(string, ...any), progre
 		args = append(args, "-i", enc)
 		args = append(args, videoEncoderArgs(ff)...)
 		args = append(args, "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", tmp)
-		if err := runFF(ff, args); err != nil {
+		args = append(args[:len(args)-1], "-progress", "pipe:1", "-nostats", args[len(args)-1])
+		if err := runFFProgress(ff, args, src.Duration, false, transcodePct); err != nil {
 			os.Remove(tmp)
 			return "", fmt.Errorf("转码失败：%w", err)
 		}
@@ -418,7 +428,7 @@ func codecName(codec string) string {
 // NAL 包），改写成 annexb，再让 ffmpeg 当原始流解。中间文件都放在成品旁边，跑完即删。
 //
 // 实测 720p 一集（125 秒）：拆流 86ms、抽音频 42ms、改起始码 ~200ms、重编码 5.7s。
-func buildVVC(ff, key, enc, tmp string, src Source, logf func(string, ...any)) error {
+func buildVVC(ff, key, enc, tmp string, src Source, logf func(string, ...any), progress func(int)) error {
 	base := strings.TrimSuffix(tmp, ".part.mp4")
 	es := base + ".vvc.es"
 	adts := base + ".aac"
@@ -470,7 +480,11 @@ func buildVVC(ff, key, enc, tmp string, src Source, logf func(string, ...any)) e
 		args = append(args, "-c:a", "aac", "-b:a", "96k")
 	}
 	args = append(args, "-movflags", "+faststart", tmp)
-	if err := runFFStrict(ff, args); err != nil {
+	args = append(args[:len(args)-1], "-progress", "pipe:1", "-nostats", args[len(args)-1])
+	if progress != nil {
+		progress(0)
+	}
+	if err := runFFProgress(ff, args, src.Duration, true, progress); err != nil {
 		return fmt.Errorf("VVC 转 H.264 失败：%w", err)
 	}
 	return nil
@@ -599,6 +613,84 @@ func runFFStrict(ff string, args []string) error {
 		return runErr
 	}
 	if stderrHasDecodeError(msg) {
+		return fmt.Errorf("ffmpeg 解码出错：%s", tail(msg, 400))
+	}
+	return nil
+}
+
+// parseFFProgressSeconds 解析 ffmpeg -progress 输出的时间字段。
+// ffmpeg 的 out_time_ms 实际也是微秒（保留旧字段名），优先读 out_time_us。
+func parseFFProgressSeconds(key, value string) (float64, bool) {
+	value = strings.TrimSpace(value)
+	switch key {
+	case "out_time_us", "out_time_ms":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || n < 0 {
+			return 0, false
+		}
+		return float64(n) / 1e6, true
+	case "out_time":
+		parts := strings.Split(value, ":")
+		if len(parts) != 3 {
+			return 0, false
+		}
+		h, errH := strconv.ParseFloat(parts[0], 64)
+		m, errM := strconv.ParseFloat(parts[1], 64)
+		s, errS := strconv.ParseFloat(parts[2], 64)
+		if errH != nil || errM != nil || errS != nil {
+			return 0, false
+		}
+		return h*3600 + m*60 + s, true
+	}
+	return 0, false
+}
+
+// runFFProgress 跑 ffmpeg 并从 -progress pipe:1 读转码进度；strict 为真时
+// 额外把「退出码 0 却解出错」判为失败（与 runFFStrict 一致）。
+func runFFProgress(ff string, args []string, duration float64, strict bool, onPercent func(int)) error {
+	cmd := exec.Command(ff, args...)
+	hideCmd(cmd)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	last := -1
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		key, value, ok := strings.Cut(strings.TrimSpace(scanner.Text()), "=")
+		if !ok || duration <= 0 || onPercent == nil {
+			continue
+		}
+		secs, ok := parseFFProgressSeconds(key, value)
+		if !ok {
+			continue
+		}
+		pct := int(secs / duration * 100)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 99 {
+			pct = 99
+		}
+		if pct != last {
+			last = pct
+			onPercent(pct)
+		}
+	}
+	runErr := cmd.Wait()
+	msg := errBuf.String()
+	if runErr != nil {
+		if tailMsg := tail(msg, 400); tailMsg != "" {
+			return fmt.Errorf("%v：%s", runErr, tailMsg)
+		}
+		return runErr
+	}
+	if strict && stderrHasDecodeError(msg) {
 		return fmt.Errorf("ffmpeg 解码出错：%s", tail(msg, 400))
 	}
 	return nil

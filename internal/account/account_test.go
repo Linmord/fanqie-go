@@ -5,15 +5,35 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
+	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/fcutil"
 )
+
+func resetAccountStateForTest(t *testing.T) {
+	accMu.Lock()
+	acc = &accState{jar: map[string]string{}}
+	profiles = map[string]accountProfile{}
+	currentAccID = ""
+	loginBackup = nil
+	accMu.Unlock()
+	t.Cleanup(func() {
+		accMu.Lock()
+		acc = &accState{jar: map[string]string{}}
+		profiles = map[string]accountProfile{}
+		currentAccID = ""
+		loginBackup = nil
+		accMu.Unlock()
+	})
+}
 
 // TestAccountCookieState 覆盖不联网的 Cookie 状态机：account.json 加载、合并 Set-Cookie、
 // 头部组装（BTreeMap 字典序）、persist 落盘与 clear。必须是本包第一个触碰全局状态的测试。
 func TestAccountCookieState(t *testing.T) {
+	resetAccountStateForTest(t)
 	root := t.TempDir()
 	fcutil.InitRoot(root)
 	t.Setenv("FANQIE_CONFIG_DIR", t.TempDir())
@@ -88,6 +108,177 @@ func TestAccountCookieState(t *testing.T) {
 	withAcc(func(a *accState) { u = a.user })
 	if u != nil {
 		t.Fatalf("user 为 null 时应保持 nil, got %v", u)
+	}
+}
+
+func TestMultiAccountProfilesAndDeviceBindings(t *testing.T) {
+	resetAccountStateForTest(t)
+	t.Setenv("FANQIE_CONFIG_DIR", t.TempDir())
+	if err := os.MkdirAll(fcutil.ConfigDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	disk := accountsDisk{
+		Current: "a",
+		Accounts: []accountProfile{
+			{ID: "a", User: map[string]any{"id": "a", "name": "甲", "isVip": true}, Jar: map[string]string{"sessionid": "sa"}, DeviceID: "d1", UpdatedAt: 100},
+			{ID: "b", User: map[string]any{"id": "b", "name": "乙"}, Jar: map[string]string{"sessionid": "sb", "sid_tt": "tb"}, DeviceID: "d2", UpdatedAt: 200},
+		},
+	}
+	raw, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(accountsPath(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withAcc(func(a *accState) { a.loaded = false })
+
+	list := ListAccounts()
+	if len(list) != 2 || !list[0].Current || list[0].ID != "a" || list[0].DeviceID != "d1" {
+		t.Fatalf("ListAccounts = %#v", list)
+	}
+	if got := GetCookieHeader(); got != "sessionid=sa" {
+		t.Fatalf("current cookie = %q", got)
+	}
+	if info, err := SwitchAccount("b"); err != nil || info.ID != "b" || info.DeviceID != "d2" {
+		t.Fatalf("SwitchAccount = %#v, %v", info, err)
+	}
+	if got := GetCookieHeader(); got != "sessionid=sb; sid_tt=tb" {
+		t.Fatalf("switched cookie = %q", got)
+	}
+	if info, ok := AccountByID("a"); !ok || info.DeviceID != "d1" {
+		t.Fatalf("切换账号不应丢掉其他账号的绑定: %#v %v", info, ok)
+	}
+	used := UsedDeviceIDs("b")
+	if !used["d1"] || used["d2"] {
+		t.Fatalf("UsedDeviceIDs = %#v", used)
+	}
+	if err := BindDevice("b", "d3"); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := AccountByID("b"); info.DeviceID != "d3" || len(info.DeviceIDs) != 2 {
+		t.Fatalf("账号设备池应保留旧设备并切换活动设备: %#v", info)
+	}
+	if usedByA := UsedDeviceIDs("a"); !usedByA["d2"] || !usedByA["d3"] {
+		t.Fatalf("其他账号应看到 b 的整组设备都被占用: %#v", usedByA)
+	}
+	if using := AccountsUsingDevice("d3"); len(using) != 1 || using[0] != "b" {
+		t.Fatalf("AccountsUsingDevice = %#v", using)
+	}
+	if changed := UnbindDevice("d3"); len(changed) != 1 || changed[0] != "b" {
+		t.Fatalf("UnbindDevice = %#v", changed)
+	}
+	if info, _ := AccountByID("b"); info.DeviceID != "d2" || len(info.DeviceIDs) != 1 {
+		t.Fatalf("解绑活动设备后应回退到账号池剩余设备: %#v", info)
+	}
+	if err := RemoveAccount("b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetCookieHeader(); got != "sessionid=sa" {
+		t.Fatalf("移除当前账号后 cookie = %q", got)
+	}
+	if err := RemoveAccount("a"); err != nil {
+		t.Fatal(err)
+	}
+	if CurrentAccountID() != "" || GetCookieHeader() != "" {
+		t.Fatal("移除最后一个账号后仍保留登录态")
+	}
+	data, err := os.ReadFile(accountsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after accountsDisk
+	if err := json.Unmarshal(data, &after); err != nil || len(after.Accounts) != 0 || after.Current != "" {
+		t.Fatalf("accounts.json = %s, %v", data, err)
+	}
+}
+
+func TestCancelLoginRestoresPreviousAccount(t *testing.T) {
+	resetAccountStateForTest(t)
+	accMu.Lock()
+	profiles["a"] = accountProfile{ID: "a", Jar: map[string]string{"sessionid": "sa"}, User: map[string]any{"id": "a", "name": "甲"}}
+	currentAccID = "a"
+	acc = &accState{id: "a", jar: map[string]string{"sessionid": "sa"}, user: map[string]any{"id": "a", "name": "甲"}, loaded: true}
+	loginBackup = cloneAccState(acc)
+	acc = &accState{jar: map[string]string{}, loaded: true}
+	accMu.Unlock()
+	CancelLogin()
+	if got := GetCookieHeader(); got != "sessionid=sa" {
+		t.Fatalf("取消登录后 cookie = %q", got)
+	}
+	if CurrentAccountID() != "a" {
+		t.Fatalf("当前账号 = %q", CurrentAccountID())
+	}
+	ids := []string{}
+	for _, item := range ListAccounts() {
+		ids = append(ids, item.ID)
+	}
+	sort.Strings(ids)
+	if len(ids) != 1 || ids[0] != "a" {
+		t.Fatalf("账号列表 = %#v", ids)
+	}
+}
+
+func TestAccountFingerprintsPersistAndStayScoped(t *testing.T) {
+	resetAccountStateForTest(t)
+	t.Setenv("FANQIE_CONFIG_DIR", t.TempDir())
+	if err := os.MkdirAll(fcutil.ConfigDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	disk := accountsDisk{
+		Current: "a",
+		Accounts: []accountProfile{
+			{ID: "a", User: map[string]any{"id": "a", "name": "甲"}, Jar: map[string]string{"sessionid": "sa"}, UpdatedAt: 100},
+			{ID: "b", User: map[string]any{"id": "b", "name": "乙"}, Jar: map[string]string{"sessionid": "sb"}, UpdatedAt: 200},
+		},
+	}
+	raw, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(accountsPath(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withAcc(func(a *accState) { a.loaded = false })
+
+	fpA := appapi.DeviceProfileInput{
+		Brand: "Xiaomi", Model: "23127PN0CC", OsVersion: "14", OsAPI: 34,
+		BuildID: "BUILD-A", Resolution: "1200*2670", Dpi: "460",
+		Language: "zh-CN", CpuAbi: "arm64-v8a",
+	}
+	fpB := appapi.DeviceProfileInput{
+		Brand: "vivo", Model: "V2218A", OsVersion: "14", OsAPI: 34,
+		BuildID: "BUILD-B", Resolution: "1080*2400", Dpi: "480",
+		Language: "zh-CN", CpuAbi: "arm64-v8a",
+	}
+	if err := SaveAccountFingerprint("a", fpA); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveAccountFingerprint("b", fpB); err != nil {
+		t.Fatal(err)
+	}
+	// Cookie 状态更新触发 persistLocked 时，指纹不能被 snapshotAccount 抹掉。
+	mergeCookies(http.Header{"Set-Cookie": []string{"extra=1; Path=/"}})
+	persist()
+
+	// 模拟进程重启从 accounts.json 重载。
+	accMu.Lock()
+	profiles = map[string]accountProfile{}
+	currentAccID = ""
+	acc = &accState{jar: map[string]string{}}
+	accMu.Unlock()
+	withAcc(func(a *accState) { a.loaded = false })
+
+	if got, ok := AccountFingerprint("a"); !ok || appapi.DeviceProfileKey(got) != appapi.DeviceProfileKey(fpA) {
+		t.Fatalf("account a fingerprint after reload = %+v, %v", got, ok)
+	}
+	others := OtherAccountFingerprints("a")
+	if len(others) != 1 || appapi.DeviceProfileKey(others[0]) != appapi.DeviceProfileKey(fpB) {
+		t.Fatalf("other fingerprints for a = %+v", others)
+	}
+	info, ok := AccountByID("b")
+	if !ok || info.Fingerprint == nil || info.Fingerprint.BuildID != "BUILD-B" {
+		t.Fatalf("AccountByID should expose fingerprint: %+v %v", info, ok)
 	}
 }
 

@@ -29,14 +29,9 @@ import (
 // New-profile device constants; the signature embeds the version, so changing
 // them requires updating both sides together (matches upstream appsign/device).
 const (
-	V2VersionName = "6.1.7.32"
-	V2VersionCode = 61732
+	V2VersionName = "7.3.9.32"
+	V2VersionCode = 73932
 	V2Channel     = "xiaomi_1967_64"
-	V2Brand       = "Xiaomi"
-	V2Model       = "23127PN0CC"
-	V2OSVersion   = "14"
-	V2OSAPI       = 34
-	V2UA          = "com.dragon.read/61732 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
 )
 
 // randHex k random lowercase hex chars (matches appapi.rs rand_hex)
@@ -116,18 +111,18 @@ type registerBody struct {
 }
 
 // buildRegisterBody fixed new-profile anonymous device registration body
-func buildRegisterBody(cdid, openudid, reqID string) registerBody {
+func buildRegisterBody(cdid, openudid, reqID string, profile deviceProfile) registerBody {
 	genTime := nowMs()
 	oaid := uuid()
 	return registerBody{
 		MagicTag: "ss_app_log",
 		Header: registerHeader{
 			DisplayName: "番茄免费小说", Aid: 1967, Channel: V2Channel,
-			Package: "com.dragon.read", AppVersion: V2VersionName, VersionCode: 61732,
-			UpdateVersionCode: 61732, ManifestVersionCode: 61732,
-			Os: "Android", OsVersion: V2OSVersion, OsAPI: V2OSAPI,
-			DeviceModel: V2Model, DeviceBrand: V2Brand, DeviceManufacturer: V2Brand,
-			CpuAbi: "arm64-v8a", Language: "zh", Timezone: 8, Access: "wifi", Region: "CN",
+			Package: "com.dragon.read", AppVersion: V2VersionName, VersionCode: V2VersionCode,
+			UpdateVersionCode: V2VersionCode, ManifestVersionCode: V2VersionCode,
+			Os: "Android", OsVersion: profile.OsVersion, OsAPI: profile.OsAPI,
+			DeviceModel: profile.Model, DeviceBrand: profile.Brand, DeviceManufacturer: profile.Brand,
+			CpuAbi: profile.CpuAbi, Language: "zh", Timezone: 8, Access: "wifi", Region: "CN",
 			TzName: "Asia/Shanghai", TzOffset: 28800,
 			Cdid: cdid, Openudid: openudid, Clientudid: uuid(),
 			Ipv6List: []any{}, SimSerialNumber: []any{},
@@ -142,12 +137,11 @@ func buildRegisterBody(cdid, openudid, reqID string) registerBody {
 	}
 }
 
-// deviceCacheFile device.json on-disk structure
 type deviceCacheFile struct {
 	Device     Device `json:"device"`
 	Key        string `json:"key"`
-	KeyVersion any    `json:"key_version"`
-	UpdatedAt  uint64 `json:"updated_at"`
+	KeyVersion any    `json:"key_version,omitempty"`
+	UpdatedAt  uint64 `json:"updated_at,omitempty"`
 }
 
 func cachePath() string { return filepath.Join(fcutil.ConfigDir(), "device.json") }
@@ -172,11 +166,16 @@ func loadCache(st *appState) bool {
 		return false
 	}
 	st.device = &data.Device
+	st.key = nil
+	st.keyVersion = nil
 	if data.Key != "" {
 		if k, err := hex.DecodeString(data.Key); err == nil {
 			st.key = k
 			st.keyVersion = data.KeyVersion
 		}
+	}
+	if migrateLegacyV5Pauses(st) {
+		saveCache(st)
 	}
 	return true
 }
@@ -220,10 +219,13 @@ func reverseHex(deviceID string) (string, error) {
 	return hex.EncodeToString(raw), nil
 }
 
-// registerDevice anonymous device registration on the new profile
-func registerDevice(st *appState) (Device, error) {
+func registerDevice() (Device, error) {
+	return registerDeviceWithProfile(randomDeviceProfile())
+}
+
+func registerDeviceWithProfile(profile deviceProfile) (Device, error) {
 	cdid, openudid, reqID := uuid(), randHex(16), uuid()
-	body := buildRegisterBody(cdid, openudid, reqID)
+	body := buildRegisterBody(cdid, openudid, reqID, profile)
 	plain, err := json.Marshal(body)
 	if err != nil {
 		return Device{}, err
@@ -233,7 +235,7 @@ func registerDevice(st *appState) (Device, error) {
 		return Device{}, err
 	}
 	res, err := fcutil.Get(fmt.Sprintf("%s?req_id=%s&tt_data=a", REGISTER_URL, reqID)).
-		Header("User-Agent", V2UA).
+		Header("User-Agent", uaForProfile(strconv.Itoa(V2VersionCode), profile)).
 		Header("Content-Type", "application/octet-stream;tt-data=a").
 		Header("log-encode-type", "gzip").
 		Header("sdk-version", "2").
@@ -254,14 +256,20 @@ func registerDevice(st *appState) (Device, error) {
 	if !fcutil.Truthy(at(payload, "device_id_str")) || !fcutil.Truthy(at(payload, "install_id_str")) {
 		return Device{}, errors.New("匿名设备注册失败：响应缺少 device_id / install_id")
 	}
-	st.devicesMade++
 	return Device{
 		DeviceID:    fcutil.StrOf(at(payload, "device_id_str")),
 		InstallID:   fcutil.StrOf(at(payload, "install_id_str")),
-		DeviceType:  V2Model,
-		DeviceBrand: V2Brand,
+		DeviceType:  profile.Model,
+		DeviceBrand: profile.Brand,
 		CdID:        cdid,
 		OpenUDID:    openudid,
+		OsVersion:   profile.OsVersion,
+		OsAPI:       profile.OsAPI,
+		BuildID:     profile.BuildID,
+		Resolution:  profile.Resolution,
+		Dpi:         profile.Dpi,
+		Language:    profile.Language,
+		CpuAbi:      profile.CpuAbi,
 	}, nil
 }
 
@@ -322,6 +330,7 @@ func registerKey(st *appState) error {
 
 // contentPairs new-signature common query params; order participates in the signature
 func contentPairs(device *Device, extra [][2]string) [][2]string {
+	profile := profileFromDevice(*device)
 	pairs := [][2]string{
 		{"iid", device.InstallID},
 		{"device_id", device.DeviceID},
@@ -335,16 +344,16 @@ func contentPairs(device *Device, extra [][2]string) [][2]string {
 		{"device_platform", "android"},
 		{"os", "android"},
 		{"ssmix", "a"},
-		{"device_type", V2Model},
-		{"device_brand", V2Brand},
+		{"device_type", profile.Model},
+		{"device_brand", profile.Brand},
 		{"language", "zh"},
-		{"os_api", strconv.Itoa(V2OSAPI)},
-		{"os_version", V2OSVersion},
+		{"os_api", strconv.Itoa(profile.OsAPI)},
+		{"os_version", profile.OsVersion},
 		{"manifest_version_code", strconv.Itoa(V2VersionCode)},
-		{"resolution", "1200*2670"},
-		{"dpi", "460"},
+		{"resolution", profile.Resolution},
+		{"dpi", profile.Dpi},
 		{"update_version_code", strconv.Itoa(V2VersionCode)},
-		{"host_abi", "arm64-v8a"},
+		{"host_abi", profile.CpuAbi},
 		{"dragon_device_type", "phone"},
 		{"pv_player", strconv.Itoa(V2VersionCode)},
 		{"compliance_status", "0"},
@@ -384,12 +393,11 @@ var v2Default = v2Ver{Name: V2VersionName, Code: strconv.Itoa(V2VersionCode)}
 // v2Audio 听书接口用的画像：6.1.7 拿不到升级版多角色音色，7.0.1 起才下发
 var v2Audio = v2Ver{Name: "7.0.1.32", Code: "70132"}
 
-func uaFor(code string) string {
-	if code == strconv.Itoa(V2VersionCode) {
-		return V2UA
+func uaFor(code string, profile deviceProfile) string {
+	if profile.Model == "" {
+		profile = randomDeviceProfile()
 	}
-	return "com.dragon.read/" + code + " (Linux; U; Android 14; zh_CN; " + V2Model +
-		"; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
+	return uaForProfile(code, profile)
 }
 
 // patchVersion 把版本号相关的查询参数改成目标画像
@@ -413,15 +421,24 @@ func v2Send(base, path string, device *Device, extra [][2]string, body []byte, t
 
 // v2SendAs 同 v2Send，但可以指定客户端画像（默认 v2Default）
 func v2SendAs(base, path string, device *Device, extra [][2]string, body []byte, timeout uint64, ver v2Ver) (*fcutil.Resp, error) {
+	return v2SendAsCookie(base, path, device, extra, body, timeout, ver, "")
+}
+
+// v2SendAsCookie 同 v2SendAs，但允许带登录 Cookie（评论等接口需要）。
+func v2SendAsCookie(base, path string, device *Device, extra [][2]string, body []byte, timeout uint64, ver v2Ver, cookie string) (*fcutil.Resp, error) {
 	pairs := patchVersion(contentPairs(device, extra), ver)
 	signed := appsign.Sign(pairs, device.DeviceID, ver.Name, body)
 	url := base + path + "?" + signed.Query
 	now := nowMs()
+	cookieHeader := "store-region=; store-region-src=; install_id=" + device.InstallID + "; ttreq="
+	if strings.TrimSpace(cookie) != "" {
+		cookieHeader = cookie
+	}
 	req := fcutil.Get(url).
-		Header("User-Agent", uaFor(ver.Code)).
+		Header("User-Agent", uaFor(ver.Code, profileFromDevice(*device))).
 		Header("x-ss-dp", AID).
 		Header("lc", "101").
-		Header("Cookie", "store-region=; store-region-src=; install_id="+device.InstallID+"; ttreq=").
+		Header("Cookie", cookieHeader).
 		Headers(signed.Headers).
 		Header("x-reading-request", strconv.FormatInt(int64(now), 10)+"-"+strconv.Itoa(rand.Intn(1<<30))).
 		Timeout(timeout)

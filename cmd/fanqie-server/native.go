@@ -179,6 +179,12 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return v, nil
 	}
 
+	// audioOrigin(bookId) → {novelId, audioBookId, fromAudio}
+	// 听书榜里拿到的是有声书 id，打开时要切到原小说目录并起主播口播稿。
+	m["audioOrigin"] = func(p map[string]any) (any, error) {
+		return svc.AudioOrigin(pickS(p, "bookId", "book_id"))
+	}
+
 	// chapters(bookId) → Chapter[]（前端当裸数组用；顺带登记顺序以便预取后几章）
 	m["chapters"] = func(p map[string]any) (any, error) {
 		bookID := pickS(p, "bookId", "book_id")
@@ -316,9 +322,16 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		}
 		return svc.RankBoard(id, int64(pickN(p, "limit")))
 	}
-	// dramaPlay(seriesId, videoId) → 短剧分集 + 某一集的 mp4 直链（videoId 空则第一集）
+	// dramaPlay(seriesId, videoId, quality) → 短剧分集 + 某一集的 mp4 直链（videoId 空则第一集）
 	m["dramaPlay"] = func(p map[string]any) (any, error) {
-		return svc.DramaPlay(pickS(p, "seriesId", "series_id"), pickS(p, "videoId", "video_id"))
+		return svc.DramaPlay(
+			pickS(p, "seriesId", "series_id"),
+			pickS(p, "videoId", "video_id"),
+			pickS(p, "quality"),
+		)
+	}
+	m["dramaResolutions"] = func(p map[string]any) (any, error) {
+		return svc.DramaResolutions(pickS(p, "videoId", "video_id"))
 	}
 	// dramaComments(seriesId, count, channel, cursor) → 短剧评论列表
 	m["dramaComments"] = func(p map[string]any) (any, error) {
@@ -363,6 +376,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["dramaProbe"] = func(p map[string]any) (any, error) {
 		return svc.DramaProbe(pickS(p, "seriesId", "series_id", "id"))
 	}
+	// dramaProbeBatch(seriesIds): 并发探活一批改编剧，供“其他改编”一次取全。
+	m["dramaProbeBatch"] = func(p map[string]any) (any, error) {
+		return svc.DramaProbeBatch(dramaSeriesIDList(p))
+	}
 	// dramaCommentAdd(targetId, kind, seriesId, text, score, watchSeconds): post a drama comment.
 	// watchSeconds 是本次观看秒数，服务端用它校验「观看满 N 分钟」类规则。
 	m["dramaCommentAdd"] = func(p map[string]any) (any, error) {
@@ -405,7 +422,7 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		)
 	}
 	m["dramaCached"] = func(p map[string]any) (any, error) {
-		return svc.CachedDramaVideos(pickStrings(p, "videoIds", "video_ids")), nil
+		return svc.CachedDramaVideos(pickStrings(p, "videoIds", "video_ids"), pickS(p, "quality")), nil
 	}
 	m["dramaDownload"] = func(p map[string]any) (any, error) {
 		return svc.StartDramaDownload(pickS(p, "videoId", "video_id"), offline.DramaMeta{
@@ -594,12 +611,49 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 
 	// ---- 账号 ----
 
-	m["getQrcode"] = func(map[string]any) (any, error) { return account.GetQRCode() }
-	m["checkQrcode"] = func(p map[string]any) (any, error) {
-		return account.CheckQRCode(pickS(p, "token"))
+	m["getQrcode"] = func(map[string]any) (any, error) {
+		svc.RememberCurrentAccountFingerprint()
+		return account.GetQRCode()
 	}
-	m["getUser"] = func(map[string]any) (any, error) { return account.GetUser(), nil }
-	m["logout"] = func(map[string]any) (any, error) { account.Logout(); return nil, nil }
+	m["checkQrcode"] = func(p map[string]any) (any, error) {
+		result, err := account.CheckQRCode(pickS(p, "token"))
+		if err == nil {
+			if rm, ok := result.(map[string]any); ok && rm["status"] == "success" {
+				if deviceErr := svc.ActivateCurrentAccountDevice(); deviceErr != nil {
+					rm["deviceWarning"] = deviceErr.Error()
+				}
+			}
+		}
+		return result, err
+	}
+	m["getUser"] = func(map[string]any) (any, error) {
+		user := account.GetUser()
+		if user != nil {
+			_ = svc.EnsureCurrentAccountDevice()
+		}
+		return user, nil
+	}
+	m["logout"] = func(map[string]any) (any, error) {
+		account.Logout()
+		if account.CurrentAccountID() != "" {
+			_ = svc.EnsureCurrentAccountDevice()
+		}
+		return nil, nil
+	}
+	m["cancelLogin"] = func(map[string]any) (any, error) {
+		account.CancelLogin()
+		return map[string]any{"ok": true}, nil
+	}
+	m["listAccounts"] = func(map[string]any) (any, error) { return svc.ListAccounts(), nil }
+	m["switchAccount"] = func(p map[string]any) (any, error) {
+		return svc.SwitchAccount(pickS(p, "accountId", "account_id"))
+	}
+	m["removeAccount"] = func(p map[string]any) (any, error) {
+		if err := svc.RemoveAccount(pickS(p, "accountId", "account_id")); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	}
 	m["getCloudShelf"] = func(map[string]any) (any, error) {
 		// 断网时云书架拉不到，但本地存着上一次同步的结果：给出去比报错好，
 		// 前端那句话也就不会糊到用户脸上。
@@ -625,11 +679,11 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			}
 			return []any{}, nil
 		}
-		backfillBooks(items, 0, svc.BookDetail)
 		// 与 Rust 版一致：最近读过的排在最前
 		sort.SliceStable(items, func(i, j int) bool {
 			return fcutil.StrOf(mget(items[i], "updatedAt")) > fcutil.StrOf(mget(items[j], "updatedAt"))
 		})
+		backfillBooks(items, historyBackfillLimit, svc.BookDetailCached)
 		return items, nil
 	}
 	// history() → BookshelfItem[]：数据源是 read_history/list（含只点开过书封页的书）
@@ -664,7 +718,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return nil, account.AddToCloudShelf(pickS(p, "bookId", "book_id"))
 	}
 	m["removeFromCloudShelf"] = func(p map[string]any) (any, error) {
-		return nil, account.RemoveFromCloudShelf(pickS(p, "bookId", "book_id"))
+		return nil, account.RemoveFromCloudShelf(
+			pickS(p, "bookId", "book_id"),
+			pickS(p, "bookType", "book_type"),
+		)
 	}
 	// 短剧收藏走独立的视频书架接口，不能复用小说书架的 add/delete。
 	m["addVideoToCloudShelf"] = func(p map[string]any) (any, error) {
@@ -801,6 +858,26 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 
 	return m
+}
+
+func dramaSeriesIDList(p map[string]any) []string {
+	for _, key := range []string{"seriesIds", "series_ids", "ids"} {
+		switch value := p[key].(type) {
+		case []string:
+			return value
+		case []any:
+			out := make([]string, 0, len(value))
+			for _, item := range value {
+				out = append(out, strings.TrimSpace(fmt.Sprint(item)))
+			}
+			return out
+		case string:
+			return strings.FieldsFunc(value, func(r rune) bool {
+				return r == ',' || r == '\n' || r == ' '
+			})
+		}
+	}
+	return nil
 }
 
 // localImages 给每张图补一个 local 标记：已下载到本地的，前端改用 /offline-img/<md5>，

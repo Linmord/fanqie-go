@@ -3,6 +3,8 @@ package webapi
 import (
 	"encoding/json"
 	"testing"
+
+	"fanqie-go/internal/fcutil"
 )
 
 func TestParseDramaTab(t *testing.T) {
@@ -160,4 +162,142 @@ func TestPickDramaResolution(t *testing.T) {
 	if got := pickDramaResolution(list); got != 3 {
 		t.Fatalf("有 720p 时应优先 720p，实际 %d", got)
 	}
+}
+
+func TestHydrateDramaResolutionMetaForDirectSource(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	videoID := "hydrate-direct-video"
+	writeDramaQualityMeta(videoID, []dramaResolution{
+		{label: "360p", width: 640, height: 360, codec: "h264"},
+		{label: "480p", width: 854, height: 480, codec: "h264"},
+		{label: "720p", width: 1280, height: 720, codec: "h264"},
+		{label: "1080p", width: 1920, height: 1080, codec: "h264"},
+	})
+	play := dramaURL{direct: true, url: "https://example.test/direct.mp4"}
+	hydrateDramaResolutionMeta(&play, videoID)
+	if !play.direct || len(play.resolutions) != 4 {
+		t.Fatalf("direct model lost source or resolutions: %+v", play)
+	}
+	if play.quality != "720p" || play.height != 1080 || play.width != 1920 {
+		t.Fatalf("meta fallback/best mismatch: %+v", play)
+	}
+}
+
+func TestGetDramaResolutionsUsesStoredMetaWithoutNetwork(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	videoID := "stored-meta-video"
+	writeDramaQualityMeta(videoID, []dramaResolution{
+		{label: "480p", width: 854, height: 480},
+		{label: "720p", width: 1280, height: 720},
+		{label: "1080p", width: 1920, height: 1080},
+	})
+	value, err := GetDramaResolutions(nil, videoID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := value.(map[string]any)
+	if result["defaultResolution"] != "1080p" {
+		t.Fatalf("defaultResolution = %v", result["defaultResolution"])
+	}
+	list, _ := result["resolutions"].([]any)
+	if len(list) != 3 {
+		t.Fatalf("resolutions = %#v", result["resolutions"])
+	}
+	fallbackMarked := 0
+	for _, raw := range list {
+		item := raw.(map[string]any)
+		if item["default"] == true {
+			fallbackMarked++
+			if item["label"] != "720p" {
+				t.Fatalf("default flag should mark 720p fallback: %#v", item)
+			}
+		}
+	}
+	if fallbackMarked != 1 {
+		t.Fatalf("default markers = %d", fallbackMarked)
+	}
+}
+
+func TestDramaURLForQualityDoesNotReuseDirectForExplicitQuality(t *testing.T) {
+	direct := dramaURL{direct: true, url: "https://example.test/360.mp4"}
+	if _, ok := dramaURLForQuality(direct, "480p"); ok {
+		t.Fatal("explicit quality must not reuse a direct single source")
+	}
+	if got, ok := dramaURLForQuality(direct, ""); !ok || got.url != direct.url {
+		t.Fatalf("auto mode should still reuse direct source: %+v ok=%v", got, ok)
+	}
+
+	multi := dramaURL{resolutions: []dramaResolution{
+		{label: "480p", width: 854, height: 480, url: "https://example.test/480.mp4"},
+		{label: "1080p", width: 1920, height: 1080, url: "https://example.test/1080.mp4"},
+	}}
+	got, ok := dramaURLForQuality(multi, "1080p")
+	if !ok || got.url != "https://example.test/1080.mp4" || got.quality != "1080p" {
+		t.Fatalf("multi quality pick failed: %+v ok=%v", got, ok)
+	}
+}
+
+func TestSelectDramaResolutionDoesNotSilentlyDowngrade(t *testing.T) {
+	list := []dramaResolution{
+		{label: "480p", height: 480},
+		{label: "720p", height: 720},
+	}
+	if got := selectDramaResolution(list, "1080p"); got != -1 {
+		t.Fatalf("明确请求不存在的 1080p 应返回 -1，实际 %d", got)
+	}
+	if got := selectDramaResolution(list, "720P"); got != 1 {
+		t.Fatalf("指定档位大小写不敏感匹配失败，实际 %d", got)
+	}
+	if got := selectDramaResolution(list, ""); got != 1 {
+		t.Fatalf("自动档应落在默认 720p，实际 %d", got)
+	}
+}
+
+func TestDramaCachedVariantKeys(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	videoID := "7600000000000000123"
+	writeDramaQualityMeta(videoID, []dramaResolution{
+		{label: "360p", height: 360},
+		{label: "540p", height: 540},
+		{label: "720p", height: 720},
+		{label: "1080p", height: 1080},
+	})
+
+	if got, want := dramaCachedVariantKeys(videoID, "1080p"), []string{videoID + "_1080p"}; !equalStrings(got, want) {
+		t.Fatalf("1080p candidates = %v, want %v", got, want)
+	}
+	if got, want := dramaCachedVariantKeys(videoID, "720p"), []string{videoID + "_720p", videoID}; !equalStrings(got, want) {
+		t.Fatalf("720p candidates = %v, want %v", got, want)
+	}
+	wantAuto := []string{
+		videoID + "_1080p",
+		videoID + "_720p",
+		videoID + "_540p",
+		videoID + "_360p",
+		videoID,
+	}
+	if got := dramaCachedVariantKeys(videoID, ""); !equalStrings(got, wantAuto) {
+		t.Fatalf("auto candidates = %v, want %v", got, wantAuto)
+	}
+
+	fcutil.SetRoot(t.TempDir())
+	legacyVideo := "7600000000000000456"
+	if got, want := dramaCachedVariantKeys(legacyVideo, "720p"), []string{legacyVideo + "_720p", legacyVideo}; !equalStrings(got, want) {
+		t.Fatalf("legacy 720p candidates = %v, want %v", got, want)
+	}
+	if got, want := dramaCachedVariantKeys(legacyVideo, "1080p"), []string{legacyVideo + "_1080p"}; !equalStrings(got, want) {
+		t.Fatalf("legacy 1080p candidates = %v, want %v", got, want)
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

@@ -224,8 +224,8 @@ cd ../fanqie-desktop && npm install --include=dev && ./node_modules/.bin/vite bu
 
 ## 榜单
 
-App 的「排行榜」是一个 `show_type=117` 的 cell，一个 cell 按 `cell_sub_id` 分出多个榜，
-每个榜服务端固定给 30 本。接入方式（`internal/webapi/rank.go`）：
+App 的「排行榜」是一个 `show_type=117` 的 cell：主榜按 `cell_sub_id` 分，听书 tab 的排行榜按
+`algo_type` 分。每个榜服务端固定给 30 本。接入方式（`internal/webapi/rank.go`）：
 
 - 目录：`rankBoards()` → `[{id,name,desc,group}]`，前端据此渲染 tab。
 - 取书：`rankBoard(id, limit)` → `{id,name,desc,books,total,hasMore}`。
@@ -233,7 +233,8 @@ App 的「排行榜」是一个 `show_type=117` 的 cell，一个 cell 按 `cell
 | id | 名字 | 来源 |
 | --- | --- | --- |
 | `recommend` `finish` `tomato` `dark_horse` `hot_search` | 推荐榜 / 完本榜 / 番茄榜 / 黑马榜 / 热搜榜 | **APP 签名通道** + 排行榜 cell `6800923207869136909` 的 sub 0–4 |
-| `audio_hot` | 听书榜 | **APP 签名通道** + 听书榜 cell `6812858334333370375` sub 0 |
+| `audio_hot` | 番茄听书榜（根据实时听书热度排行） | **APP 签名通道** + 听书 tab 排行榜 cell `6953192618935189511`，`algo_type=201`（105/132/133/134 是推荐/热播/高分/完本） |
+| `audio` | 听书 | **APP 签名通道** + 书城「听书」推荐流：首屏 `bookmall/tab`（tab_type=5），之后 `bookmall/cell/change` 按 cell_id/session_id/next_offset 翻页 |
 | `top` | 巅峰榜 | 网页通道 `/api/author/misc/top_book_list/v1/` |
 | `random` | 换一批 | **APP 签名通道** `/bookapi/ranklist/random`，一次 15 本，按 limit 多拉几轮去重 |
 
@@ -259,6 +260,7 @@ App 的「排行榜」是一个 `show_type=117` 的 cell，一个 cell 按 `cell
 - `cell_id` 必须是 19 位全值。JSON 当数字解析会丢精度，全都按字符串拼。
 - `offset` / `limit` / `cell_gender` 对 `cell/change` 完全无效（换个值返回同一批 JSON），
   所以 cell 榜不翻页，`hasMore` 恒 `false`。
+- 听书榜不能省略 `algo_type`：旧 cell `6812858334333370375` 默认返回的是推荐榜，不是 App 的热播榜。
 - 但**重复请求同一个 cell 会得到新的一批书**（服务端按请求重算），这才是「换一批」的实现方式；
   早先误以为榜单是固定 30 本、只能靠 `ranklist/random` 换，那是错的。
 - 不带 `change_type=1` 时 `book_data` 是空的——这是最容易踩的一脚。

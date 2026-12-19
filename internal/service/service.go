@@ -50,8 +50,16 @@ type Service struct {
 	// 这层关系，只能按书名再搜一次；书架/历史一次补几十本详情时不能每次都搜。
 	audioMu            sync.Mutex
 	audioEditionCache  map[string]audioEditionEntry
+	audioOriginCache   map[string]audioOriginEntry
 	dramaDownloadMu    sync.Mutex
 	dramaDownloads     map[string]dramaDownloadState
+	dramaPrepMu        sync.Mutex
+	dramaPrep          map[string]dramaPrepState
+	dramaPrepCalls     map[string]*dramaPrepCall
+	dramaWarmOnce      sync.Once
+	dramaWarmQueue     chan dramaWarmTask
+	dramaWarmMu        sync.Mutex
+	dramaWarmQueued    map[string]bool
 	dramaEnrichMu      sync.Mutex
 	dramaEnrichTried   map[string]bool
 	dramaEnrichPending int
@@ -82,6 +90,7 @@ const detailCacheMax = 2000
 
 // 有声版关系变动很慢，缓存久一点；空结果也缓存，避免没有有声版的书反复搜。
 const audioEditionTTL = 24 * time.Hour
+const audioOriginTTL = 24 * time.Hour
 
 type detailEntry struct {
 	book any
@@ -93,15 +102,31 @@ type audioEditionEntry struct {
 	at time.Time
 }
 
+type audioOriginEntry struct {
+	origin appapi.AudioOrigin
+	at     time.Time
+}
+
 // New 创建业务门面。
 func New() *Service {
-	return &Service{
+	s := &Service{
 		api:               appapi.New(),
 		detailCache:       make(map[string]detailEntry),
 		audioEditionCache: make(map[string]audioEditionEntry),
+		audioOriginCache:  make(map[string]audioOriginEntry),
 		dramaDownloads:    make(map[string]dramaDownloadState),
+		dramaPrep:         make(map[string]dramaPrepState),
 		dramaEnrichTried:  make(map[string]bool),
 	}
+	s.api.SetDeviceChangeHandler(func(device appapi.Device) {
+		accountID := account.CurrentAccountID()
+		if accountID == "" {
+			return
+		}
+		_ = account.BindDevice(accountID, device.DeviceID)
+		_ = account.SaveAccountFingerprint(accountID, appapi.DeviceProfileInputFromDevice(device))
+	})
+	return s
 }
 
 // API 暴露底层 App 客户端：正文缓存（chapters）要与网关共用同一个实例，
@@ -430,6 +455,35 @@ func (s *Service) detailAudioEdition(book map[string]any) string {
 	return found
 }
 
+// AudioOrigin 把听书与它的原小说正文互相关联。
+// 榜单里的有声书点开后要直接进原小说目录 + 全屏口播稿，需要这里先解析出正文 id。
+func (s *Service) AudioOrigin(bookID string) (any, error) {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return nil, errors.New("book_id 不能为空")
+	}
+	s.audioMu.Lock()
+	if e, ok := s.audioOriginCache[id]; ok && time.Since(e.at) < audioOriginTTL {
+		s.audioMu.Unlock()
+		return e.origin, nil
+	}
+	s.audioMu.Unlock()
+	origin, err := s.api.AudioOrigin(id)
+	if err != nil {
+		return nil, err
+	}
+	s.audioMu.Lock()
+	if s.audioOriginCache == nil {
+		s.audioOriginCache = make(map[string]audioOriginEntry)
+	}
+	if len(s.audioOriginCache) >= detailCacheMax {
+		s.audioOriginCache = make(map[string]audioOriginEntry)
+	}
+	s.audioOriginCache[id] = audioOriginEntry{origin: origin, at: time.Now()}
+	s.audioMu.Unlock()
+	return origin, nil
+}
+
 // pickAudioEdition 从搜索结果里挑同名同作者的有声版。有声版的 author 常带
 // 「（主播：…）」，所以作者只比第一作者，和 mergeAudioEditions 保持一致。
 func pickAudioEdition(book map[string]any, candidates []any) string {
@@ -567,7 +621,7 @@ func (s *Service) CloudShelf() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.enrichShelfComicCandidates(items, 50)
+	s.enrichShelfComicCandidates(items, 4)
 	books := make([]any, 0, len(items))
 	for _, it := range items {
 		item, ok := it.(map[string]any)
@@ -591,16 +645,34 @@ func (s *Service) CloudShelf() (any, error) {
 // 视频书架是短剧收藏的唯一正确来源；旧版本把 series_id 当普通书加进小说书架，
 // 这些污染条目会以视频流地址显示成正文，因此同 ID 的小说条目一律先剔除。
 func (s *Service) mergedCloudShelf() ([]any, error) {
-	v, err := account.GetCloudShelf()
-	if err != nil {
-		return nil, err
+	type novelResult struct {
+		items []any
+		err   error
 	}
-	items, _ := v.([]any)
-	videos, verr := s.videoShelfItems()
-	if verr != nil {
-		log.Printf("短剧书架拉取失败，仅返回小说书架: %v", verr)
+	type videoResult struct {
+		items []any
+		err   error
 	}
-	return mergeShelfItems(items, videos), nil
+	novels := make(chan novelResult, 1)
+	videos := make(chan videoResult, 1)
+	go func() {
+		v, err := account.GetCloudShelf()
+		items, _ := v.([]any)
+		novels <- novelResult{items: items, err: err}
+	}()
+	go func() {
+		items, err := s.videoShelfItems()
+		videos <- videoResult{items: items, err: err}
+	}()
+	novel := <-novels
+	video := <-videos
+	if novel.err != nil {
+		return nil, novel.err
+	}
+	if video.err != nil {
+		log.Printf("短剧书架拉取失败，仅返回小说书架: %v", video.err)
+	}
+	return mergeShelfItems(novel.items, video.items), nil
 }
 
 // mergeShelfItems 合并小说书架与视频书架。
@@ -1036,10 +1108,15 @@ func dramaPlayEpisodes(seriesID string, play map[string]any, fallbackTitle, fall
 }
 
 // DramaPlay 取一部短剧的分集列表和某一集的播放地址；videoID 为空时从第一集开始。
-func (s *Service) DramaPlay(seriesID, videoID string) (any, error) {
+// quality 是播放器当前清晰度，用于后台排队预热下一集；为空时按接口默认档预热。
+func (s *Service) DramaPlay(seriesID, videoID string, quality ...string) (any, error) {
 	seriesID = strings.TrimSpace(seriesID)
 	if seriesID == "" {
 		return nil, errors.New("series_id 不能为空")
+	}
+	q := ""
+	if len(quality) > 0 {
+		q = strings.TrimSpace(quality[0])
 	}
 	v, err := webapi.GetDramaPlay(s.api, seriesID, videoID, account.GetCookieHeader())
 	if err != nil {
@@ -1049,7 +1126,27 @@ func (s *Service) DramaPlay(seriesID, videoID string) (any, error) {
 	if m, ok := v.(map[string]any); ok {
 		// 播放详情是旧下载文件反查剧集的唯一入口：拿到完整分集表后一次写入映射。
 		s.rememberDramaEpisodes(dramaPlayEpisodes(seriesID, m, "", ""))
-		s.warmDrama(m)
+		if q == "" {
+			q = fcutil.StrOf(m["defaultResolution"])
+		}
+		// 官网回退的明文 H.264 直接 Range 代理秒开，不需要提前下载转码；
+		// 前端切集前的 dramaPlay 预取会自己把下一集地址取好。
+		if !fcutil.Truthy(m["direct"]) {
+			s.warmDrama(m, q)
+		}
+	}
+	return v, nil
+}
+
+// DramaResolutions 取某一集可切换的清晰度列表；本地有元数据不出网，缺了才补拉 App 多档信息。
+func (s *Service) DramaResolutions(videoID string) (any, error) {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return nil, errors.New("video_id 不能为空")
+	}
+	v, err := webapi.GetDramaResolutions(s.api, videoID, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取清晰度列表失败: %w", err)
 	}
 	return v, nil
 }
@@ -1125,15 +1222,14 @@ func (s *Service) DramaCommentFeed(targetID, kind string, count int, cursor stri
 	if count <= 0 || count > 100 {
 		count = 100
 	}
-	source, ctype, gtype, channel := 1, 2, 1, 34
+	// 剧评列表：App 实抓 server_channel=4（34 也能回但条数不同）；集评仍是 50。
+	source, ctype, gtype, channel := 1, 2, 1, 4
 	if kind == "ep" {
 		source, ctype, gtype, channel = 4, 4, 30, 50
 	}
-	raw, err := s.api.RawComments(id, source, ctype, gtype, channel, count, strings.TrimSpace(cursor), account.GetCookieHeader())
-	if err != nil {
-		return nil, fmt.Errorf("取短剧评论失败: %w", err)
-	}
-	return decodeRawJSON(raw), nil
+	return retryCommentFetch(func() (string, error) {
+		return s.api.RawComments(id, source, ctype, gtype, channel, count, strings.TrimSpace(cursor), account.GetCookieHeader())
+	}, "data_list", "comment_list", "comments", "list", "item_list")
 }
 
 // DramaProbe 轻量探活：这部短剧到底能不能打开。
@@ -1154,6 +1250,26 @@ func (s *Service) DramaProbe(seriesID string) (any, error) {
 	return v, nil
 }
 
+// DramaProbeBatch 批量探活改编剧，供目录页「其他改编」一次取全。
+func (s *Service) DramaProbeBatch(seriesIDs []string) (any, error) {
+	ids := make([]string, 0, len(seriesIDs))
+	for _, raw := range seriesIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || !dramavid.ValidID(id) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return map[string]any{}, nil
+	}
+	infos, err := webapi.DramaSeriesInfoBatch(s.api, ids, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("批量探活短剧失败: %w", err)
+	}
+	return infos, nil
+}
+
 // DramaReplyFeed 取某条短剧评论下的回复（楼中楼）。
 // comment_source 必须是 504（NovelItemReply），4 或 501 直接参数错误。
 func (s *Service) DramaReplyFeed(commentID, groupID string, count int, cursor string) (any, error) {
@@ -1168,11 +1284,9 @@ func (s *Service) DramaReplyFeed(commentID, groupID string, count int, cursor st
 	if count <= 0 {
 		count = 20
 	}
-	raw, err := s.api.RawReplies(cid, gid, 504, 4, 30, 50, count, strings.TrimSpace(cursor), account.GetCookieHeader())
-	if err != nil {
-		return nil, fmt.Errorf("取回复失败: %w", err)
-	}
-	return decodeRawJSON(raw), nil
+	return retryCommentFetch(func() (string, error) {
+		return s.api.RawReplies(cid, gid, 504, 4, 30, 50, count, strings.TrimSpace(cursor), account.GetCookieHeader())
+	}, "reply_list", "comment_list_info", "replies", "list", "item_list")
 }
 
 // DramaTimePoint 取剧集与原著章节的映射。
@@ -1274,6 +1388,55 @@ func decodeRawJSON(raw string) any {
 	return v
 }
 
+func commentPayloadHas(v any, keys ...string) bool {
+	switch t := v.(type) {
+	case map[string]any:
+		if len(t) == 0 {
+			return false
+		}
+		for _, key := range keys {
+			if _, ok := t[key]; ok {
+				return true
+			}
+		}
+		return false
+	case []any:
+		return true
+	default:
+		return false
+	}
+}
+
+// 短剧评论/回复上游偶尔连续返回 {}（没有 data_list / reply_list），
+// 这是瞬时空包而不是“没有评论”；在服务端重试几次，避免前端每次打开抽屉都空。
+func retryCommentFetch(fetch func() (string, error), readyKeys ...string) (any, error) {
+	const maxAttempts = 6
+	var last any
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*200) * time.Millisecond)
+		}
+		raw, err := fetch()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		decoded := decodeRawJSON(raw)
+		last = decoded
+		if commentPayloadHas(decoded, readyKeys...) {
+			return decoded, nil
+		}
+	}
+	if last != nil {
+		return last, nil
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("取评论失败: %w", lastErr)
+	}
+	return map[string]any{}, nil
+}
+
 // DramaCommentAdd 发短剧评论。kind: "series" 剧评 / "ep" 集评；score 为 10 分制（前端星级 ×2），
 // watchSeconds 是本次观看秒数（服务端用来校验「观看满 5 分钟」等规则）。
 func (s *Service) DramaCommentAdd(targetID, kind, seriesID, text string, score, watchSeconds int) (any, error) {
@@ -1367,39 +1530,87 @@ func (s *Service) DramaReplyAdd(groupID, rootID, toUserID, toReplyID, text strin
 	return v, nil
 }
 
-func (s *Service) warmDrama(play map[string]any) {
-	cur := fcutil.StrOf(play["videoId"])
-	if !dramavid.ValidID(cur) {
-		return
-	}
-	next := ""
-	if eps, ok := play["episodes"].([]any); ok {
-		idx := int(fcutil.Num(play["index"]))
-		for _, it := range eps {
-			ep, _ := it.(map[string]any)
-			if ep == nil || int(fcutil.Num(ep["index"])) != idx+1 {
-				continue
-			}
-			if !fcutil.Truthy(ep["needUnlock"]) {
-				next = fcutil.StrOf(ep["videoId"])
-			}
-			break
-		}
-	}
-	go func() {
-		s.warmDramaOne(cur)
-		if next != "" {
-			s.warmDramaOne(next)
-		}
-	}()
+type dramaWarmTask struct {
+	videoID string
+	quality string
 }
 
-func (s *Service) warmDramaOne(videoID string) {
-	if _, ok := s.CachedDramaVideo(videoID); ok {
+func (s *Service) warmDrama(play map[string]any, quality string) {
+	next := dramaNextVideoID(play)
+	if !dramavid.ValidID(next) {
 		return
 	}
-	if _, err := s.PrepareDramaVideo(videoID); err != nil {
-		log.Printf("短剧预热 %s 失败：%v", videoID, err)
+	s.queueDramaWarm(next, quality)
+}
+
+func (s *Service) queueDramaWarm(videoID, quality string) {
+	if !dramavid.ValidID(videoID) {
+		return
+	}
+	s.dramaWarmOnce.Do(func() {
+		s.dramaWarmQueue = make(chan dramaWarmTask, 8)
+		s.dramaWarmQueued = make(map[string]bool)
+		go func() {
+			for task := range s.dramaWarmQueue {
+				key := dramaWarmKey(task.videoID, task.quality)
+				s.warmDramaOne(task.videoID, task.quality)
+				s.dramaWarmMu.Lock()
+				delete(s.dramaWarmQueued, key)
+				s.dramaWarmMu.Unlock()
+			}
+		}()
+	})
+	key := dramaWarmKey(videoID, quality)
+	s.dramaWarmMu.Lock()
+	if s.dramaWarmQueued[key] {
+		s.dramaWarmMu.Unlock()
+		return
+	}
+	s.dramaWarmQueued[key] = true
+	s.dramaWarmMu.Unlock()
+	select {
+	case s.dramaWarmQueue <- dramaWarmTask{videoID: videoID, quality: quality}:
+	default:
+		s.dramaWarmMu.Lock()
+		delete(s.dramaWarmQueued, key)
+		s.dramaWarmMu.Unlock()
+		log.Printf("短剧预热队列已满，跳过 %s (%s)", videoID, quality)
+	}
+}
+
+func dramaWarmKey(videoID, quality string) string {
+	return strings.TrimSpace(videoID) + "|" + strings.TrimSpace(quality)
+}
+
+func dramaNextVideoID(play map[string]any) string {
+	idx, _ := play["index"].(int)
+	eps, _ := play["episodes"].([]any)
+	for _, it := range eps {
+		ep, _ := it.(map[string]any)
+		if ep == nil {
+			continue
+		}
+		epIdx, _ := ep["index"].(int)
+		if epIdx != idx+1 {
+			continue
+		}
+		if !fcutil.Truthy(ep["needUnlock"]) {
+			return fcutil.StrOf(ep["videoId"])
+		}
+		return ""
+	}
+	return ""
+}
+
+func (s *Service) warmDramaOne(videoID, quality string) {
+	if _, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
+		return
+	}
+	if src, err := webapi.GetDramaSource(s.api, videoID, quality, account.GetCookieHeader()); err == nil && src.Direct {
+		return
+	}
+	if _, err := s.PrepareDramaVideoQuality(videoID, quality); err != nil {
+		log.Printf("短剧预热 %s (%s) 失败：%v", videoID, quality, err)
 	}
 }
 
@@ -1410,13 +1621,20 @@ func dramaCacheDir() string {
 
 // CachedDramaVideo 报某一集是否已经转好。有成品就不用再取一次播放地址。
 func (s *Service) CachedDramaVideo(videoID string) (string, bool) {
-	videoID = strings.TrimSpace(videoID)
-	if !dramavid.ValidID(videoID) {
-		return "", false
-	}
+	return s.CachedDramaVideoQuality(videoID, "")
+}
+
+// dramaVariantID 把清晰度编进缓存键：默认档仍用原 video_id，其他档加后缀，
+// 这样同一集切清晰度不会互相覆盖，离线下载的默认文件也还能按原 id 找到。
+func dramaVariantID(videoID, quality string) string {
+	return webapi.DramaVariantID(videoID, quality)
+}
+
+// CachedDramaVideoQuality 按清晰度查成品。quality 为空时等同于默认 720p 档。
+func (s *Service) CachedDramaVideoQuality(videoID, quality string) (string, bool) {
 	// 离线下载的剧集不能按转码缓存的 72 小时规则删掉，否则断网后
 	// 第一次能播、过几天换集就找不到文件了。
-	return dramavid.LocalPath(dramaCacheDir(), videoID)
+	return webapi.CachedDramaVariantPath(dramaCacheDir(), videoID, quality)
 }
 
 // PrepareDramaVideo 确保某一集的 H.264 成品在本地，返回文件路径。
@@ -1426,51 +1644,193 @@ func (s *Service) PrepareDramaVideo(videoID string) (string, error) {
 }
 
 func (s *Service) PrepareDramaVideoWithProgress(videoID string, progress dramavid.ProgressFunc) (string, error) {
+	return s.PrepareDramaVideoQualityWithProgress(videoID, "", progress)
+}
+
+// PrepareDramaVideoQuality 按播放器选中的清晰度准备成品；quality 为空时用默认档。
+func (s *Service) PrepareDramaVideoQuality(videoID, quality string) (string, error) {
+	return s.PrepareDramaVideoQualityWithProgress(videoID, quality, nil)
+}
+
+// DramaSource 取一集的原始片源信息；/drama-stream 用它判断能否走明文 Range 透明代理。
+func (s *Service) DramaSource(videoID, quality string) (webapi.DramaSource, error) {
+	return webapi.GetDramaSource(s.api, videoID, quality, account.GetCookieHeader())
+}
+
+type dramaPrepState struct {
+	Stage   string
+	Percent int
+}
+
+type dramaPrepCall struct {
+	mu        sync.Mutex
+	done      chan struct{}
+	callbacks []dramavid.ProgressFunc
+	path      string
+	err       error
+}
+
+func newDramaPrepCall() *dramaPrepCall {
+	return &dramaPrepCall{done: make(chan struct{})}
+}
+
+func (c *dramaPrepCall) addProgress(fn dramavid.ProgressFunc) {
+	if fn == nil {
+		return
+	}
+	c.mu.Lock()
+	c.callbacks = append(c.callbacks, fn)
+	c.mu.Unlock()
+}
+
+func (c *dramaPrepCall) progress(stage string, percent int) {
+	c.mu.Lock()
+	callbacks := append([]dramavid.ProgressFunc(nil), c.callbacks...)
+	c.mu.Unlock()
+	for _, fn := range callbacks {
+		fn(stage, percent)
+	}
+}
+
+func (s *Service) setDramaPrep(key, stage string, percent int) {
+	if percent < 0 {
+		percent = 0
+	}
+	if percent > 100 {
+		percent = 100
+	}
+	s.dramaPrepMu.Lock()
+	if s.dramaPrep == nil {
+		s.dramaPrep = make(map[string]dramaPrepState)
+	}
+	s.dramaPrep[key] = dramaPrepState{Stage: stage, Percent: percent}
+	s.dramaPrepMu.Unlock()
+}
+
+// DramaProgress 返回某一集某一清晰度的准备/转码进度，供前端轮询展示。
+func (s *Service) DramaProgress(videoID, quality string) (any, error) {
+	videoID = strings.TrimSpace(videoID)
+	if !dramavid.ValidID(videoID) {
+		return nil, errors.New("video id 不合法")
+	}
+	quality = strings.TrimSpace(quality)
+	if p, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
+		if st, err := os.Stat(p); err == nil {
+			return map[string]any{
+				"videoId": videoID,
+				"quality": quality,
+				"stage":   "done",
+				"percent": 100,
+				"cached":  true,
+				"bytes":   st.Size(),
+			}, nil
+		}
+		return map[string]any{
+			"videoId": videoID,
+			"quality": quality,
+			"stage":   "done",
+			"percent": 100,
+			"cached":  true,
+		}, nil
+	}
+	key := dramaVariantID(videoID, quality)
+	s.dramaPrepMu.Lock()
+	st, ok := s.dramaPrep[key]
+	s.dramaPrepMu.Unlock()
+	if !ok {
+		st = dramaPrepState{Stage: "idle", Percent: 0}
+	}
+	return map[string]any{
+		"videoId": videoID,
+		"quality": quality,
+		"stage":   st.Stage,
+		"percent": st.Percent,
+	}, nil
+}
+
+func (s *Service) PrepareDramaVideoQualityWithProgress(videoID, quality string, progress dramavid.ProgressFunc) (string, error) {
 	videoID = strings.TrimSpace(videoID)
 	if videoID == "" {
 		return "", errors.New("video_id 不能为空")
 	}
-	if p, ok := s.CachedDramaVideo(videoID); ok {
+	key := dramaVariantID(videoID, quality)
+	if p, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
+		s.setDramaPrep(key, "done", 100)
 		if progress != nil {
 			progress("done", 100)
 		}
+		return p, nil
+	}
+
+	s.dramaPrepMu.Lock()
+	if s.dramaPrepCalls == nil {
+		s.dramaPrepCalls = make(map[string]*dramaPrepCall)
+	}
+	if call := s.dramaPrepCalls[key]; call != nil {
+		call.addProgress(progress)
+		s.dramaPrepMu.Unlock()
+		<-call.done
+		return call.path, call.err
+	}
+	call := newDramaPrepCall()
+	call.addProgress(progress)
+	s.dramaPrepCalls[key] = call
+	prev, hasPrev := s.dramaPrep[key]
+	s.dramaPrepMu.Unlock()
+	report := func(stage string, percent int) {
+		s.setDramaPrep(key, stage, percent)
+		call.progress(stage, percent)
+	}
+	if !hasPrev || prev.Stage == "error" {
+		report("queued", 0)
+	}
+	path, err := s.prepareDramaVideoQualityOnce(videoID, quality, key, report)
+	s.dramaPrepMu.Lock()
+	call.path = path
+	call.err = err
+	delete(s.dramaPrepCalls, key)
+	s.dramaPrepMu.Unlock()
+	close(call.done)
+	return path, err
+}
+
+func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, report dramavid.ProgressFunc) (string, error) {
+	if p, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
+		report("done", 100)
 		return p, nil
 	}
 	const maxAttempts = 3
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
-			if p, ok := s.CachedDramaVideo(videoID); ok {
-				if progress != nil {
-					progress("done", 100)
-				}
+			if p, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
+				report("done", 100)
 				return p, nil
 			}
 			log.Printf("短剧 %s：第 %d 次尝试失败（%v），重新取播放地址后重试", videoID, attempt-1, lastErr)
-			if progress != nil {
-				progress("downloading", 1)
-			}
+			report("downloading", 1)
 			time.Sleep(time.Duration(attempt-1) * 1500 * time.Millisecond)
 		}
-		src, err := webapi.GetDramaSource(s.api, videoID, account.GetCookieHeader())
+		src, err := webapi.GetDramaSource(s.api, videoID, quality, account.GetCookieHeader())
 		if err != nil {
 			lastErr = fmt.Errorf("取播放地址失败: %w", err)
 			continue
 		}
 		p, err := dramavid.PrepareWithProgress(dramaCacheDir(), dramavid.Source{
-			VideoID:  src.VideoID,
+			VideoID:  key,
 			SeriesID: offline.DramaSeriesID(videoID),
 			URL:      src.URL,
 			SpadeA:   src.SpadeA,
 			Codec:    src.Codec,
 			Duration: src.Duration,
-		}, log.Printf, progress)
+		}, log.Printf, report)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		return p, nil
 	}
+	report("error", 0)
 	return "", fmt.Errorf("短剧 %s 共尝试 %d 次仍失败: %w", videoID, maxAttempts, lastErr)
 }
 
@@ -1482,16 +1842,20 @@ type dramaDownloadState struct {
 	err     string
 }
 
-func (s *Service) cachedDramaFiles(videoIDs []string) []any {
+func (s *Service) cachedDramaFiles(videoIDs []string, quality ...string) []any {
 	out := make([]any, 0, len(videoIDs))
 	seen := make(map[string]bool, len(videoIDs))
+	q := ""
+	if len(quality) > 0 {
+		q = strings.TrimSpace(quality[0])
+	}
 	for _, raw := range videoIDs {
 		id := strings.TrimSpace(raw)
 		if id == "" || seen[id] {
 			continue
 		}
 		seen[id] = true
-		p, ok := s.CachedDramaVideo(id)
+		p, ok := s.CachedDramaVideoQuality(id, q)
 		if !ok {
 			continue
 		}
@@ -1551,8 +1915,8 @@ func (s *Service) dramaDownloadSnapshot(videoID string) map[string]any {
 }
 
 // CachedDramaVideos checks the real files before a batch download starts.
-func (s *Service) CachedDramaVideos(videoIDs []string) any {
-	return map[string]any{"items": s.cachedDramaFiles(videoIDs)}
+func (s *Service) CachedDramaVideos(videoIDs []string, quality ...string) any {
+	return map[string]any{"items": s.cachedDramaFiles(videoIDs, quality...)}
 }
 
 type shelfDrama struct {
@@ -2609,8 +2973,7 @@ func (s *Service) NarrationCues(abookID, itemID string) (any, error) {
 	out := make([]any, 0, len(cues))
 	for _, c := range cues {
 		out = append(out, map[string]any{
-			"para": c.Para, "startOffset": c.StartOff,
-			"endPara": c.EndPara, "endOffset": c.EndOff,
+			"para":  c.Para,
 			"start": c.Start, "end": c.End,
 		})
 	}

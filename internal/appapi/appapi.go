@@ -66,7 +66,34 @@ type Device struct {
 	DeviceBrand string `json:"device_brand"`
 	CdID        string `json:"cdid"`
 	OpenUDID    string `json:"openudid"`
+	OsVersion   string `json:"os_version,omitempty"`
+	OsAPI       int    `json:"os_api,omitempty"`
+	BuildID     string `json:"build_id,omitempty"`
+	Resolution  string `json:"resolution,omitempty"`
+	Dpi         string `json:"dpi,omitempty"`
+	Language    string `json:"language,omitempty"`
+	CpuAbi      string `json:"cpu_abi,omitempty"`
+	// PausedAt/PausedReason：被判为失效（接口连续空响应）后暂停使用，持久化在 device.json，
+	// 轮换/初始化会跳过；手动「使用」该设备时清空。
+	PausedAt     int64  `json:"paused_at,omitempty"`
+	PausedReason string `json:"paused_reason,omitempty"`
+	// v5 取流门的独立额度账本。取流空包只停这一条接口，不影响详情、推荐等其它请求。
+	V5Used           int    `json:"v5_used,omitempty"`
+	V5Total          int    `json:"v5_total,omitempty"`
+	V5PausedUntil    int64  `json:"v5_paused_until,omitempty"`
+	V5PausedReason   string `json:"v5_paused_reason,omitempty"`
+	V5DisabledAt     int64  `json:"v5_disabled_at,omitempty"`
+	V5LastSuccessAt  int64  `json:"v5_last_success_at,omitempty"`
+	V5LastEmptyAt    int64  `json:"v5_last_empty_at,omitempty"`
+	V5EmptyStreak    int    `json:"v5_empty_streak,omitempty"`
+	RegisteredAt     int64  `json:"registered_at,omitempty"`
+	ManualIdentity   bool   `json:"manual_identity,omitempty"`
+	ReplacedAt       int64  `json:"replaced_at,omitempty"`
+	PreviousDeviceID string `json:"previous_device_id,omitempty"`
+	ReplaceReason    string `json:"replace_reason,omitempty"`
 }
+
+func (d Device) paused() bool { return d.PausedAt > 0 }
 
 // Ready 就绪后的设备与正文密钥快照
 type Ready struct {
@@ -75,26 +102,35 @@ type Ready struct {
 }
 
 type appState struct {
-	device      *Device
-	key         []byte
-	keyVersion  any
-	devicesMade int
+	device     *Device
+	key        []byte
+	keyVersion any
 }
 
 // AppApi 番茄 APP 接口客户端（并发安全）
 type AppApi struct {
-	mu          sync.Mutex
-	st          appState
-	lastMu      sync.Mutex
-	lastRequest time.Time
-	recoverMu   sync.Mutex
-	lastRecover time.Time
-	narrationMu sync.Mutex
-	narration   map[string]narrationCatalog
+	mu               sync.Mutex
+	regenMu          sync.Mutex
+	st               appState
+	deviceBound      func(Device)
+	preferredProfile *deviceProfile
+	pendingReplace   bool
+	devicesMade      int
+	lastMu           sync.Mutex
+	lastRequest      time.Time
+	nextByDevice     map[string]time.Time
+	narrationMu      sync.Mutex
+	narration        map[string]narrationCatalog
 }
 
 // New 构造客户端
 func New() *AppApi { return &AppApi{} }
+
+func (a *AppApi) SetDeviceChangeHandler(handler func(Device)) {
+	a.mu.Lock()
+	a.deviceBound = handler
+	a.mu.Unlock()
+}
 
 // reBig 听书接口响应里超过 2^53 的裸数字先转成字符串再解析，免得前端丢精度；
 // 只认未转义的 "key": 形式，嵌在字符串里的 JSON（\"key\":）不动
@@ -121,27 +157,39 @@ func signHeaders(rawURL string, body []byte) [][2]string {
 	return out
 }
 
-// ready 确保设备与正文密钥可用（对应 appapi.rs ready）
+func (a *AppApi) readySnapshotLocked() (Ready, bool) {
+	if a.st.device == nil || len(a.st.key) == 0 || a.st.device.paused() {
+		return Ready{}, false
+	}
+	return Ready{
+		Device: *a.st.device,
+		Key:    append([]byte(nil), a.st.key...),
+	}, true
+}
+
+// ready 确保当前设备与正文密钥可用；没有设备或旧设备被标记暂停时自动注册一台。
 func (a *AppApi) ready() (Ready, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.st.device == nil || a.st.key == nil {
-		if a.st.device == nil && !loadCache(&a.st) {
-			d, err := registerDevice(&a.st)
-			if err != nil {
-				return Ready{}, err
-			}
-			a.st.device = &d
+	if !a.pendingReplace {
+		if ready, ok := a.readySnapshotLocked(); ok {
+			a.mu.Unlock()
+			return ready, nil
 		}
-		if a.st.key == nil {
-			if err := registerKey(&a.st); err != nil {
-				return Ready{}, err
-			}
-		}
-		saveCache(&a.st)
 	}
-	key := append([]byte(nil), a.st.key...)
-	return Ready{Device: *a.st.device, Key: key}, nil
+	expectedID := ""
+	if a.st.device != nil {
+		expectedID = a.st.device.DeviceID
+	}
+	a.mu.Unlock()
+	if err := a.replaceDevice(expectedID, false); err != nil {
+		return Ready{}, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ready, ok := a.readySnapshotLocked(); ok {
+		return ready, nil
+	}
+	return Ready{}, errors.New("设备初始化失败")
 }
 
 // Warm 启动时预热：提前注册设备和正文密钥，避免用户第一次读书时才等这两次请求
@@ -151,64 +199,158 @@ func (a *AppApi) Warm() {
 	}
 }
 
-// recoverDevice 空响应后的设备重生（对应 appapi.rs recover_device）
-func (a *AppApi) recoverDevice() error {
+func (a *AppApi) replaceDevice(expectedID string, force bool) error {
+	return a.replaceDeviceWithProfile(nil, expectedID, force)
+}
+
+func (a *AppApi) replaceDeviceWithProfile(override *deviceProfile, expectedID string, force bool) error {
+	a.regenMu.Lock()
+	defer a.regenMu.Unlock()
+	return a.replaceDeviceLocked(override, expectedID, force)
+}
+
+func (a *AppApi) replaceDeviceLocked(override *deviceProfile, expectedID string, force bool) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.st.devicesMade >= MAX_DEVICES {
-		return errors.New("APP 接口持续返回空响应，设备注册次数已达上限")
+	if a.st.device == nil {
+		loadCache(&a.st)
 	}
-	d, err := registerDevice(&a.st)
+	pendingSwitch := a.pendingReplace
+	if pendingSwitch {
+		force = true
+	}
+	if !force {
+		if _, ok := a.readySnapshotLocked(); ok {
+			if expectedID == "" || a.st.device.DeviceID != expectedID {
+				a.mu.Unlock()
+				return nil
+			}
+		}
+		if a.devicesMade >= MAX_DEVICES {
+			a.mu.Unlock()
+			return fmt.Errorf("自动注册设备已达本轮上限（%d 台），稍后再试", MAX_DEVICES)
+		}
+	}
+	profile := randomDeviceProfile()
+	prevID := ""
+	if a.st.device != nil {
+		prevID = a.st.device.DeviceID
+		profile = profileFromDevice(*a.st.device)
+	}
+	if a.preferredProfile != nil {
+		profile = *a.preferredProfile
+	}
+	if override != nil {
+		profile = *override
+	}
+	if force {
+		a.devicesMade = 0
+	}
+	a.mu.Unlock()
+
+	device, err := registerDeviceWithProfile(profile)
 	if err != nil {
-		return err
+		return fmt.Errorf("注册新设备失败: %w", err)
 	}
-	a.st.device = &d
-	a.st.key = nil
-	if err := registerKey(&a.st); err != nil {
-		return err
+	temp := appState{device: &device}
+	if err := registerKey(&temp); err != nil {
+		return fmt.Errorf("新设备注册成功但获取正文密钥失败: %w", err)
+	}
+	registeredAt := int64(nowMs() / 1000)
+	device.RegisteredAt = registeredAt
+	device.ManualIdentity = false
+	if prevID != "" {
+		device.PreviousDeviceID = prevID
+		device.ReplacedAt = registeredAt
+		if pendingSwitch {
+			device.ReplaceReason = "切换账号，按账号专属指纹重新注册"
+		} else if force {
+			device.ReplaceReason = "手动重新注册"
+		} else {
+			device.ReplaceReason = "接口空响应，自动更换"
+		}
+	}
+
+	a.mu.Lock()
+	a.st.device = &device
+	a.st.key = temp.key
+	a.st.keyVersion = temp.keyVersion
+	if pendingSwitch {
+		a.pendingReplace = false
+	}
+	if !force {
+		a.devicesMade++
 	}
 	saveCache(&a.st)
+	handler := a.deviceBound
+	a.mu.Unlock()
+	if handler != nil {
+		handler(device)
+	}
 	return nil
+}
+
+func (a *AppApi) RenewDevice() error {
+	return a.replaceDevice("", true)
+}
+
+func (a *AppApi) recoverDevice() error {
+	a.mu.Lock()
+	expectedID := ""
+	if a.st.device != nil {
+		expectedID = a.st.device.DeviceID
+	}
+	a.mu.Unlock()
+	return a.replaceDevice(expectedID, false)
 }
 
 // resetKey 密钥失效后重新注册密钥（对应 appapi.rs reset_key）
 func (a *AppApi) resetKey() error {
+	a.regenMu.Lock()
+	defer a.regenMu.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.st.key = nil
-	if err := registerKey(&a.st); err != nil {
+	if a.st.device == nil {
+		loadCache(&a.st)
+	}
+	if a.st.device == nil {
+		a.mu.Unlock()
+		return errors.New("尚未注册设备")
+	}
+	device := *a.st.device
+	a.mu.Unlock()
+	temp := appState{device: &device}
+	if err := registerKey(&temp); err != nil {
 		return err
 	}
+	a.mu.Lock()
+	if a.st.device != nil && a.st.device.DeviceID == device.DeviceID {
+		a.st.key = temp.key
+		a.st.keyVersion = temp.keyVersion
+	}
 	saveCache(&a.st)
+	a.mu.Unlock()
 	return nil
 }
 
-// throttle 两次请求之间至少隔 INTERVAL（对应 appapi.rs throttle）
-func (a *AppApi) throttle() {
-	a.lastMu.Lock()
-	var wait time.Duration
-	if !a.lastRequest.IsZero() {
-		if d := INTERVAL - time.Since(a.lastRequest); d > 0 {
-			wait = d
-		}
+// throttle 同一台设备两次请求之间至少隔 INTERVAL；不同设备可以并行，互不排队。
+func (a *AppApi) throttle(deviceID string) {
+	if INTERVAL <= 0 {
+		return
 	}
+	a.lastMu.Lock()
+	now := time.Now()
+	at := now
+	if a.nextByDevice == nil {
+		a.nextByDevice = make(map[string]time.Time)
+	}
+	if next := a.nextByDevice[deviceID]; next.After(at) {
+		at = next
+	}
+	a.nextByDevice[deviceID] = at.Add(INTERVAL)
+	a.lastRequest = at
 	a.lastMu.Unlock()
-	if wait > 0 {
+	if wait := time.Until(at); wait > 0 {
 		time.Sleep(wait)
 	}
-}
-
-// signedGet 带签名的 GET（对应 appapi.rs signed_get）
-// signedGet 签名 GET。注意：这里**不能**附带 Cookie——实测带上登录态会让正文
-// 返回按账号密钥加密的内容，解密失败报「正文密钥失效」。原 Rust 实现同样只在
-// 评论接口显式传 Cookie，其余路径一律不带。
-func (a *AppApi) signedGet(rawURL string, timeout uint64) (*fcutil.Resp, error) {
-	return fcutil.Get(rawURL).
-		Headers(signHeaders(rawURL, nil)).
-		Header("User-Agent", APP_UA).
-		Header("Accept", "*/*").
-		Timeout(timeout).
-		Send()
 }
 
 // fetchOne takes one chapter and decrypts it (matches upstream fetch_one).
@@ -216,7 +358,7 @@ func (a *AppApi) signedGet(rawURL string, timeout uint64) (*fcutil.Resp, error) 
 // device problem (empty response / device invalidated), and (Some(Err), nil)
 // when the key no longer decrypts this chapter.
 func (a *AppApi) fetchOne(rd Ready, itemID, bookID string) (any, error) {
-	a.throttle()
+	a.throttle(rd.Device.DeviceID)
 	if bookID == "" {
 		bookID = "0"
 	}
@@ -384,18 +526,14 @@ func (a *AppApi) fetchChapterOne(itemID, bookID string) (any, error) {
 	if !errors.Is(err, errEmptyBody) && !errors.Is(err, errDeviceRejected) {
 		return got, err
 	}
-	time.Sleep(emptyRetryDelay)
-	if got, err = a.fetchOne(rd, itemID, bookID); err == nil {
-		return got, nil
-	}
-	if rerr := a.recoverDeviceThrottled(); rerr != nil && !errors.Is(rerr, errRecoverCooldown) {
+	if rerr := a.recoverDevice(); rerr != nil {
 		return nil, rerr
 	}
 	if rd, err = a.ready(); err != nil {
 		return nil, err
 	}
-	time.Sleep(emptyRetryDelay)
 	if got, err = a.fetchOne(rd, itemID, bookID); err == nil {
+		a.markSuccess()
 		return got, nil
 	}
 	return nil, err
@@ -414,46 +552,37 @@ func marshalBody(v any) []byte {
 func (a *AppApi) SearchBooks(query string) (any, error) {
 	v, err := a.searchBooksOnce(query)
 	if err == nil {
+		a.markSuccess()
 		return v, nil
 	}
 	if strings.Contains(err.Error(), "空响应") {
-		time.Sleep(emptyRetryDelay)
-		if v, err2 := a.searchBooksOnce(query); err2 == nil {
-			return v, nil
+		if rerr := a.recoverDevice(); rerr != nil {
+			return nil, fmt.Errorf("注册新设备失败：%w", rerr)
 		}
-		if rerr := a.recoverDeviceThrottled(); rerr == nil {
-			return a.searchBooksOnce(query)
+		v, err = a.searchBooksOnce(query)
+		if err == nil {
+			a.markSuccess()
 		}
+		return v, err
 	}
 	return nil, err
 }
 
 func (a *AppApi) searchBooksOnce(query string) (any, error) {
-	rd, err := a.ready()
-	if err != nil {
-		return nil, err
-	}
-	u := fmt.Sprintf("%s/bookapi/search/page/v/?%s", APP_BASE, buildQuery(rd.Device, [][2]string{
+	text, err := a.cellChangeOnce("/bookapi/search/page/v/", [][2]string{
 		{"query", query},
 		{"offset", "0"},
 		{"count", "10"},
-	}))
-	res, err := a.signedGet(u, TIMEOUT)
+	}, "")
 	if err != nil {
+		if errors.Is(err, errEmptyBody) {
+			return nil, fmt.Errorf("搜索接口%w", errEmptyBody)
+		}
 		return nil, err
 	}
-	if res.Status != 200 {
-		return nil, fmt.Errorf("搜索接口返回 HTTP %d", res.Status)
-	}
-	if len(res.Body) == 0 {
-		return nil, fmt.Errorf("搜索接口%w", errEmptyBody)
-	}
-	payload, err := parseJSON(res.Body)
+	payload, err := parseJSON([]byte(text))
 	if err != nil {
 		return nil, err
-	}
-	if fcutil.Num(at(payload, "code")) != 0 {
-		return nil, fmt.Errorf("搜索接口错误：%s", fcutil.StrOf(at(payload, "message")))
 	}
 	books := []any{}
 	for _, cell := range arrAt(payload, "data") {
@@ -542,14 +671,7 @@ func (a *AppApi) CellChange(path string, extra [][2]string, cookie string) (stri
 // 之后这个进程就再也恢复不了，用户只能重启客户端。
 // 现在先原地退避重试同一台设备（限流几秒就散），仍然空才换设备，
 // 换完再退避一次；两次换设备之间还有冷却，避免一轮突发把配额吃干净。
-var (
-	emptyRetryDelay = 2 * time.Second
-	emptyFinalDelay = 5 * time.Second
-	recoverCooldown = 20 * time.Second
-)
-
-// withEmptyRecovery 给任意「可能返回空响应」的通道套上恢复流程。
-// 非空响应错误原样返回，不改语义。
+// withEmptyRecovery 空响应时直接注册一台新设备并重试一次。
 func (a *AppApi) withEmptyRecovery(fn func() (string, error)) (string, error) {
 	body, err := fn()
 	if err == nil {
@@ -559,76 +681,62 @@ func (a *AppApi) withEmptyRecovery(fn func() (string, error)) (string, error) {
 	if !errors.Is(err, errEmptyBody) {
 		return body, err
 	}
-	// ① 限流的可能性最大：同一台设备歇一下再来，不浪费设备配额
-	time.Sleep(emptyRetryDelay)
-	if body, err = fn(); err == nil {
-		a.markSuccess()
-		return body, nil
-	} else if !errors.Is(err, errEmptyBody) {
-		return body, err
+	if rerr := a.recoverDevice(); rerr != nil {
+		return "", fmt.Errorf("APP 接口返回空响应，自动注册新设备失败: %w", rerr)
 	}
-	// ② 还是空，才认为是设备被作废；换设备有冷却，防止突发请求把三台全换掉
-	if rerr := a.recoverDeviceThrottled(); rerr == nil {
-		if body, err = fn(); err == nil {
-			a.markSuccess()
-			return body, nil
-		}
-	} else if errors.Is(rerr, errRecoverCooldown) {
-		// 刚换过设备，多半是服务端还在限流：等冷却结束再试一次同一台
-		time.Sleep(emptyFinalDelay)
-		if body, err = fn(); err == nil {
-			a.markSuccess()
-			return body, nil
-		}
-	}
-	time.Sleep(emptyFinalDelay)
 	if body, err = fn(); err == nil {
 		a.markSuccess()
 		return body, nil
 	}
-	return "", fmt.Errorf("APP 接口连续返回空响应（设备可能被作废，已自动重试）: %w", err)
+	return "", fmt.Errorf("APP 接口更换新设备后仍返回空响应: %w", err)
 }
 
-// errRecoverCooldown 冷却期内不再换设备
-var errRecoverCooldown = errors.New("设备刚换过，冷却中")
-
-// markSuccess 任何一次成功响应都说明当前设备是好的，把「连续换设备次数」清零。
-// MAX_DEVICES 是防失控循环的闸，不是终身配额：以前只加不减，
-// 进程跑久了碰上两次限流就换满 3 台，之后所有请求直接报「已达上限」，
-// 用户只能重启客户端。
 func (a *AppApi) markSuccess() {
 	a.mu.Lock()
-	if a.st.devicesMade != 0 {
-		a.st.devicesMade = 0
-	}
+	a.devicesMade = 0
 	a.mu.Unlock()
 }
 
-// recoverDeviceThrottled 带冷却的设备重生：一轮突发里只换一台
-func (a *AppApi) recoverDeviceThrottled() error {
-	a.recoverMu.Lock()
-	if !a.lastRecover.IsZero() {
-		gap := time.Since(a.lastRecover)
-		if gap < recoverCooldown {
-			a.recoverMu.Unlock()
-			return errRecoverCooldown
-		}
-	}
-	a.lastRecover = time.Now()
-	a.recoverMu.Unlock()
-	return a.recoverDevice()
-}
+// errEmptyBody HTTP 200 但 body 为空，可能是接口额度耗尽或瞬时限流。
+var errEmptyBody = errors.New("APP 接口返回空响应")
 
-// errEmptyBody 设备被作废时的特征错误（HTTP 200 + 空 body）
-var errEmptyBody = errors.New("APP 接口返回空响应（设备可能被作废）")
-
-// cellChangeOnce 发一次请求，不做恢复重试
+// cellChangeOnce 用新版 appsign 发一次请求，不做恢复重试。
 func (a *AppApi) cellChangeOnce(path string, extra [][2]string, cookie string) (string, error) {
 	rd, err := a.ready()
 	if err != nil {
 		return "", err
 	}
-	a.throttle()
+	a.throttle(rd.Device.DeviceID)
+	res, err := v2SendAsCookie(APP_BASE, path, &rd.Device, extra, nil, TIMEOUT, v2Default, cookie)
+	if err != nil {
+		return "", err
+	}
+	a.lastMu.Lock()
+	a.lastRequest = time.Now()
+	a.lastMu.Unlock()
+	if res.Status != 200 {
+		return "", fmt.Errorf("APP 接口返回 HTTP %d", res.Status)
+	}
+	if len(res.Body) == 0 {
+		return "", errEmptyBody
+	}
+	payload, err := parseJSON(res.Body)
+	if err != nil {
+		return "", err
+	}
+	if code := fcutil.Num(at(payload, "code")); code != 0 {
+		return "", fmt.Errorf("APP 接口错误 %v：%s", code, fcutil.StrOf(at(payload, "message")))
+	}
+	return string(res.Body), nil
+}
+
+// legacyCellChangeOnce 保留给只接受旧签名的 video_model 通道。
+func (a *AppApi) legacyCellChangeOnce(path string, extra [][2]string, cookie string) (string, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return "", err
+	}
+	a.throttle(rd.Device.DeviceID)
 	u := APP_BASE + path + "?" + buildQuery(rd.Device, extra)
 	req := fcutil.Get(u).
 		Headers(signHeaders(u, nil)).
@@ -676,11 +784,17 @@ func (a *AppApi) PostAPPBase(base, path string, extra [][2]string, body []byte, 
 
 // postAPPOnce 发一次 POST，不做空响应恢复
 func (a *AppApi) postAPPOnce(base, path string, extra [][2]string, body []byte, cookie string) (string, error) {
+	return a.postAPPOnceMode(base, path, extra, body, cookie, true)
+}
+
+func (a *AppApi) postAPPOnceMode(base, path string, extra [][2]string, body []byte, cookie string, useThrottle bool) (string, error) {
 	rd, err := a.ready()
 	if err != nil {
 		return "", err
 	}
-	a.throttle()
+	if useThrottle {
+		a.throttle(rd.Device.DeviceID)
+	}
 	u := strings.TrimRight(base, "/") + path + "?" + buildQuery(rd.Device, extra)
 	req := fcutil.Get(u).
 		Headers(signHeaders(u, body)).
@@ -730,7 +844,7 @@ func (a *AppApi) getAPPOnce(base, path string, extra [][2]string, cookie string)
 	if err != nil {
 		return "", err
 	}
-	a.throttle()
+	a.throttle(rd.Device.DeviceID)
 	u := strings.TrimRight(base, "/") + path + "?" + buildQuery(rd.Device, extra)
 	req := fcutil.Get(u).
 		Headers(signHeaders(u, nil)).
@@ -753,6 +867,10 @@ func (a *AppApi) getAPPOnce(base, path string, extra [][2]string, cookie string)
 	return string(res.Body), nil
 }
 
+// v2CommentVer 评论接口（fqnovel 域）2026-12 起必须走新版 appsign 签名；
+// 旧签名会返回 {"Code":110001,"Message":"未知异常"}（注意是大写 Code）。
+var v2CommentVer = v2Ver{Name: "7.3.9.32", Code: "73932"}
+
 func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie string) (any, error) {
 	rd, err := a.ready()
 	if err != nil {
@@ -761,23 +879,7 @@ func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie 
 	if write && cookie == "" {
 		return nil, errors.New("请先登录番茄账号")
 	}
-	u := fmt.Sprintf("%s%s?%s", host, path, buildQuery(rd.Device, [][2]string{{"compliance_status", "0"}}))
-	signBody := body
-	if !write {
-		signBody = nil
-	}
-	req := fcutil.Get(u).
-		Headers(signHeaders(u, signBody)).
-		Header("User-Agent", APP_UA).
-		Header("Accept", "*/*").
-		Timeout(15)
-	if cookie != "" {
-		req = req.Header("Cookie", cookie)
-	}
-	if body != nil {
-		req = req.Header("Content-Type", "application/json; charset=utf-8").Post(body)
-	}
-	res, err := req.Send()
+	res, err := v2SendAsCookie(host, path, &rd.Device, [][2]string{{"compliance_status", "0"}}, body, 15, v2CommentVer, cookie)
 	if err != nil {
 		return nil, err
 	}
@@ -789,12 +891,21 @@ func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie 
 		return nil, err
 	}
 	code := fcutil.Num(at(payload, "code"))
+	if code == 0 {
+		if upper := fcutil.Num(at(payload, "Code")); upper != 0 {
+			code = upper
+		}
+	}
+	msg := fcutil.StrOf(at(payload, "message"))
+	if msg == "" {
+		msg = fcutil.StrOf(at(payload, "Message"))
+	}
 	if code == 103006 {
 		return nil, errors.New("番茄登录已失效，请重新登录")
 	}
 	if code != 0 {
-		if fcutil.Truthy(at(payload, "message")) {
-			return nil, errors.New(fcutil.StrOf(at(payload, "message")))
+		if msg != "" {
+			return nil, errors.New(msg)
 		}
 		return nil, fmt.Errorf("评论接口错误 %s", fcutil.StrOf(at(payload, "code")))
 	}
@@ -991,6 +1102,7 @@ func (a *AppApi) audioCall(path string, extra [][2]string) (any, error) {
 		}
 		return nil, fmt.Errorf("听书接口错误 %s", fcutil.StrOf(at(payload, "code")))
 	}
+	a.markSuccess()
 	return payload, nil
 }
 

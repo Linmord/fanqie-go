@@ -51,3 +51,5 @@ func boolToInt(on bool) int32 {
 	}
 	return 0
 }
+
+func installWindowMaximizeHook(webview.WebView) {}

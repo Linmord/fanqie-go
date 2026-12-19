@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"fanqie-go/internal/fcutil"
@@ -135,6 +136,7 @@ func flattenComment(c any, isReply bool) any {
 			titles = append(titles, zt)
 		}
 	}
+	titleBadges := commentTitleBadges(tag)
 	serviceID := fcutil.Num(at(cm, "service_id"))
 	if serviceID == 0 {
 		// 短剧评论的 service_id 与 data_type 同源（2=剧评正文 / 3=纯评分 / 4=集评），
@@ -184,6 +186,16 @@ func flattenComment(c any, isReply bool) any {
 		"creatorId":        creatorID,
 		"isVip":            fcutil.Truthy(at(tag, "is_vip")),
 		"titles":           titles,
+		"titleBadges":      titleBadges,
+		"sticker":          commentSticker(tag),
+		"fanRankNum":       fcutil.NumJSON(fcutil.Num(at(tag, "fan_rank_num"))),
+		"fanRankTitle":     strings.TrimSpace(fcutil.StrOf(at(tag, "fan_ranklist_title"))),
+		"isOwner":          fcutil.Num(at(tag, "owner_type")) == 2,
+		"blueVip":          fcutil.Truthy(at(tag, "is_blue_vip")),
+		"officialCert":     fcutil.Truthy(at(tag, "is_official_cert")),
+		"cp":               fcutil.Truthy(at(tag, "is_cp")),
+		"authorReplied":    fcutil.Num(fcutil.Or(at(c, "author_reply_time"), at(c, "user_action", "author_reply_time"), at(c, "expand", "author_reply_time"))) > 0,
+		"pinned":           fcutil.Num(fcutil.Or(at(c, "stick_position"), at(c, "user_action", "stick_position"), at(c, "expand", "stick_position"))) > 0,
 		"diggCount":        fcutil.NumJSON(fcutil.Num(at(stat, "digg_count"))),
 		"replyCount":       fcutil.NumJSON(fcutil.Num(at(stat, "reply_count"))),
 		"authorLiked":      fcutil.Truthy(at(c, "user_action", "author")),
@@ -198,6 +210,105 @@ func flattenComment(c any, isReply bool) any {
 		// 榜单/段评顶层响应里的 expand.creator_id 是平台标注的本书作者用户 ID。
 		// 作者身份只认这个结构化字段，不用显示名或平台作家称号猜测。
 		out["isBookAuthor"] = creatorID == userID
+	}
+	return out
+}
+
+// parseJSONField 上游把 label/icon/intro 这类结构塞在 JSON 字符串里
+func parseJSONField(v any) any {
+	s := strings.TrimSpace(fcutil.StrOf(v))
+	if s == "" || (s[0] != '{' && s[0] != '[') {
+		return nil
+	}
+	parsed, err := fcutil.DecodeJSON([]byte(s))
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
+// commentTitleBadges 把 user_title_info 铺平：活动称号可以有多个，
+// 文字取 label.title_text（缺省回退 zh_title），图标取 icon.icon_default_url。
+func commentTitleBadges(tag any) []any {
+	out := []any{}
+	for _, t := range arrAt(tag, "user_title_info") {
+		label := parseJSONField(at(t, "label"))
+		icon := parseJSONField(at(t, "icon"))
+		text := strings.TrimSpace(fcutil.StrOf(at(label, "title_text")))
+		if text == "" {
+			text = strings.TrimSpace(fcutil.StrOf(at(t, "zh_title")))
+		}
+		iconURL := httpsOf(at(icon, "icon_default_url"))
+		if text == "" && iconURL == "" {
+			continue
+		}
+		enTitle := strings.TrimSpace(fcutil.StrOf(at(t, "en_title")))
+		vipLevel := ""
+		if fcutil.Truthy(at(t, "is_vip_title")) {
+			vipLevel = "vip"
+			for _, raw := range []string{enTitle, fcutil.StrOf(at(t, "zh_title"))} {
+				if strings.EqualFold(raw, "svip") {
+					vipLevel = "svip"
+				}
+			}
+		}
+		badge := map[string]any{
+			"text":     text,
+			"enTitle":  enTitle,
+			"isAuthor": fcutil.Truthy(at(t, "is_author_title")),
+			"isVip":    fcutil.Truthy(at(t, "is_vip_title")),
+		}
+		if vipLevel != "" {
+			badge["vipLevel"] = vipLevel
+		}
+		if iconURL != "" {
+			badge["icon"] = iconURL
+			if w := fcutil.Num(at(icon, "icon_width")); w > 0 {
+				badge["iconWidth"] = fcutil.NumJSON(w)
+			}
+			if h := fcutil.Num(at(icon, "icon_height")); h > 0 {
+				badge["iconHeight"] = fcutil.NumJSON(h)
+			}
+		}
+		if bg := strings.TrimSpace(fcutil.StrOf(at(label, "bg_default_color"))); bg != "" {
+			badge["bgColor"] = bg
+		}
+		if color := strings.TrimSpace(fcutil.StrOf(at(label, "title_default_color"))); color != "" {
+			badge["color"] = color
+		}
+		out = append(out, badge)
+	}
+	return out
+}
+
+// commentSticker 对应 App u17.a.d：is_worn 且未过期（-1 表示永久）
+func commentSticker(tag any) any {
+	us := at(tag, "sticker")
+	if !fcutil.Truthy(at(us, "is_worn")) {
+		return nil
+	}
+	expire := int64(fcutil.Num(at(us, "expire_time")))
+	if expire != -1 && expire*1000 <= time.Now().UnixMilli() {
+		return nil
+	}
+	s := at(us, "sticker")
+	name := strings.TrimSpace(fcutil.StrOf(at(s, "name")))
+	url := httpsOf(at(s, "url"))
+	if name == "" && url == "" {
+		return nil
+	}
+	out := map[string]any{"name": name}
+	if bg := strings.TrimSpace(fcutil.StrOf(at(s, "bg_color"))); bg != "" {
+		out["bgColor"] = bg
+	}
+	if small := httpsOf(at(s, "small_url")); small != "" {
+		out["smallUrl"] = small
+	}
+	if url != "" {
+		out["url"] = url
+	}
+	if id := fcutil.Num(at(s, "id")); id != 0 {
+		out["id"] = fcutil.NumJSON(id)
 	}
 	return out
 }

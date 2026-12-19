@@ -45,3 +45,5 @@ func nativeFullscreen(w webview.WebView) bool {
 	}
 	return bool(C.fqIsFull(unsafe.Pointer(ptr)))
 }
+
+func installWindowMaximizeHook(webview.WebView) {}
