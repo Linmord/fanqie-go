@@ -1,16 +1,16 @@
 # 番茄桌面 1.7.0 发布说明与审阅稿
 
-> 状态：发布候选版本已整理，等待最终审阅与合并发布  
+> 状态：`v1.7.0` 已正式发布，发布记录与验收结果已归档
 > 更新日期：2026-12-19  
-> 目标版本：`v1.7.0`  
+> 已发布版本：`v1.7.0`
 > 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`）
 
 ## 1. 基线与范围
 
-| 仓库 | 发布分支 | 基线 | 本版范围 |
+| 仓库 | 发布 PR | 基线 | 本版范围 / 合并提交 |
 | --- | --- | --- | --- |
-| `Linmord/fanqie-desktop`（前端） | `main` → `release/v1.7.0` | `5cdb8f6`（包含 `v1.6.0` 与 `version.json` 同步） | 52 个修改文件 + 25 个新增文件 |
-| `Linmord/fanqie-go`（网关 / 桌面壳） | `master` → `release/v1.7.0` | `0ba3643`（`v1.6.0`） | 32 个修改文件 + 27 个新增文件（含本文件） |
+| `Linmord/fanqie-desktop`（前端） | [#4](https://github.com/Linmord/fanqie-desktop/pull/4) `release/v1.7.0` → `main` | `5cdb8f6`（包含 `v1.6.0` 与 `version.json` 同步） | 77 个文件（+9951 / -1706），合并提交 `4869e21` |
+| `Linmord/fanqie-go`（网关 / 桌面壳） | [#4](https://github.com/Linmord/fanqie-go/pull/4) `release/v1.7.0` → `master` | `0ba3643`（`v1.6.0`） | 59 个文件（+7128 / -648，含本文件），合并提交 `c7d2b2a` |
 
 本版是 `v1.6.0` 之后累计多轮本地构建与手测后的正式整理版。除功能改动外，已清理不属于源码的探针输出（`audioalgo_*.json`、`probe_hit.json`、`cmd/rankprobe/`），并恢复 `cmd/fanqie-server/webdist/.gitkeep`。
 
@@ -85,25 +85,26 @@
 - 播放器分辨率菜单实测展示 5 档并可切换；设置清晰度不再导致缓存误报单路。
 - Headless Edge 真实链路：推荐 → 短剧 → 设置 → 返回短剧 → 返回推荐；推荐页为起点、深链回推荐、阅读器不叠加全局热区。
 - Headless Edge 视觉：开书翻页动画、阅读器热区层级、搜索 / 关于加载卡、主题强调色（mist 主题）。
-- 本机 Windows x64 真实接口与手测由爱月确认通过；macOS / Linux 由 CI 交叉编译，无真机验证。
+- 本机 Windows x64 真实接口与手测由爱月确认通过；macOS / Linux 由 CI 构建，无真机手测。
 
 ### PR / CI / Release
-- [ ] 创建前端版本 PR 并合并到 `Linmord/fanqie-desktop:main`
-- [ ] 创建网关版本 PR 并合并到 `Linmord/fanqie-go:master`
-- [ ] 两条 PR 的 GitHub Actions 检查通过
-- [ ] 打 tag `v1.7.0`，等待六平台构建与 Release 同步完成
-- [ ] 校验 Release 资产、`SHA256SUMS.txt`、`version.json` 与公开仓库文案
-- [ ] 发布完成后更新公开 README
+- [x] 创建前端版本 PR [#4](https://github.com/Linmord/fanqie-desktop/pull/4) 并合并到 `Linmord/fanqie-desktop:main`
+- [x] 创建网关版本 PR [#4](https://github.com/Linmord/fanqie-go/pull/4) 并合并到 `Linmord/fanqie-go:master`
+- [x] 两条 PR 的 GitHub Actions 检查通过
+- [x] 打 tag `v1.7.0`，等待六平台构建与 Release 同步完成（[run 50473159912](https://github.com/Linmord/fanqie-go/actions/runs/50473159912)）
+- [x] 校验 Release 资产、`SHA256SUMS.txt`、`version.json` 与公开仓库文案（两仓各 11 个资产，均正式发布）
+- [x] 发布完成后更新公开 README（[PR #5](https://github.com/Linmord/fanqie-desktop/pull/5)，合并提交 `c22db23`）
 
 ## 5. 已知限制与回滚
 
 - 短剧官网公开回退仅覆盖游客开放的集数；未开放集数依赖 App v5 多清晰度通道（设备空响应时自动换设备）。
 - 评论图片转码依赖 ffmpeg 外部组件；无 ffmpeg 时该代理无法转换 HEIC。
-- 跨平台桌面版由 CI 交叉编译，Windows x64 为本机验证平台；macOS / Linux 未经真机手测。
+- 跨平台桌面版由 CI 构建，Windows x64 为本机验证平台；macOS / Linux 未经真机手测。
 - 本版不做破坏性数据删除；回滚到 `v1.6.0` 时旧逻辑会忽略 `accounts.json`、清晰度侧车与新增 app-state 键，当前账号仍由 `account.json` 提供。
 
-## 6. 建议提交信息
+## 6. 实际发布信息
 
-- `fanqie-desktop`: `feat: 1.7.0 多账号设备身份与阅读/短剧体验升级`
-- `fanqie-go`: `feat: 1.7.0 账号设备隔离、榜单短剧与稳定性升级`
-- Release: `v1.7.0`
+- `fanqie-desktop` PR #4：`release: v1.7.0 多账号设备身份、榜单与短剧/阅读体验升级`
+- `fanqie-go` PR #4：`release: v1.7.0 账号设备隔离、榜单与短剧/阅读体验升级`
+- 公开 Release：https://github.com/Linmord/fanqie-desktop/releases/tag/v1.7.0
+- 网关 Release：https://github.com/Linmord/fanqie-go/releases/tag/v1.7.0
