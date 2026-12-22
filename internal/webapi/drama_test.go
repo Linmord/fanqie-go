@@ -2,8 +2,12 @@ package webapi
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
 )
 
@@ -122,6 +126,32 @@ func TestClassifyDrama(t *testing.T) {
 	}
 }
 
+func TestClassifyDramaFromInfo(t *testing.T) {
+	aiInfo := map[string]any{
+		"content_type":        json.Number("1004"),
+		"video_platform":      json.Number("3"),
+		"ai_usage_type":       json.Number("1"),
+		"video_category_type": "",
+	}
+	if got := classifyDramaFromInfo(nil, "series-ai", aiInfo); got != "AI剧" {
+		t.Fatalf("ai_usage_type 应归 AI剧，得到 %q", got)
+	}
+	comicInfo := map[string]any{
+		"content_type":   json.Number("1004"),
+		"video_platform": json.Number("3"),
+	}
+	if got := classifyDramaFromInfo(nil, "series-comic", comicInfo); got != "漫剧" {
+		t.Fatalf("无 AI 标记的 1004 应归漫剧，得到 %q", got)
+	}
+	bookInfo := map[string]any{
+		"content_type":   json.Number("1"),
+		"video_platform": json.Number("0"),
+	}
+	if got := classifyDramaFromInfo(nil, "series-book", bookInfo); got != "真人讲书" {
+		t.Fatalf("content_type=1+platform=0 应为真人讲书，得到 %q", got)
+	}
+}
+
 func TestNormalizeDramaBook(t *testing.T) {
 	book := normalizeDramaBook(map[string]any{
 		"book_id":         "7591086248853244990",
@@ -146,6 +176,48 @@ func TestNormalizeDramaBook(t *testing.T) {
 	}
 	if got := normalizeDramaBook(nil, "0"); got != nil {
 		t.Fatalf("没有原著时不应造数据：%#v", got)
+	}
+}
+
+func TestUpdateCachedDramaLike(t *testing.T) {
+	const seriesID = "test-like-series"
+	const videoID = "test-like-video"
+	storeDramaDetail(seriesID, dramaDetailEntry{
+		episodes: []any{map[string]any{
+			"videoId":     videoID,
+			"liked":       false,
+			"diggedCount": json.Number("10"),
+		}},
+		at: time.Now(),
+	})
+	t.Cleanup(func() {
+		dramaDetailMu.Lock()
+		delete(dramaDetails, seriesID)
+		dramaDetailMu.Unlock()
+	})
+
+	UpdateCachedDramaLike(videoID, true)
+	entry, ok := cachedDramaDetail(seriesID, time.Now())
+	if !ok {
+		t.Fatal("详情缓存丢失")
+	}
+	episode := entry.episodes[0].(map[string]any)
+	if episode["liked"] != true || fcutil.Num(episode["diggedCount"]) != 11 {
+		t.Fatalf("点赞同步不对：%#v", episode)
+	}
+
+	UpdateCachedDramaLike(videoID, true)
+	entry, _ = cachedDramaDetail(seriesID, time.Now())
+	episode = entry.episodes[0].(map[string]any)
+	if fcutil.Num(episode["diggedCount"]) != 11 {
+		t.Fatalf("重复同步不应重复加一：%#v", episode)
+	}
+
+	UpdateCachedDramaLike(videoID, false)
+	entry, _ = cachedDramaDetail(seriesID, time.Now())
+	episode = entry.episodes[0].(map[string]any)
+	if episode["liked"] != false || fcutil.Num(episode["diggedCount"]) != 10 {
+		t.Fatalf("取消点赞同步不对：%#v", episode)
 	}
 }
 
@@ -253,6 +325,64 @@ func TestSelectDramaResolutionDoesNotSilentlyDowngrade(t *testing.T) {
 	}
 }
 
+func TestDramaPlayableVariantKeepsVVC(t *testing.T) {
+	mixed := dramaURL{resolutions: []dramaResolution{
+		{label: "360p", width: 640, height: 360, codec: "bytevc2", url: "https://example.test/360.mp4"},
+		{label: "720p", width: 1280, height: 720, codec: "bytevc2", url: "https://example.test/720.mp4"},
+		{label: "1080p", width: 1920, height: 1080, codec: "bytevc1", url: "https://example.test/1080.mp4"},
+	}}
+	got, err := dramaPlayableVariant(mixed, "360p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.quality != "360p" || got.codec != "bytevc2" || got.url != "https://example.test/360.mp4" {
+		t.Fatalf("显式选 VVC 档应原样保留: %+v", got)
+	}
+	got, err = dramaPlayableVariant(mixed, "")
+	if err != nil || got.quality != "1080p" || got.codec != "bytevc1" {
+		t.Fatalf("自动档应取最高 1080p: %+v err=%v", got, err)
+	}
+	allVVC := dramaURL{resolutions: []dramaResolution{
+		{label: "360p", height: 360, codec: "bytevc2", url: "https://example.test/360.mp4"},
+		{label: "720p", height: 720, codec: "bytevc2", url: "https://example.test/720.mp4"},
+	}}
+	got, err = dramaPlayableVariant(allVVC, "")
+	if err != nil || got.quality != "720p" || got.codec != "bytevc2" {
+		t.Fatalf("全是 VVC 时自动档应取最高 720p: %+v err=%v", got, err)
+	}
+
+	unknown := dramaURL{resolutions: []dramaResolution{
+		{label: "360p", height: 360, codec: "unknown", url: "https://example.test/bad.mp4"},
+		{label: "480p", height: 480, codec: "bytevc1", url: "https://example.test/480.mp4"},
+		{label: "1080p", height: 1080, codec: "bytevc1", url: "https://example.test/1080.mp4"},
+	}}
+	got, err = dramaPlayableVariant(unknown, "360p")
+	if err != nil || got.quality != "480p" {
+		t.Fatalf("未知编码应按高度回退到 480p: %+v err=%v", got, err)
+	}
+	if _, err := dramaPlayableVariant(dramaURL{resolutions: []dramaResolution{
+		{label: "360p", height: 360, codec: "unknown"},
+	}}, "360p"); err == nil {
+		t.Fatal("没有可识别编码时应明确报错")
+	}
+}
+
+func TestDramaCachedVariantKeysKeepsVVCQuality(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	videoID := "7696102177311312958"
+	writeDramaQualityMeta(videoID, []dramaResolution{
+		{label: "360p", height: 360, codec: "bytevc2"},
+		{label: "720p", height: 720, codec: "bytevc2"},
+		{label: "1080p", height: 1080, codec: "bytevc1"},
+	})
+	if got, want := dramaCachedVariantKeys(videoID, "360p"), []string{videoID + "_360p"}; !equalStrings(got, want) {
+		t.Fatalf("VVC 360p 缓存候选 = %v, want %v", got, want)
+	}
+	if got, want := dramaCachedVariantKeys(videoID, ""), []string{videoID + "_1080p", videoID + "_720p", videoID + "_360p", videoID}; !equalStrings(got, want) {
+		t.Fatalf("自动档缓存候选 = %v, want %v", got, want)
+	}
+}
+
 func TestDramaCachedVariantKeys(t *testing.T) {
 	fcutil.SetRoot(t.TempDir())
 	videoID := "7600000000000000123"
@@ -287,6 +417,105 @@ func TestDramaCachedVariantKeys(t *testing.T) {
 	}
 	if got, want := dramaCachedVariantKeys(legacyVideo, "1080p"), []string{legacyVideo + "_1080p"}; !equalStrings(got, want) {
 		t.Fatalf("legacy 1080p candidates = %v, want %v", got, want)
+	}
+}
+
+func TestCachedDramaVariantPathsBatch(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	origPath, origVariant := dramaLocalPath, dramaLocalPathVariant
+	t.Cleanup(func() {
+		dramaLocalPath = origPath
+		dramaLocalPathVariant = origVariant
+	})
+
+	dir := filepath.Join(fcutil.DataDir(), "drama")
+	first := "7600000000000001001"
+	second := "7600000000000001002"
+	missing := "7600000000000001003"
+	explicit := "7600000000000001004"
+	variantOnly := "7600000000000001005"
+	writeDramaQualityMeta(first, []dramaResolution{
+		{label: "1080p", height: 1080},
+		{label: "720p", height: 720},
+	})
+
+	available := map[string]string{
+		first + "_720p":       dir + string(filepath.Separator) + "series" + string(filepath.Separator) + first + "_720p.mp4",
+		second:                dir + string(filepath.Separator) + "series" + string(filepath.Separator) + second + ".mp4",
+		explicit:              dir + string(filepath.Separator) + "series" + string(filepath.Separator) + explicit + ".mp4",
+		variantOnly + "_540p": dir + string(filepath.Separator) + "series" + string(filepath.Separator) + variantOnly + "_540p.mp4",
+	}
+	dramaLocalPath = func(_ string, key string) (string, bool) {
+		if key == variantOnly+"_540p" {
+			return "", false
+		}
+		path, ok := available[key]
+		return path, ok
+	}
+	dramaLocalPathVariant = func(_ string, videoID string) (string, bool) {
+		if videoID == variantOnly {
+			return available[variantOnly+"_540p"], true
+		}
+		return "", false
+	}
+
+	got := CachedDramaVariantPaths(
+		dir,
+		[]string{first, second, missing, explicit, variantOnly},
+		"",
+	)
+	if got[first] != available[first+"_720p"] {
+		t.Fatalf("first = %q", got[first])
+	}
+	if got[second] != available[second] {
+		t.Fatalf("second = %q", got[second])
+	}
+	if _, ok := got[missing]; ok {
+		t.Fatal("missing 不应返回")
+	}
+	if got[explicit] != available[explicit] {
+		t.Fatalf("explicit = %q", got[explicit])
+	}
+	if got[variantOnly] != available[variantOnly+"_540p"] {
+		t.Fatalf("variantOnly = %q", got[variantOnly])
+	}
+
+	got720 := CachedDramaVariantPaths(dir, []string{first, explicit, variantOnly}, "720p")
+	if got720[first] != available[first+"_720p"] {
+		t.Fatalf("720p first = %q", got720[first])
+	}
+	if got720[explicit] != available[explicit] {
+		t.Fatalf("720p explicit legacy = %q", got720[explicit])
+	}
+	if _, ok := got720[variantOnly]; ok {
+		t.Fatal("显式档位不应走缺元数据的模糊兜底")
+	}
+}
+
+func TestCachedDramaH264PathFallsBackToVariant(t *testing.T) {
+	dir := t.TempDir()
+	videoID := "7600000000000002001"
+	seriesDir := filepath.Join(dir, "series-h264")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(seriesDir, videoID+"_540p.h264.mp4")
+	data := []byte{
+		0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0,
+		0, 0, 0, 8, 'm', 'o', 'o', 'v',
+		0, 0, 0, 8, 'm', 'd', 'a', 't',
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dramavid.InvalidateDirCache(dir)
+
+	got, ok := CachedDramaH264Path(dir, videoID, "")
+	if !ok || got != path {
+		t.Fatalf("CachedDramaH264Path = %q, %v; want %q", got, ok, path)
+	}
+	if _, ok := CachedDramaH264Path(dir, videoID, "720p"); ok {
+		t.Fatal("显式档位在缺元数据时不应模糊命中其他清晰度")
 	}
 }
 

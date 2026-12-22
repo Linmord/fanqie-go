@@ -28,8 +28,15 @@ type ComicImage struct {
 	MD5       string `json:"md5"`
 	URL       string `json:"url"`
 	OriginURL string `json:"originUrl,omitempty"`
-	Width     int64  `json:"width"`
-	Height    int64  `json:"height"`
+	// App 漫画阅读器有「原画 / 流畅(480p)」两档，接口把低清版本放在
+	// lowPicInfos 里；两边 md5 可能不同，所以低清单独保存，不能只改 URL 后缀。
+	LowMD5       string `json:"lowMd5,omitempty"`
+	LowURL       string `json:"lowUrl,omitempty"`
+	LowOriginURL string `json:"lowOriginUrl,omitempty"`
+	Width        int64  `json:"width"`
+	Height       int64  `json:"height"`
+	LowWidth     int64  `json:"lowWidth,omitempty"`
+	LowHeight    int64  `json:"lowHeight,omitempty"`
 	// EncryptKey 这张图所在章节的 AES-256-GCM 密钥（hex）。
 	// 番茄自有漫画（encrypt=true）从 CDN 拿到的是密文，必须用它解密；
 	// 媒体库漫画（XHTML 型）没有这个字段，图片本身就是明文。
@@ -38,6 +45,41 @@ type ComicImage struct {
 	// 加密章缺 EncryptKey 就等于取不回来，必须重拉正文补上密钥——
 	// 老版本落的缓存正是这种形态，以前被当成「可解析」，于是每张图都 502。
 	Encrypted bool `json:"encrypted,omitempty"`
+}
+
+// NormalizeComicQuality 把前端画质选项归一成 high / low。
+func NormalizeComicQuality(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "low", "480", "480p", "p480", "smooth", "flow", "流畅":
+		return "low"
+	default:
+		return "high"
+	}
+}
+
+// Variant 返回指定画质下应下载的图片信息。低清缺失时回退原画，
+// 老缓存没有 lowUrl 也能正常继续阅读。
+func (im ComicImage) Variant(quality string) (rawURL, originURL, md5 string, width, height int64) {
+	if NormalizeComicQuality(quality) == "low" && strings.TrimSpace(im.LowURL) != "" {
+		rawURL = im.LowURL
+		originURL = im.LowOriginURL
+		if originURL == "" {
+			originURL = im.OriginURL
+		}
+		md5 = im.LowMD5
+		if md5 == "" {
+			md5 = im.MD5
+		}
+		width, height = im.LowWidth, im.LowHeight
+		if width <= 0 {
+			width = im.Width
+		}
+		if height <= 0 {
+			height = im.Height
+		}
+		return
+	}
+	return im.URL, im.OriginURL, im.MD5, im.Width, im.Height
 }
 
 // 漫画模式（决定客户端允不允许左右翻页）
@@ -155,8 +197,8 @@ func comicImageFromTag(tag string) (ComicImage, bool) {
 
 // comicImagesFromJSON 解析 JSON 形态的漫画正文。
 //
-// 主路径是顶层 picInfos；另外兼容两种可能出现的包装（data.picInfos / data.imageList），
-// 真机数据里没见过，纯兜底。
+// 主路径是顶层 picInfos + lowPicInfos（App 的 EncryptImagePageData 就是按索引
+// 分别取这两组）；另外兼容 data.picInfos / data.imageList 等旧包装。
 func comicImagesFromJSON(text string) []ComicImage {
 	v, err := parseJSON([]byte(text))
 	if err != nil {
@@ -172,23 +214,45 @@ func comicImagesFromJSON(text string) []ComicImage {
 	if b, ok := at(v, "encrypt").(bool); ok && b {
 		encrypted = true
 	}
-	candidates := [][]any{
-		arrAt(v, "picInfos"),
-		arrAt(v, "data", "picInfos"),
-		arrAt(v, "data", "imageList"),
-		arrAt(v, "images"),
+	candidates := []struct {
+		high []any
+		low  []any
+	}{
+		{arrAt(v, "picInfos"), arrAt(v, "lowPicInfos")},
+		{arrAt(v, "data", "picInfos"), arrAt(v, "data", "lowPicInfos")},
+		{arrAt(v, "data", "imageList"), arrAt(v, "data", "lowImageList")},
+		{arrAt(v, "images"), arrAt(v, "lowImages")},
 	}
-	for _, arr := range candidates {
-		if len(arr) == 0 {
+	for _, pair := range candidates {
+		if len(pair.high) == 0 {
 			continue
 		}
-		out := make([]ComicImage, 0, len(arr))
-		for _, it := range arr {
+		out := make([]ComicImage, 0, len(pair.high))
+		for i, it := range pair.high {
 			u := fcutil.StrOf(fcutil.Or(at(it, "picUrl"), at(it, "url"), at(it, "src")))
 			img, ok := newComicImage(u, intOf(at(it, "width")), intOf(at(it, "height")), fcutil.StrOf(at(it, "md5")))
 			if ok {
 				img.EncryptKey = encKey
 				img.Encrypted = encrypted || strings.Contains(img.URL, "/tos-cn-i-")
+				if i < len(pair.low) {
+					lowRaw := fcutil.StrOf(fcutil.Or(
+						at(pair.low[i], "picUrl"),
+						at(pair.low[i], "url"),
+						at(pair.low[i], "src"),
+					))
+					if low, lowOK := newComicImage(
+						lowRaw,
+						intOf(at(pair.low[i], "width")),
+						intOf(at(pair.low[i], "height")),
+						fcutil.StrOf(at(pair.low[i], "md5")),
+					); lowOK {
+						img.LowMD5 = low.MD5
+						img.LowURL = low.URL
+						img.LowOriginURL = low.OriginURL
+						img.LowWidth = low.Width
+						img.LowHeight = low.Height
+					}
+				}
 				out = append(out, img)
 			}
 		}

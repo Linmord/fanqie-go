@@ -56,6 +56,28 @@ func existingOrPreferredImagePath(md5, ext string) string {
 	return preferred
 }
 
+// ImageCacheID 是一张图按画质落盘的逻辑 id。原画仍用 md5；流畅档如果
+// 本来就是另一张图（md5 不同）直接用低清 md5，只有当高低清共享 md5 时
+// 才加 _low 后缀，避免两档互相覆盖。
+func ImageCacheID(im appapi.ComicImage, quality string) string {
+	_, _, md5, _, _ := im.Variant(quality)
+	base := strings.ToLower(strings.TrimSpace(md5))
+	if base == "" {
+		base = strings.ToLower(strings.TrimSpace(im.MD5))
+	}
+	if !safeImageID(base) {
+		return ""
+	}
+	if appapi.NormalizeComicQuality(quality) != "low" || strings.TrimSpace(im.LowURL) == "" {
+		return base
+	}
+	high := strings.ToLower(strings.TrimSpace(im.MD5))
+	if high == "" || base != high {
+		return base
+	}
+	return base + "_low"
+}
+
 // ImageFile 单张图片的落盘路径；已有旧平铺文件时继续使用旧路径。
 func ImageFile(md5 string) string {
 	return existingOrPreferredImagePath(md5, ".img")
@@ -162,6 +184,20 @@ func SaveImageSource(md5 string, src ImageSource) error {
 	return os.WriteFile(p, b, 0o644)
 }
 
+// SaveImageSourceQuality 按画质把「怎么取这张图」记到对应缓存 id 的侧车里。
+func SaveImageSourceQuality(im appapi.ComicImage, quality string) error {
+	id := ImageCacheID(im, quality)
+	if id == "" {
+		return errors.New("图片 md5 无效")
+	}
+	rawURL, originURL, _, _, _ := im.Variant(quality)
+	return SaveImageSource(id, ImageSource{
+		URL:        rawURL,
+		OriginURL:  originURL,
+		EncryptKey: im.EncryptKey,
+	})
+}
+
 // LoadImageSource 读回取图信息
 func LoadImageSource(md5 string) (ImageSource, bool) {
 	p := SourceFile(md5)
@@ -217,6 +253,23 @@ func ImageResolvable(im appapi.ComicImage) bool {
 	return im.URL != "" || im.OriginURL != ""
 }
 
+// ImageResolvableQuality 判断指定画质这一页能不能取回来。
+func ImageResolvableQuality(im appapi.ComicImage, quality string) bool {
+	id := ImageCacheID(im, quality)
+	if id == "" {
+		return false
+	}
+	rawURL, originURL, _, _, _ := im.Variant(quality)
+	clone := im
+	clone.MD5 = id
+	clone.URL = rawURL
+	clone.OriginURL = originURL
+	clone.LowURL = ""
+	clone.LowMD5 = ""
+	clone.LowOriginURL = ""
+	return ImageResolvable(clone)
+}
+
 // imageClient 图片下载用的 HTTP 客户端（单张 30 秒够，图片最大也就几 MB）。
 //
 // 图片 CDN 不认桌面环境继承的本地代理：同一个签名地址直连是 200，经 SOCKS
@@ -235,11 +288,25 @@ var imageClient = func() *http.Client {
 // 番茄自有漫画的图片是 AES-256-GCM 密文（encrypt=true），img.EncryptKey 非空时
 // 这里直接解开，调用方拿到的永远是能直接显示的标准图片字节。
 func FetchImage(img appapi.ComicImage) ([]byte, error) {
-	var lastErr error
-	for _, u := range []string{img.URL, img.OriginURL} {
-		if u == "" {
+	return FetchImageVariant(img, "high")
+}
+
+// FetchImageVariant 按画质下载并解密图片。低清地址失败时仍会回退原图，
+// 优先保证页面能显示，而不是卡死在空白。
+func FetchImageVariant(img appapi.ComicImage, quality string) ([]byte, error) {
+	rawURL, originURL, _, _, _ := img.Variant(quality)
+	candidates := make([]string, 0, 4)
+	seen := map[string]bool{}
+	for _, u := range []string{rawURL, originURL, img.URL, img.OriginURL} {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] {
 			continue
 		}
+		seen[u] = true
+		candidates = append(candidates, u)
+	}
+	var lastErr error
+	for _, u := range candidates {
 		body, err := fetchOne(u)
 		if err != nil || len(body) == 0 {
 			if err != nil {
@@ -314,10 +381,17 @@ func ValidImageMD5(md5 string) bool {
 	return true
 }
 
+// ValidImageID 允许原画 md5 与同 md5 的 _low 派生缓存 id。
+func ValidImageID(id string) bool {
+	id = strings.TrimSpace(id)
+	id = strings.TrimSuffix(id, "_low")
+	return ValidImageMD5(id)
+}
+
 // ImagePathOf 供网关路由用：把 URL 里的 md5 段变成磁盘路径，非法返回空串。
 func ImagePathOf(md5 string) string {
 	m := strings.ToLower(strings.TrimSpace(md5))
-	if !ValidImageMD5(m) {
+	if !ValidImageID(m) {
 		return ""
 	}
 	return ImageFile(m)

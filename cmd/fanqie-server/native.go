@@ -7,7 +7,6 @@ package main
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +19,6 @@ import (
 	"fanqie-go/internal/account"
 	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/chapters"
-	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/fonts"
 	"fanqie-go/internal/netstate"
@@ -236,24 +234,17 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 
 	// chapterPayload 把缓存的章节转成前端要的形状，顺手把每张图的取图信息写到侧车。
 	// 在线读取和断网只读本地两条路都走它，免得两边各写一遍。
-	chapterPayload := func(d chapters.ChapterData) map[string]any {
+	chapterPayload := func(d chapters.ChapterData, comicQuality string, allowLocalFallback bool) map[string]any {
 		// 漫画图要先记下"怎么取回来"（地址 + 章级密钥），前端才能通过 /comic-img 拿到明文；
 		// 侧车写失败不影响阅读，只是那张图会退化成直接连 CDN。
 		for _, im := range d.Images {
-			if im.MD5 == "" || (im.URL == "" && im.OriginURL == "") {
-				continue
-			}
-			_ = chapters.SaveImageSource(im.MD5, chapters.ImageSource{
-				URL:        im.URL,
-				OriginURL:  im.OriginURL,
-				EncryptKey: im.EncryptKey,
-			})
+			_ = chapters.SaveImageSourceQuality(im, comicQuality)
 		}
 		return map[string]any{
 			"content": d.Content,
 			"fontCss": "",
 			"paraIdx": d.ParaIdx,
-			"images":  localImages(d.Images),
+			"images":  localImages(d.Images, comicQuality, allowLocalFallback),
 		}
 	}
 
@@ -267,12 +258,13 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if v, ok := p["force"].(bool); ok {
 			force = v
 		}
+		comicQuality := appapi.NormalizeComicQuality(pickS(p, "comicQuality", "comic_quality", "quality"))
 		// 断网时一次上游都不会发：正文这条路失败要干等 15~30 秒超时，最后
 		// 还是抛一句 dial 错误，前端只能把它翻成"网络连接失败"，用户根本不知道
 		// 是「这章没下到本地」。有缓存就给缓存，没有就明说。
 		if netstate.Offline() {
 			if d, ok := chapters.CachedData(itemID); ok && (d.Content != "" || len(d.Images) > 0) {
-				return chapterPayload(d), nil
+				return chapterPayload(d, comicQuality, true), nil
 			}
 			return nil, errors.New("这一章还没有缓存到本地，联网后再打开一次")
 		}
@@ -290,7 +282,7 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if err == nil {
 			// 老缓存缺 encrypt_key 的重拉已经在 chapters.GetChapter 里做了（ImagesResolvable 判据），
 			// 这里不再重复请求，否则每打开一次坏缓存章就多打一次网络。
-			return chapterPayload(d), nil
+			return chapterPayload(d, comicQuality, false), nil
 		} else {
 			netstate.Note(err)
 		}
@@ -299,7 +291,7 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			netstate.Note(err)
 			// 两条通道都失败时才看本地：走到这里说明要么没缓存，要么缓存被判坏了。
 			if d, ok := chapters.CachedData(itemID); ok && (d.Content != "" || len(d.Images) > 0) {
-				return chapterPayload(d), nil
+				return chapterPayload(d, comicQuality, true), nil
 			}
 			return nil, err
 		}
@@ -332,6 +324,12 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 	m["dramaResolutions"] = func(p map[string]any) (any, error) {
 		return svc.DramaResolutions(pickS(p, "videoId", "video_id"))
+	}
+	m["dramaRecommendations"] = func(p map[string]any) (any, error) {
+		return svc.DramaRecommendations(pickS(p, "seriesId", "series_id"))
+	}
+	m["dramaLike"] = func(p map[string]any) (any, error) {
+		return svc.DramaLike(pickS(p, "videoId", "video_id"), pickB(p, "like"))
 	}
 	// dramaComments(seriesId, count, channel, cursor) → 短剧评论列表
 	m["dramaComments"] = func(p map[string]any) (any, error) {
@@ -425,7 +423,7 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return svc.CachedDramaVideos(pickStrings(p, "videoIds", "video_ids"), pickS(p, "quality")), nil
 	}
 	m["dramaDownload"] = func(p map[string]any) (any, error) {
-		return svc.StartDramaDownload(pickS(p, "videoId", "video_id"), offline.DramaMeta{
+		return svc.StartDramaDownload(pickS(p, "videoId", "video_id"), pickS(p, "quality"), offline.DramaMeta{
 			SeriesID:     pickS(p, "seriesId", "series_id"),
 			Title:        pickS(p, "title"),
 			Cover:        pickS(p, "cover"),
@@ -434,7 +432,13 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		})
 	}
 	m["dramaDownloadStatus"] = func(p map[string]any) (any, error) {
-		return svc.DramaDownloadStatus(pickS(p, "videoId", "video_id"))
+		return svc.DramaDownloadStatus(pickS(p, "videoId", "video_id"), pickS(p, "quality"))
+	}
+	m["dramaDownloadStatuses"] = func(p map[string]any) (any, error) {
+		return svc.DramaDownloadStatuses(pickStrings(p, "videoIds", "video_ids"), pickS(p, "quality")), nil
+	}
+	m["dramaDownloadCancel"] = func(p map[string]any) (any, error) {
+		return svc.CancelDramaDownload(pickS(p, "videoId", "video_id"), pickS(p, "quality"))
 	}
 	m["ranking"] = func(p map[string]any) (any, error) {
 		rankID := pickS(p, "rankId", "rank_id")
@@ -792,10 +796,11 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		}
 		// from / to 是用户在正文页自己圈的范围，不传就是整本
 		opts := offline.Options{
-			From:        pickS(p, "from", "startChapterId", "start_chapter_id"),
-			To:          pickS(p, "to", "endChapterId", "end_chapter_id"),
-			Cover:       pickS(p, "cover"),
-			ComicLayout: pickS(p, "comicLayout", "comic_layout"),
+			From:         pickS(p, "from", "startChapterId", "start_chapter_id"),
+			To:           pickS(p, "to", "endChapterId", "end_chapter_id"),
+			Cover:        pickS(p, "cover"),
+			ComicLayout:  pickS(p, "comicLayout", "comic_layout"),
+			ComicQuality: pickS(p, "comicQuality", "comic_quality", "quality"),
 		}
 		it, err := offline.Start(svc.API(), bookID, title, ids, opts)
 		if err != nil {
@@ -885,23 +890,42 @@ func dramaSeriesIDList(p map[string]any) []string {
 //
 // 不管有没有下到本地，都会额外给一个 gateway 地址 /comic-img/<md5>：
 // 番茄自有漫画的图是密文，浏览器的 <img> 打不开，必须由后端取回解密再吐。
-func localImages(images []appapi.ComicImage) []any {
+func localImages(images []appapi.ComicImage, quality string, allowLocalFallback bool) []any {
+	q := appapi.NormalizeComicQuality(quality)
 	out := make([]any, 0, len(images))
 	for _, im := range images {
-		item := map[string]any{
-			"md5":       im.MD5,
-			"url":       im.URL,
-			"originUrl": im.OriginURL,
-			"width":     im.Width,
-			"height":    im.Height,
-			"local":     im.MD5 != "" && chapters.ImageLocal(im.MD5),
+		cacheID := chapters.ImageCacheID(im, q)
+		selectedQuality := q
+		local := cacheID != "" && chapters.ImageLocal(cacheID)
+		if !local && allowLocalFallback {
+			altQuality := "high"
+			if q == "low" {
+				altQuality = "low"
+			}
+			altID := chapters.ImageCacheID(im, altQuality)
+			if altID != "" && chapters.ImageLocal(altID) {
+				selectedQuality = altQuality
+				cacheID = altID
+				local = true
+			}
 		}
-		if im.MD5 != "" {
-			item["gateway"] = "/comic-img/" + im.MD5
+		rawURL, originURL, _, width, height := im.Variant(selectedQuality)
+		item := map[string]any{
+			"md5":         cacheID,
+			"originalMd5": im.MD5,
+			"url":         rawURL,
+			"originUrl":   originURL,
+			"width":       width,
+			"height":      height,
+			"quality":     selectedQuality,
+			"local":       local,
+		}
+		if cacheID != "" {
+			item["gateway"] = "/comic-img/" + cacheID
 			// encrypted 让前端知道这张图必须走网关（直连 CDN 只会拿到密文），
 			// ready=false 表示后端还缺密钥，需要重新打开本话补。
 			item["encrypted"] = im.Encrypted || im.EncryptKey != ""
-			item["ready"] = chapters.ImageResolvable(im)
+			item["ready"] = chapters.ImageResolvableQuality(im, selectedQuality)
 		}
 		out = append(out, item)
 	}
@@ -932,10 +956,12 @@ func offlineItem(it offline.Item) map[string]any {
 		"startedAt": it.StartedAt,
 		"updatedAt": it.UpdatedAt,
 		// 漫画书：comic 用来显示「漫」角标，images/imagesDone 显示图片下载进度
-		"comic":       it.Comic,
-		"comicLayout": it.ComicLayout,
-		"images":      it.Images,
-		"imagesDone":  it.ImagesDone,
+		"comic":        it.Comic,
+		"comicLayout":  it.ComicLayout,
+		"comicQuality": it.ComicQuality,
+		"images":       it.Images,
+		"imagesDone":   it.ImagesDone,
+		"cachedOnly":   it.CachedOnly,
 		// chapters / cached 给「已缓存 12 / 540 章」，小说和漫画都适用
 		"chapters": it.Chapters,
 		"cached":   it.Cached,
@@ -1342,52 +1368,6 @@ func copyFileStream(src, dst string) (int64, error) {
 		return n, err
 	}
 	return n, nil
-}
-
-// setFFmpegPath 设置外部组件（ffmpeg）路径，写入配置文件供下次启动使用。
-func (g *gateway) mSetFFmpeg(p map[string]any) (any, error) {
-	path := strings.TrimSpace(pickS(p, "path"))
-	if path == "" {
-		return nil, errors.New("缺少路径")
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, errors.New("路径不存在: " + path)
-	}
-	if info.IsDir() {
-		return nil, errors.New("路径不是文件: " + path)
-	}
-	if err := saveExternalConfig(map[string]string{"ffmpeg": path}); err != nil {
-		return nil, err
-	}
-	// dramavid.FindFFmpeg 有包级缓存；audiodrm 直接复用它，清一次两边都立即生效。
-	dramavid.ResetFFmpegCache()
-	return map[string]any{"ok": true}, nil
-}
-
-// saveExternalConfig 把外部组件路径写到固定配置目录下的 external.json。
-func saveExternalConfig(cfg map[string]string) error {
-	path := filepath.Join(fcutil.ConfigDir(), "external.json")
-	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o644)
-}
-
-// getExternalConfig 读取外部组件路径配置（ffmpeg / ffprobe）。
-func getExternalConfig() map[string]string {
-	path := filepath.Join(fcutil.ConfigDir(), "external.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return map[string]string{}
-	}
-	var m map[string]string
-	if json.Unmarshal(data, &m) != nil {
-		return map[string]string{}
-	}
-	return m
 }
 
 // ---- 短剧：弹幕 / 播放控制（gateway 侧新端点） ----

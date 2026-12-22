@@ -66,6 +66,45 @@ func TestBuildShelfItemWithoutDetail(t *testing.T) {
 	}
 }
 
+func TestBuildShelfItemChapterStatus(t *testing.T) {
+	item := map[string]any{
+		"book_name":                "章节状态测试",
+		"item_show_title":          "第 43 章 新章",
+		"real_chapter_order":       json.Number("43"),
+		"serial_count":             json.Number("120"),
+		"last_chapter_update_time": json.Number("1797690000"),
+	}
+	progress := map[string]any{
+		"book_id":        "8",
+		"item_id":        "4301",
+		"read_progress":  json.Number("3500"),
+		"read_timestamp": json.Number("1797000000"),
+	}
+	got := buildShelfItem("8", item, progress, 0)
+	if got["lastReadIndex"] != json.Number("42") {
+		t.Fatalf("lastReadIndex = %v", got["lastReadIndex"])
+	}
+	if got["chapterCount"] != json.Number("120") {
+		t.Fatalf("chapterCount = %v", got["chapterCount"])
+	}
+	if got["lastChapterAt"] != iso(1797690000000) {
+		t.Fatalf("lastChapterAt = %v", got["lastChapterAt"])
+	}
+
+	// 没有阅读进度时 item_id 传 0，详情会拿第 1 章填 real_chapter_order，不能当成已读。
+	unread := buildShelfItem("9", map[string]any{
+		"real_chapter_order":       json.Number("1"),
+		"serial_count":             json.Number("50"),
+		"last_chapter_update_time": json.Number("1797690000"),
+	}, nil, 1797690000000)
+	if unread["lastReadIndex"] != nil {
+		t.Fatalf("未读书不应带 lastReadIndex：%#v", unread)
+	}
+	if unread["chapterCount"] != json.Number("50") {
+		t.Fatalf("未读书仍应带总章数：%#v", unread)
+	}
+}
+
 // creation_status 为 "0" 是已完结（与 App 接口语义一致）。
 func TestBuildShelfItemFinished(t *testing.T) {
 	got := buildShelfItem("3", map[string]any{"creation_status": "0", "book_name": "十日终焉"}, nil, 0)

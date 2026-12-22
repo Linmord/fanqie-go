@@ -1,13 +1,11 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
 )
 
@@ -91,7 +89,6 @@ func TestSetDataDirMergesAndKeepsConfig(t *testing.T) {
 	writeSettingsTestFile(t, filepath.Join(oldRoot, "data", "drama", "ep.mp4"), "video")
 	writeSettingsTestFile(t, filepath.Join(oldRoot, "data", "bookshelf.json"), `{"old":1}`)
 	writeSettingsTestFile(t, filepath.Join(oldRoot, "data", "account.json"), `{"old-account":true}`)
-	writeSettingsTestFile(t, filepath.Join(oldRoot, "external.json"), `{"ffmpeg":"C:\\old.exe"}`)
 	writeSettingsTestFile(t, filepath.Join(oldRoot, "ws-token.txt"), "token")
 
 	// 新目录已有部分内容：冲突文件应被旧目录覆盖，额外文件保留。
@@ -156,13 +153,6 @@ func TestSetDataDirMergesAndKeepsConfig(t *testing.T) {
 	if got := readSettingsTestFile(t, filepath.Join(cfgDir, "account.json")); got != `{"new-account":true}` {
 		t.Fatalf("配置目录已有文件被覆盖: %q", got)
 	}
-	if got := readSettingsTestFile(t, filepath.Join(cfgDir, "external.json")); got != `{"ffmpeg":"C:\\old.exe"}` {
-		t.Fatalf("旧 external.json 未迁移: %q", got)
-	}
-	if got := readSettingsTestFile(t, filepath.Join(oldRoot, "external.json")); got != `{"ffmpeg":"C:\\old.exe"}` {
-		t.Fatalf("旧根 external.json 应保留（旧根不整体删除）: %q", got)
-	}
-
 	if got := fcutil.LoadDataDirChoice(); got != filepath.Clean(newRoot) {
 		t.Fatalf("数据目录选择未保存: %q", got)
 	}
@@ -230,48 +220,5 @@ func TestSetDataDirRefusesConfigInsideOldData(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cfgDir, "bookshelf.json")); !os.IsNotExist(err) {
 		t.Fatalf("拒绝迁移时不应写配置目录: %v", err)
-	}
-}
-
-func TestSetFFmpegInvalidatesCache(t *testing.T) {
-	root, cfgDir := isolateSettingsDirs(t)
-	t.Setenv("FANQIE_FFMPEG", "")
-	dramavid.ResetFFmpegCache()
-	t.Cleanup(dramavid.ResetFFmpegCache)
-
-	ffA := filepath.Join(t.TempDir(), "ffmpeg-a.exe")
-	ffB := filepath.Join(t.TempDir(), "ffmpeg-b.exe")
-	writeSettingsTestFile(t, ffA, "a")
-	writeSettingsTestFile(t, ffB, "b")
-
-	g := newGateway()
-	if _, err := g.mSetFFmpeg(map[string]any{"path": ffA}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := dramavid.FindFFmpeg(); err != nil || got != ffA {
-		t.Fatalf("FindFFmpeg() = %q, %v; want %q", got, err, ffA)
-	}
-
-	// 不手动 Reset：mSetFFmpeg 自己必须让新路径立即生效。
-	if _, err := g.mSetFFmpeg(map[string]any{"path": ffB}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := dramavid.FindFFmpeg(); err != nil || got != ffB {
-		t.Fatalf("切换后 FindFFmpeg() = %q, %v; want %q", got, err, ffB)
-	}
-
-	data, err := os.ReadFile(filepath.Join(cfgDir, "external.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cfg map[string]string
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	if cfg["ffmpeg"] != ffB {
-		t.Fatalf("external.json 内容不符: %v", cfg)
-	}
-	if _, err := os.Stat(filepath.Join(root, "external.json")); !os.IsNotExist(err) {
-		t.Fatalf("external.json 不应写到数据根: %v", err)
 	}
 }

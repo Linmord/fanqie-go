@@ -34,7 +34,6 @@ func TestMigrateLegacyConfig(t *testing.T) {
 	writeLegacyFile(t, filepath.Join(legacy, "data", "settings.json"), `{"fontSize":22}`)
 	writeLegacyFile(t, filepath.Join(legacy, "data", "account.json"), `{"old":true}`)
 	writeLegacyFile(t, filepath.Join(legacy, "data", "unrelated.txt"), "不要复制")
-	writeLegacyFile(t, filepath.Join(legacy, "external.json"), `{"ffmpeg":"C:\\ffmpeg.exe"}`)
 
 	// 新目录里已有的配置优先，旧文件不能覆盖。
 	writeLegacyFile(t, filepath.Join(cfgDir, "account.json"), `{"new":true}`)
@@ -49,9 +48,6 @@ func TestMigrateLegacyConfig(t *testing.T) {
 	if got := readTestFile(t, filepath.Join(cfgDir, "settings.json")); got != `{"fontSize":22}` {
 		t.Fatalf("settings.json 未迁移: %q", got)
 	}
-	if got := readTestFile(t, filepath.Join(cfgDir, "external.json")); got != `{"ffmpeg":"C:\\ffmpeg.exe"}` {
-		t.Fatalf("external.json 未迁移: %q", got)
-	}
 	if got := readTestFile(t, filepath.Join(cfgDir, "account.json")); got != `{"new":true}` {
 		t.Fatalf("已有配置被覆盖: %q", got)
 	}
@@ -65,10 +61,6 @@ func TestMigrateLegacyConfig(t *testing.T) {
 			t.Fatalf("旧配置 %s 不应被删除: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(legacy, "external.json")); err != nil {
-		t.Fatalf("旧 external.json 不应被删除: %v", err)
-	}
-
 	// 重复迁移同样不能覆盖。
 	writeLegacyFile(t, filepath.Join(legacy, "data", "bookshelf.json"), `[{"id":"newer-old"}]`)
 	if err := MigrateLegacyConfig(legacy); err != nil {

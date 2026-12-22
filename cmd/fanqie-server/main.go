@@ -144,7 +144,7 @@ func newGateway() *gateway {
 	for name, fn := range appStateHandlers() {
 		g.methods[name] = fn
 	}
-	// 设置页：数据目录 / 缓存占用 / 外部组件
+	// 设置页：数据目录 / 缓存占用
 	g.methods["appPaths"] = g.mGetAppPaths
 	g.methods["cacheStats"] = g.mCacheStats
 	g.methods["clearCache"] = g.mClearCache
@@ -152,8 +152,6 @@ func newGateway() *gateway {
 	g.methods["clearCacheEntries"] = g.mClearCacheEntries
 	g.methods["migrateCacheLayout"] = g.mMigrateCacheLayout
 	g.methods["setDataDir"] = g.mSetDataDir
-	g.methods["setFFmpeg"] = g.mSetFFmpeg
-	g.methods["getExternal"] = func(p map[string]any) (any, error) { return getExternalConfig(), nil }
 	g.methods["deviceRegistration"] = g.mDeviceRegistration
 	g.methods["renewDevice"] = g.mRenewDevice
 	g.methods["updateDeviceProfile"] = g.mUpdateDeviceProfile
@@ -276,10 +274,12 @@ func main() {
 	mux.HandleFunc("/audio-progress", g.handleAudioProgress())
 	mux.HandleFunc("/audio-cache/stats", g.handleAudioCacheStats())
 	mux.HandleFunc("/audio-cache/clear", g.handleAudioCacheClear(tk))
-	// 短剧：源是 HEVC + CENC 加密，浏览器播不了。这里现场解密转成 H.264 再喂 <video>，
-	// 转好的成品落在 <root>/data/drama 下，第二次起直接发文件（支持 Range）。
+	// 短剧：HEVC/H.264 的 CENC 源按 Range 纯 Go 解密直出，VVC 无损标准化后落本地；
+	// 成品落在 <root>/data/drama 下，第二次起直接发文件（支持 Range）。
 	mux.HandleFunc("/drama-stream/", g.handleDramaStream())
-	// 短剧准备进度：下载密文/ffmpeg 转码的实时百分比
+	mux.HandleFunc("/drama-source/", g.handleDramaSource())
+	mux.HandleFunc("/drama-cache/", g.handleDramaCacheUpload())
+	// 短剧准备进度：下载/处理成品的实时百分比
 	mux.HandleFunc("/drama-progress", g.handleDramaProgress())
 	// 离线封面：下载离线时顺手把封面落盘，断网时详情页 / 书架指到这里，
 	// 否则只会挂一个指向远程的白框。一本书一张，内容不会再变，长缓存。
@@ -304,7 +304,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           withCrossOriginIsolation(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -371,7 +371,7 @@ func migrateLegacyConfig(root string) {
 // 不再硬编码 image/jpeg——猜错会让浏览器解码失败，画面上就是一片空白。
 func serveOfflineImage(w http.ResponseWriter, r *http.Request) {
 	md5 := strings.TrimPrefix(r.URL.Path, "/offline-img/")
-	if !chapters.ValidImageMD5(md5) {
+	if !chapters.ValidImageID(md5) {
 		http.Error(w, "图片 id 不合法", http.StatusBadRequest)
 		return
 	}
@@ -424,7 +424,7 @@ func serveOfflineImage(w http.ResponseWriter, r *http.Request) {
 // 没有就用章节详情时记下的侧车（地址 + 章级密钥）回源、解密、落盘，再发。
 func serveComicImage(w http.ResponseWriter, r *http.Request) {
 	md5 := strings.TrimPrefix(r.URL.Path, "/comic-img/")
-	if !chapters.ValidImageMD5(md5) {
+	if !chapters.ValidImageID(md5) {
 		http.Error(w, "图片 id 不合法", http.StatusBadRequest)
 		return
 	}
@@ -623,7 +623,7 @@ var coalesceReadMethods = map[string]struct{}{
 	"dramaTimePoint": {}, "dramaProbe": {}, "dramaProbeBatch": {}, "dramaPlay": {}, "dramaCommentFeed": {}, "dramaReplyFeed": {},
 	"history": {}, "getCloudShelf": {}, "getBookshelf": {}, "getShelfGroups": {},
 	"getBookmarks": {}, "getSettings": {}, "appPaths": {}, "cacheStats": {}, "cacheResources": {},
-	"getExternal": {}, "checkUpdate": {}, "appVersion": {}, "devicePool": {},
+	"checkUpdate": {}, "appVersion": {}, "devicePool": {},
 }
 
 func (g *gateway) invoke(method string, params map[string]any, fn methodFunc) (any, error) {
@@ -701,6 +701,17 @@ func truthy(p map[string]any, k string) bool {
 		return s == "1" || s == "true" || s == "yes"
 	}
 	return false
+}
+
+// withCrossOriginIsolation 为页面和静态资源统一加上跨源隔离响应头，
+// 让浏览器开启 SharedArrayBuffer，供 bvc2 WASM 多线程转码使用。
+func withCrossOriginIsolation(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Embedder-Policy", "credentialless")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // spaHandler 托管前端文件（磁盘目录或编进二进制的产物都行），

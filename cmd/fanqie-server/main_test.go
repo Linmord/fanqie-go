@@ -353,7 +353,7 @@ func TestParamGuards(t *testing.T) {
 	}
 }
 
-// TestSettingsMethods 覆盖设置页相关方法：appPaths/cacheStats/clearCache/setDataDir/setFFmpeg/getExternal。
+// TestSettingsMethods 覆盖设置页相关方法：appPaths/cacheStats/clearCache/setDataDir。
 func TestSettingsMethods(t *testing.T) {
 	isolateSettingsDirs(t)
 	g := newGateway()
@@ -389,9 +389,4 @@ func TestSettingsMethods(t *testing.T) {
 		}
 	})
 
-	t.Run("setFFmpegMissingPath", func(t *testing.T) {
-		if _, err := g.mSetFFmpeg(map[string]any{}); err == nil {
-			t.Fatal("缺路径应报错")
-		}
-	})
 }

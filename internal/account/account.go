@@ -1029,7 +1029,8 @@ func iso(ms float64) string {
 }
 
 // GetCloudShelf 拉取云书架（按加入顺序），附带每本书的云端阅读进度。
-// 返回 [{ book, lastReadChapterId, lastReadChapterTitle, progress, addedAt, updatedAt }]
+// 返回 [{ book, lastReadChapterId, lastReadChapterTitle, lastReadIndex, chapterCount,
+// lastChapterAt, progress, addedAt, updatedAt }]
 func GetCloudShelf() (any, error) {
 	if err := ensureLogin(); err != nil {
 		return nil, err
@@ -1364,6 +1365,13 @@ func buildShelfItem(id string, item, progress any, addedMs float64) map[string]a
 	if itemID != "" {
 		lastTitle = fcutil.StrOf(at(item, "item_show_title"))
 	}
+	readOrder := fcutil.Num(at(item, "real_chapter_order"))
+	chapterCount := fcutil.Num(at(item, "serial_count"))
+	lastUpdateValue := fcutil.Num(at(item, "last_chapter_update_time"))
+	lastUpdateMs := lastUpdateValue * 1000
+	if lastUpdateValue > 1e12 {
+		lastUpdateMs = lastUpdateValue
+	}
 	desc := fcutil.StrOf(at(item, "abstract"))
 	if desc == "" {
 		desc = fcutil.StrOf(at(item, "book_abstract_v2"))
@@ -1415,7 +1423,7 @@ func buildShelfItem(id string, item, progress any, addedMs float64) map[string]a
 			}
 		}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"book":                 book,
 		"lastReadChapterId":    itemID,
 		"lastReadChapterTitle": lastTitle,
@@ -1423,6 +1431,17 @@ func buildShelfItem(id string, item, progress any, addedMs float64) map[string]a
 		"addedAt":              iso(addedMs),
 		"updatedAt":            iso(readMs),
 	}
+	// 没有进度时 multidetail 会拿第 1 章填 real_chapter_order，不能当成已经读到第 1 章。
+	if itemID != "" && readOrder >= 1 {
+		out["lastReadIndex"] = fcutil.NumJSON(readOrder - 1)
+	}
+	if chapterCount > 0 {
+		out["chapterCount"] = fcutil.NumJSON(chapterCount)
+	}
+	if lastUpdateMs > 0 {
+		out["lastChapterAt"] = iso(lastUpdateMs)
+	}
+	return out
 }
 
 func AddToCloudShelf(bookID string) error {

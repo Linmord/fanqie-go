@@ -510,6 +510,112 @@ func (a *AppApi) FetchChapters(itemIDs []string, bookID string, maxRounds int) (
 	return result, nil
 }
 
+// FetchChaptersProgress 以有限并发读取章节，并在每章落定时回调。
+// 每个并发槽保留独立的节流计时，失败章节最后回到统一恢复流程。
+func (a *AppApi) FetchChaptersProgress(
+	itemIDs []string,
+	bookID string,
+	concurrency int,
+	onEach func(itemID, xhtml string),
+) (map[string]string, error) {
+	ids := make([]string, 0, len(itemIDs))
+	seen := make(map[string]bool, len(itemIDs))
+	for _, raw := range itemIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	result := make(map[string]string, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	rd, err := a.ready()
+	if err != nil {
+		return result, err
+	}
+	if concurrency <= 0 {
+		concurrency = 4
+	}
+	if concurrency > 6 {
+		concurrency = 6
+	}
+	if concurrency > len(ids) {
+		concurrency = len(ids)
+	}
+
+	clones := make([]*AppApi, concurrency)
+	step := time.Duration(0)
+	if INTERVAL > 0 {
+		step = INTERVAL / time.Duration(concurrency)
+	}
+	start := time.Now()
+	for i := range clones {
+		device := rd.Device
+		clone := &AppApi{st: appState{device: &device, key: append([]byte(nil), rd.Key...)}}
+		if INTERVAL > 0 && i > 0 {
+			clone.nextByDevice = map[string]time.Time{
+				device.DeviceID: start.Add(time.Duration(i) * step),
+			}
+		}
+		clones[i] = clone
+	}
+
+	jobs := make(chan string)
+	var mu sync.Mutex
+	var callbackMu sync.Mutex
+	report := func(id, xhtml string) {
+		if onEach == nil {
+			return
+		}
+		callbackMu.Lock()
+		onEach(id, xhtml)
+		callbackMu.Unlock()
+	}
+	retry := make([]string, 0)
+	var wg sync.WaitGroup
+	for _, clone := range clones {
+		wg.Add(1)
+		go func(worker *AppApi) {
+			defer wg.Done()
+			for id := range jobs {
+				got, fetchErr := worker.fetchOne(rd, id, bookID)
+				xhtml, ok := got.(string)
+				if fetchErr != nil || !ok {
+					mu.Lock()
+					retry = append(retry, id)
+					mu.Unlock()
+					continue
+				}
+				mu.Lock()
+				result[id] = xhtml
+				mu.Unlock()
+				report(id, xhtml)
+			}
+		}(clone)
+	}
+	for _, id := range ids {
+		jobs <- id
+	}
+	close(jobs)
+	wg.Wait()
+
+	if len(retry) > 0 {
+		sort.Strings(retry)
+		more, retryErr := a.FetchChapters(retry, bookID, 2)
+		for id, xhtml := range more {
+			result[id] = xhtml
+			report(id, xhtml)
+		}
+		if retryErr != nil && len(result) == 0 {
+			return result, retryErr
+		}
+	}
+	return result, nil
+}
+
 // fetchChapterOne 取一章，空响应按「先退避、再换设备」恢复。
 // 以前这里一遇空响应就换设备、换不出东西就直接把错误抛给用户，
 // 结果一次限流就能把正文、短剧、漫画全带崩。

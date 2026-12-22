@@ -48,21 +48,25 @@ type Service struct {
 	detailCache map[string]detailEntry
 	// audioEditionCache 记录「正文版 → 有声版」的搜索结果。详情接口不返回
 	// 这层关系，只能按书名再搜一次；书架/历史一次补几十本详情时不能每次都搜。
-	audioMu            sync.Mutex
-	audioEditionCache  map[string]audioEditionEntry
-	audioOriginCache   map[string]audioOriginEntry
-	dramaDownloadMu    sync.Mutex
-	dramaDownloads     map[string]dramaDownloadState
-	dramaPrepMu        sync.Mutex
-	dramaPrep          map[string]dramaPrepState
-	dramaPrepCalls     map[string]*dramaPrepCall
-	dramaWarmOnce      sync.Once
-	dramaWarmQueue     chan dramaWarmTask
-	dramaWarmMu        sync.Mutex
-	dramaWarmQueued    map[string]bool
-	dramaEnrichMu      sync.Mutex
-	dramaEnrichTried   map[string]bool
-	dramaEnrichPending int
+	audioMu             sync.Mutex
+	audioEditionCache   map[string]audioEditionEntry
+	audioOriginCache    map[string]audioOriginEntry
+	dramaDownloadMu     sync.Mutex
+	dramaDownloads      map[string]dramaDownloadState
+	dramaQueueOnce      sync.Once
+	dramaRunSeq         uint64
+	dramaDownloadQueue  chan dramaDownloadQueueItem
+	dramaTranscodeQueue chan dramaDownloadQueueItem
+	dramaPrepMu         sync.Mutex
+	dramaPrep           map[string]dramaPrepState
+	dramaPrepCalls      map[string]*dramaPrepCall
+	dramaWarmOnce       sync.Once
+	dramaWarmQueue      chan dramaWarmTask
+	dramaWarmMu         sync.Mutex
+	dramaWarmQueued     map[string]bool
+	dramaEnrichMu       sync.Mutex
+	dramaEnrichTried    map[string]bool
+	dramaEnrichPending  int
 }
 
 type audioNarrationProvider interface {
@@ -110,13 +114,15 @@ type audioOriginEntry struct {
 // New 创建业务门面。
 func New() *Service {
 	s := &Service{
-		api:               appapi.New(),
-		detailCache:       make(map[string]detailEntry),
-		audioEditionCache: make(map[string]audioEditionEntry),
-		audioOriginCache:  make(map[string]audioOriginEntry),
-		dramaDownloads:    make(map[string]dramaDownloadState),
-		dramaPrep:         make(map[string]dramaPrepState),
-		dramaEnrichTried:  make(map[string]bool),
+		api:                 appapi.New(),
+		detailCache:         make(map[string]detailEntry),
+		audioEditionCache:   make(map[string]audioEditionEntry),
+		audioOriginCache:    make(map[string]audioOriginEntry),
+		dramaDownloads:      make(map[string]dramaDownloadState),
+		dramaDownloadQueue:  make(chan dramaDownloadQueueItem, 2048),
+		dramaTranscodeQueue: make(chan dramaDownloadQueueItem, 2048),
+		dramaPrep:           make(map[string]dramaPrepState),
+		dramaEnrichTried:    make(map[string]bool),
 	}
 	s.api.SetDeviceChangeHandler(func(device appapi.Device) {
 		accountID := account.CurrentAccountID()
@@ -1118,8 +1124,28 @@ func (s *Service) DramaPlay(seriesID, videoID string, quality ...string) (any, e
 	if len(quality) > 0 {
 		q = strings.TrimSpace(quality[0])
 	}
+	// 断网时优先走本地：manifest 里有分集表、磁盘上有成品就不必再等上游超时。
+	if netstate.Offline() {
+		if v, ok := s.offlineDramaPlay(seriesID, videoID, q); ok {
+			return v, nil
+		}
+		if strings.TrimSpace(videoID) != "" {
+			if _, ok := s.offlineDramaPlay(seriesID, "", q); ok {
+				return nil, errDramaEpisodeOfflineMissing
+			}
+		}
+	}
 	v, err := webapi.GetDramaPlay(s.api, seriesID, videoID, account.GetCookieHeader())
 	if err != nil {
+		netstate.Note(err)
+		if fallback, ok := s.offlineDramaPlay(seriesID, videoID, q); ok {
+			return fallback, nil
+		}
+		if strings.TrimSpace(videoID) != "" {
+			if _, ok := s.offlineDramaPlay(seriesID, "", q); ok {
+				return nil, errDramaEpisodeOfflineMissing
+			}
+		}
 		return nil, fmt.Errorf("取短剧失败: %w", err)
 	}
 	// 前端拿到地址马上就要播，先在后台把这一集转好，<video> 请求过来时多半已经命中成品。
@@ -1144,11 +1170,47 @@ func (s *Service) DramaResolutions(videoID string) (any, error) {
 	if videoID == "" {
 		return nil, errors.New("video_id 不能为空")
 	}
+	if netstate.Offline() {
+		if v, ok := s.offlineDramaResolutionsResult(videoID); ok {
+			return v, nil
+		}
+	}
 	v, err := webapi.GetDramaResolutions(s.api, videoID, account.GetCookieHeader())
 	if err != nil {
+		netstate.Note(err)
+		if fallback, ok := s.offlineDramaResolutionsResult(videoID); ok {
+			return fallback, nil
+		}
 		return nil, fmt.Errorf("取清晰度列表失败: %w", err)
 	}
 	return v, nil
+}
+
+// DramaRecommendations 取短剧详情页的「猜你喜欢」。
+func (s *Service) DramaRecommendations(seriesID string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, errors.New("series_id 不能为空")
+	}
+	v, err := webapi.GetDramaRecommendations(s.api, seriesID, account.GetCookieHeader())
+	if err != nil {
+		netstate.Note(err)
+		return nil, fmt.Errorf("取短剧推荐失败: %w", err)
+	}
+	return v, nil
+}
+
+// DramaLike 给当前短剧分集点赞或取消点赞。
+func (s *Service) DramaLike(videoID string, like bool) (any, error) {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return nil, errors.New("video_id 不能为空")
+	}
+	if err := s.api.DramaLike(videoID, like, account.GetCookieHeader()); err != nil {
+		return nil, fmt.Errorf("短剧点赞失败: %w", err)
+	}
+	webapi.UpdateCachedDramaLike(videoID, like)
+	return map[string]any{"videoId": videoID, "liked": like}, nil
 }
 
 // DramaDanmaku 取某一集的弹幕；startOffsetMS 是当前播放进度（毫秒），durationSec 是单集时长（秒）。
@@ -1816,8 +1878,12 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 			lastErr = fmt.Errorf("取播放地址失败: %w", err)
 			continue
 		}
+		actualQuality := strings.TrimSpace(src.Quality)
+		if actualQuality == "" {
+			actualQuality = quality
+		}
 		p, err := dramavid.PrepareWithProgress(dramaCacheDir(), dramavid.Source{
-			VideoID:  key,
+			VideoID:  dramaVariantID(videoID, actualQuality),
 			SeriesID: offline.DramaSeriesID(videoID),
 			URL:      src.URL,
 			SpadeA:   src.SpadeA,
@@ -1835,15 +1901,47 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 }
 
 type dramaDownloadState struct {
-	state   string
-	stage   string
-	percent int
-	bytes   int64
-	err     string
+	videoID         string
+	quality         string
+	actualQuality   string
+	runID           uint64
+	encPath         string
+	meta            offline.DramaMeta
+	src             webapi.DramaSource
+	state           string
+	stage           string
+	percent         int
+	bytes           int64
+	totalBytes      int64
+	downloadedBytes int64
+	err             string
+	cancel          bool
+	startedAt       int64
+	updatedAt       int64
+	endedAt         int64
+	lastAt          time.Time
+	lastBytes       int64
+	lastPercent     int
+	speedBps        float64
+	etaSec          float64
+	percentRate     float64
+}
+
+type dramaDownloadQueueItem struct {
+	key   string
+	runID uint64
+}
+
+func normalizeDramaQuality(quality string) string {
+	return strings.ToLower(strings.TrimSpace(quality))
+}
+
+func dramaDownloadKey(videoID, quality string) string {
+	return strings.TrimSpace(videoID) + "|" + normalizeDramaQuality(quality)
 }
 
 func (s *Service) cachedDramaFiles(videoIDs []string, quality ...string) []any {
-	out := make([]any, 0, len(videoIDs))
+	order := make([]string, 0, len(videoIDs))
 	seen := make(map[string]bool, len(videoIDs))
 	q := ""
 	if len(quality) > 0 {
@@ -1851,11 +1949,16 @@ func (s *Service) cachedDramaFiles(videoIDs []string, quality ...string) []any {
 	}
 	for _, raw := range videoIDs {
 		id := strings.TrimSpace(raw)
-		if id == "" || seen[id] {
+		if id == "" || seen[id] || !dramavid.ValidID(id) {
 			continue
 		}
 		seen[id] = true
-		p, ok := s.CachedDramaVideoQuality(id, q)
+		order = append(order, id)
+	}
+	found := webapi.CachedDramaVariantPaths(dramaCacheDir(), order, q)
+	out := make([]any, 0, len(found))
+	for _, id := range order {
+		p, ok := found[id]
 		if !ok {
 			continue
 		}
@@ -1872,44 +1975,69 @@ func (s *Service) cachedDramaFiles(videoIDs []string, quality ...string) []any {
 	return out
 }
 
-func (s *Service) dramaDownloadSnapshot(videoID string) map[string]any {
-	if p, ok := s.CachedDramaVideo(videoID); ok {
+func (s *Service) dramaDownloadSnapshot(videoID, quality string) map[string]any {
+	quality = normalizeDramaQuality(quality)
+	if p, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
 		var size int64
 		if st, err := os.Stat(p); err == nil {
 			size = st.Size()
 		}
 		return map[string]any{
-			"videoId": videoID,
-			"state":   "done",
-			"stage":   "done",
-			"percent": 100,
-			"cached":  true,
-			"bytes":   size,
+			"videoId":         videoID,
+			"quality":         quality,
+			"state":           "done",
+			"stage":           "done",
+			"percent":         100,
+			"cached":          true,
+			"bytes":           size,
+			"totalBytes":      size,
+			"downloadedBytes": size,
+			"speedBps":        0,
+			"etaSec":          0,
 		}
 	}
+	key := dramaDownloadKey(videoID, quality)
 	s.dramaDownloadMu.Lock()
-	st, ok := s.dramaDownloads[videoID]
+	st, ok := s.dramaDownloads[key]
 	s.dramaDownloadMu.Unlock()
 	if !ok {
 		return map[string]any{
-			"videoId": videoID,
-			"state":   "idle",
-			"stage":   "",
-			"percent": 0,
-			"cached":  false,
-			"bytes":   0,
+			"videoId":         videoID,
+			"quality":         quality,
+			"state":           "idle",
+			"stage":           "",
+			"percent":         0,
+			"cached":          false,
+			"bytes":           0,
+			"totalBytes":      0,
+			"downloadedBytes": 0,
+			"speedBps":        0,
+			"etaSec":          0,
 		}
 	}
 	out := map[string]any{
-		"videoId": videoID,
-		"state":   st.state,
-		"stage":   st.stage,
-		"percent": st.percent,
-		"cached":  false,
-		"bytes":   st.bytes,
+		"videoId":         videoID,
+		"quality":         quality,
+		"state":           st.state,
+		"stage":           st.stage,
+		"percent":         st.percent,
+		"cached":          false,
+		"bytes":           st.bytes,
+		"totalBytes":      st.totalBytes,
+		"downloadedBytes": st.downloadedBytes,
+		"speedBps":        st.speedBps,
+		"etaSec":          st.etaSec,
+		"startedAt":       st.startedAt,
+		"updatedAt":       st.updatedAt,
 	}
 	if st.err != "" {
 		out["error"] = st.err
+	}
+	if actual := strings.TrimSpace(st.actualQuality); actual != "" {
+		out["actualQuality"] = actual
+	}
+	if st.endedAt > 0 {
+		out["endedAt"] = st.endedAt
 	}
 	return out
 }
@@ -2052,83 +2180,467 @@ func (s *Service) enrichDramaEpisodes(dramas []shelfDrama) {
 	}
 }
 
-// StartDramaDownload starts one episode in the application data directory.
-// Repeated calls for the same episode share the in-flight job.
-func (s *Service) StartDramaDownload(videoID string, meta ...offline.DramaMeta) (any, error) {
+// StartDramaDownload 把一集加入短剧下载队列。下载与转码分两个队列：
+// 下载 worker 先把一批密文拉完，转码 worker 再串行产出 H.264 成品。
+// 重复调用同一集同一清晰度会复用现有任务。
+func (s *Service) StartDramaDownload(videoID, quality string, meta ...offline.DramaMeta) (any, error) {
 	videoID = strings.TrimSpace(videoID)
+	quality = normalizeDramaQuality(quality)
 	if !dramavid.ValidID(videoID) {
 		return nil, errors.New("video id 不合法")
 	}
 	if len(meta) > 0 {
 		s.rememberDramaEpisode(videoID, meta[0])
 	}
-	if _, ok := s.CachedDramaVideo(videoID); ok {
-		return s.dramaDownloadSnapshot(videoID), nil
+	s.dramaQueueOnce.Do(s.startDramaDownloadWorkers)
+	if _, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
+		return s.dramaDownloadSnapshot(videoID, quality), nil
 	}
+	key := dramaDownloadKey(videoID, quality)
+	now := time.Now().UnixMilli()
 	s.dramaDownloadMu.Lock()
-	if st, ok := s.dramaDownloads[videoID]; ok && st.state != "error" && st.state != "done" {
+	if st, ok := s.dramaDownloads[key]; ok && !st.cancel &&
+		(st.state == "queued" || st.state == "downloading" || st.state == "waiting_transcode" || st.state == "transcoding") {
 		s.dramaDownloadMu.Unlock()
-		return s.dramaDownloadSnapshot(videoID), nil
+		return s.dramaDownloadSnapshot(videoID, quality), nil
 	}
-	s.dramaDownloads[videoID] = dramaDownloadState{state: "queued", stage: "queued"}
+	s.dramaRunSeq++
+	runID := s.dramaRunSeq
+	st := dramaDownloadState{
+		videoID: videoID, quality: quality, runID: runID,
+		state: "queued", stage: "queued", startedAt: now, updatedAt: now,
+	}
+	if len(meta) > 0 {
+		st.meta = meta[0]
+	}
+	s.dramaDownloads[key] = st
+	s.dramaDownloadMu.Unlock()
+	s.dramaDownloadQueue <- dramaDownloadQueueItem{key: key, runID: runID}
+	return s.dramaDownloadSnapshot(videoID, quality), nil
+}
+
+func (s *Service) startDramaDownloadWorkers() {
+	for i := 0; i < 3; i++ {
+		go s.dramaDownloadWorker()
+	}
+	go s.dramaTranscodeWorker()
+}
+
+func (s *Service) dramaDownloadWorker() {
+	for item := range s.dramaDownloadQueue {
+		s.prepareDramaDownload(item.key, item.runID)
+	}
+}
+
+func (s *Service) dramaRunActive(key string, runID uint64) bool {
+	s.dramaDownloadMu.Lock()
+	defer s.dramaDownloadMu.Unlock()
+	st, ok := s.dramaDownloads[key]
+	return ok && st.runID == runID && !st.cancel
+}
+
+func (s *Service) prepareDramaDownload(key string, runID uint64) {
+	s.dramaDownloadMu.Lock()
+	st, ok := s.dramaDownloads[key]
+	if !ok || st.runID != runID || st.cancel || st.state != "queued" {
+		s.dramaDownloadMu.Unlock()
+		return
+	}
+	videoID, quality := st.videoID, st.quality
+	st.state = "downloading"
+	st.stage = "downloading"
+	st.percent = 1
+	st.updatedAt = time.Now().UnixMilli()
+	st.lastAt = time.Time{}
+	st.lastBytes = 0
+	st.lastPercent = 1
+	st.speedBps = 0
+	st.percentRate = 0
+	st.etaSec = 0
+	s.dramaDownloads[key] = st
 	s.dramaDownloadMu.Unlock()
 
-	go func() {
-		s.setDramaDownloadProgress(videoID, "downloading", "downloading", 1)
-		path, err := s.PrepareDramaVideoWithProgress(videoID, func(stage string, percent int) {
-			st := "downloading"
-			if stage == "transcoding" {
-				st = "transcoding"
+	srcFor := func(src webapi.DramaSource, actualQuality string) dramavid.Source {
+		if strings.TrimSpace(actualQuality) == "" {
+			actualQuality = quality
+		}
+		return dramavid.Source{
+			VideoID:  dramaVariantID(videoID, actualQuality),
+			SeriesID: offline.DramaSeriesID(videoID),
+			URL:      src.URL,
+			SpadeA:   src.SpadeA,
+			Codec:    src.Codec,
+			Duration: src.Duration,
+			Direct:   src.Direct,
+		}
+	}
+
+	var (
+		encPath string
+		src     webapi.DramaSource
+		lastErr error
+	)
+	for attempt := 1; attempt <= 3; attempt++ {
+		if !s.dramaRunActive(key, runID) {
+			return
+		}
+		if attempt > 1 {
+			time.Sleep(time.Duration(attempt-1) * 1500 * time.Millisecond)
+			if !s.dramaRunActive(key, runID) {
+				return
 			}
-			if stage == "done" {
-				st = "done"
-			}
-			s.setDramaDownloadProgress(videoID, st, stage, percent)
-		})
+		}
+		var err error
+		src, err = webapi.GetDramaSource(s.api, videoID, quality, account.GetCookieHeader())
 		if err != nil {
-			s.dramaDownloadMu.Lock()
-			s.dramaDownloads[videoID] = dramaDownloadState{
-				state: "error", stage: "error", err: err.Error(),
+			lastErr = fmt.Errorf("取播放地址失败: %w", err)
+			continue
+		}
+		actualQuality := strings.TrimSpace(src.Quality)
+		if actualQuality == "" {
+			actualQuality = quality
+		}
+		s.dramaDownloadMu.Lock()
+		if cur, ok := s.dramaDownloads[key]; ok && cur.runID == runID && !cur.cancel {
+			cur.src = src
+			cur.actualQuality = actualQuality
+			cur.updatedAt = time.Now().UnixMilli()
+			s.dramaDownloads[key] = cur
+		}
+		s.dramaDownloadMu.Unlock()
+		encPath, err = dramavid.DownloadEncryptedRun(
+			dramaCacheDir(),
+			srcFor(src, actualQuality),
+			runID,
+			log.Printf,
+			func(percent int, loaded, total int64) {
+				s.updateDramaDownload(key, runID, "downloading", "downloading", 1+percent*54/100, loaded, total)
+			},
+		)
+		if err == nil {
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		if encPath != "" {
+			_ = os.Remove(encPath)
+		}
+		if attempt < 3 {
+			webapi.ForgetDramaModel(videoID)
+		}
+	}
+	if lastErr != nil {
+		s.markDramaDownloadError(key, runID, lastErr)
+		return
+	}
+	if !s.dramaRunActive(key, runID) {
+		if encPath != "" {
+			_ = os.Remove(encPath)
+		}
+		return
+	}
+	var size int64
+	if info, err := os.Stat(encPath); err == nil {
+		size = info.Size()
+	}
+	if size <= 0 {
+		s.markDramaDownloadError(key, runID, errors.New("下载完成但片源文件为空"))
+		if encPath != "" {
+			_ = os.Remove(encPath)
+		}
+		return
+	}
+	s.updateDramaDownload(key, runID, "waiting_transcode", "waiting_transcode", 55, size, size)
+	s.dramaDownloadMu.Lock()
+	if cur, ok := s.dramaDownloads[key]; ok && cur.runID == runID && !cur.cancel {
+		cur.encPath = encPath
+		cur.downloadedBytes = size
+		cur.bytes = size
+		cur.totalBytes = size
+		cur.speedBps = 0
+		cur.percentRate = 0
+		cur.etaSec = 0
+		s.dramaDownloads[key] = cur
+	} else {
+		s.dramaDownloadMu.Unlock()
+		if encPath != "" {
+			_ = os.Remove(encPath)
+		}
+		return
+	}
+	s.dramaDownloadMu.Unlock()
+	s.dramaTranscodeQueue <- dramaDownloadQueueItem{key: key, runID: runID}
+}
+
+func (s *Service) dramaTranscodeWorker() {
+	for item := range s.dramaTranscodeQueue {
+		s.transcodeDramaDownload(item.key, item.runID)
+	}
+}
+
+func (s *Service) transcodeDramaDownload(key string, runID uint64) {
+	s.dramaDownloadMu.Lock()
+	st, ok := s.dramaDownloads[key]
+	if !ok || st.runID != runID {
+		s.dramaDownloadMu.Unlock()
+		return
+	}
+	if st.cancel {
+		s.dramaDownloadMu.Unlock()
+		s.cleanupDramaEncrypted(st)
+		return
+	}
+	if st.state != "waiting_transcode" {
+		s.dramaDownloadMu.Unlock()
+		return
+	}
+	st.state = "transcoding"
+	st.stage = "transcoding"
+	st.percent = 56
+	st.bytes = 0
+	st.updatedAt = time.Now().UnixMilli()
+	st.lastAt = time.Time{}
+	st.lastBytes = 0
+	st.lastPercent = 56
+	st.speedBps = 0
+	st.percentRate = 0
+	st.etaSec = 0
+	src := st.src
+	videoID, quality := st.videoID, st.actualQuality
+	if strings.TrimSpace(quality) == "" {
+		quality = st.quality
+	}
+	downloaded := st.downloadedBytes
+	encPath := st.encPath
+	s.dramaDownloads[key] = st
+	s.dramaDownloadMu.Unlock()
+
+	variantID := dramaVariantID(videoID, quality)
+	srcStruct := dramavid.Source{
+		VideoID:  variantID,
+		SeriesID: offline.DramaSeriesID(videoID),
+		URL:      src.URL,
+		SpadeA:   src.SpadeA,
+		Codec:    src.Codec,
+		Duration: src.Duration,
+		Direct:   src.Direct,
+	}
+	out, err := dramavid.TranscodeEncrypted(
+		dramaCacheDir(),
+		encPath,
+		srcStruct,
+		log.Printf,
+		func(pct int, outBytes, total int64) {
+			if total <= 0 {
+				total = downloaded
 			}
+			s.updateDramaDownload(key, runID, "transcoding", "transcoding", 56+pct*43/100, outBytes, total)
+		},
+	)
+	if err != nil {
+		s.dramaDownloadMu.Lock()
+		if cur, ok := s.dramaDownloads[key]; ok && (cur.cancel || cur.runID != runID) {
 			s.dramaDownloadMu.Unlock()
 			return
 		}
-		var size int64
-		if st, err := os.Stat(path); err == nil {
-			size = st.Size()
-		}
-		s.dramaDownloadMu.Lock()
-		s.dramaDownloads[videoID] = dramaDownloadState{
-			state: "done", stage: "done", percent: 100, bytes: size,
-		}
 		s.dramaDownloadMu.Unlock()
-	}()
-	return s.dramaDownloadSnapshot(videoID), nil
+		s.markDramaDownloadError(key, runID, err)
+		return
+	}
+	var size int64
+	if info, statErr := os.Stat(out); statErr == nil {
+		size = info.Size()
+	}
+	s.dramaDownloadMu.Lock()
+	if cur, ok := s.dramaDownloads[key]; ok && cur.runID == runID && !cur.cancel {
+		cur.state = "done"
+		cur.stage = "done"
+		cur.percent = 100
+		cur.bytes = size
+		cur.totalBytes = size
+		if size > cur.downloadedBytes {
+			cur.downloadedBytes = size
+		}
+		cur.speedBps = 0
+		cur.percentRate = 0
+		cur.etaSec = 0
+		cur.err = ""
+		cur.endedAt = time.Now().UnixMilli()
+		cur.updatedAt = cur.endedAt
+		s.dramaDownloads[key] = cur
+	}
+	s.dramaDownloadMu.Unlock()
 }
 
-func (s *Service) setDramaDownloadProgress(videoID, state, stage string, percent int) {
+func (s *Service) cleanupDramaEncrypted(st dramaDownloadState) {
+	if st.encPath != "" {
+		_ = os.Remove(st.encPath)
+		return
+	}
+	quality := st.actualQuality
+	if strings.TrimSpace(quality) == "" {
+		quality = st.quality
+	}
+	variantID := dramaVariantID(st.videoID, quality)
+	enc, _ := dramavid.EncryptedPath(dramaCacheDir(), dramavid.Source{
+		VideoID:  variantID,
+		SeriesID: offline.DramaSeriesID(st.videoID),
+	})
+	if enc != "" {
+		_ = os.Remove(enc)
+	}
+}
+
+func (s *Service) updateDramaDownload(key string, runID uint64, state, stage string, percent int, loaded, total int64) {
 	if percent < 0 {
 		percent = 0
 	}
 	if percent > 100 {
 		percent = 100
 	}
+	now := time.Now()
 	s.dramaDownloadMu.Lock()
-	st := s.dramaDownloads[videoID]
+	st, ok := s.dramaDownloads[key]
+	if !ok || st.runID != runID || st.cancel {
+		s.dramaDownloadMu.Unlock()
+		return
+	}
+	if st.stage != stage || st.state != state {
+		st.lastAt = now
+		st.lastBytes = loaded
+		st.lastPercent = percent
+		st.speedBps = 0
+		st.percentRate = 0
+		st.etaSec = 0
+	} else if !st.lastAt.IsZero() {
+		dt := now.Sub(st.lastAt).Seconds()
+		if dt >= 0.15 {
+			if loaded >= st.lastBytes {
+				delta := loaded - st.lastBytes
+				instBps := float64(delta) / dt
+				if st.speedBps > 0 {
+					st.speedBps = st.speedBps*0.65 + instBps*0.35
+				} else {
+					st.speedBps = instBps
+				}
+			} else {
+				st.speedBps = 0
+			}
+			if percent != st.lastPercent {
+				deltaPct := percent - st.lastPercent
+				if deltaPct > 0 {
+					instPct := float64(deltaPct) / dt
+					if st.percentRate > 0 {
+						st.percentRate = st.percentRate*0.65 + instPct*0.35
+					} else {
+						st.percentRate = instPct
+					}
+				}
+			}
+			if st.speedBps > 0 {
+				st.speedBps = float64(int64(st.speedBps))
+			}
+			st.lastAt = now
+			st.lastBytes = loaded
+			st.lastPercent = percent
+		}
+	} else {
+		st.lastAt = now
+		st.lastBytes = loaded
+		st.lastPercent = percent
+	}
 	st.state = state
 	st.stage = stage
 	st.percent = percent
 	st.err = ""
-	s.dramaDownloads[videoID] = st
+	st.bytes = loaded
+	if total > 0 {
+		st.totalBytes = total
+	} else if loaded > st.totalBytes {
+		st.totalBytes = loaded
+	}
+	if state == "downloading" || state == "waiting_transcode" {
+		if loaded > st.downloadedBytes {
+			st.downloadedBytes = loaded
+		}
+	}
+	if percent >= 100 {
+		st.etaSec = 0
+	} else if state == "downloading" && st.totalBytes > loaded && st.speedBps > 0 {
+		st.etaSec = float64(st.totalBytes-loaded) / st.speedBps
+	} else if st.percentRate > 0 {
+		st.etaSec = float64(100-percent) / st.percentRate
+	}
+	st.updatedAt = now.UnixMilli()
+	s.dramaDownloads[key] = st
 	s.dramaDownloadMu.Unlock()
 }
 
-func (s *Service) DramaDownloadStatus(videoID string) (any, error) {
+func (s *Service) markDramaDownloadError(key string, runID uint64, err error) {
+	s.dramaDownloadMu.Lock()
+	st, ok := s.dramaDownloads[key]
+	if ok && st.runID == runID && !st.cancel {
+		st.state = "error"
+		st.stage = "error"
+		st.err = err.Error()
+		st.speedBps = 0
+		st.percentRate = 0
+		st.etaSec = 0
+		st.endedAt = time.Now().UnixMilli()
+		st.updatedAt = st.endedAt
+		s.dramaDownloads[key] = st
+	}
+	s.dramaDownloadMu.Unlock()
+}
+
+func (s *Service) CancelDramaDownload(videoID, quality string) (any, error) {
+	videoID = strings.TrimSpace(videoID)
+	quality = normalizeDramaQuality(quality)
+	if !dramavid.ValidID(videoID) {
+		return nil, errors.New("video id 不合法")
+	}
+	key := dramaDownloadKey(videoID, quality)
+	s.dramaDownloadMu.Lock()
+	if st, ok := s.dramaDownloads[key]; ok {
+		st.cancel = true
+		if st.state != "done" {
+			st.state = "canceled"
+			st.stage = "canceled"
+			st.speedBps = 0
+			st.etaSec = 0
+			st.endedAt = time.Now().UnixMilli()
+			st.updatedAt = st.endedAt
+		}
+		s.dramaDownloads[key] = st
+	}
+	s.dramaDownloadMu.Unlock()
+	return s.dramaDownloadSnapshot(videoID, quality), nil
+}
+
+func (s *Service) DramaDownloadStatus(videoID string, quality ...string) (any, error) {
 	videoID = strings.TrimSpace(videoID)
 	if !dramavid.ValidID(videoID) {
 		return nil, errors.New("video id 不合法")
 	}
-	return s.dramaDownloadSnapshot(videoID), nil
+	q := ""
+	if len(quality) > 0 {
+		q = quality[0]
+	}
+	return s.dramaDownloadSnapshot(videoID, q), nil
+}
+
+func (s *Service) DramaDownloadStatuses(videoIDs []string, quality string) any {
+	out := make([]any, 0, len(videoIDs))
+	seen := make(map[string]bool, len(videoIDs))
+	for _, raw := range videoIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] || !dramavid.ValidID(id) {
+			continue
+		}
+		seen[id] = true
+		out = append(out, s.dramaDownloadSnapshot(id, quality))
+	}
+	return map[string]any{"items": out}
 }
 
 // Recommend 首页推荐。

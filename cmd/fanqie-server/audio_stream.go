@@ -2,9 +2,8 @@ package main
 
 // audio_stream.go 把听书音频转给前端。
 //
-// 成品由 audiodrm 产出：优先纯 Go（uTLS 下载 + AES-CTR 解密 + Ogg Opus 封装），
-// 失败才用 ffmpeg 兜底（拉流解密转 AAC）。Ogg 的 Content-Type 是 audio/ogg，
-// M4A 是 audio/mp4，按文件后缀给。
+// 成品由 audiodrm 纯 Go 产出（uTLS 下载 + AES-CTR 解密 + Ogg Opus/M4A 封装）。
+// Ogg 的 Content-Type 是 audio/ogg，M4A 是 audio/mp4，按文件后缀给。
 //
 // 成品落在 <数据目录>/audio/ 下，第二次起直接发文件（ServeContent 自带 Range）。
 

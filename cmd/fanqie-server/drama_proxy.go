@@ -31,7 +31,7 @@ var dramaProxyClient = &http.Client{
 const dramaProxyUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
 
 // proxyDramaStream 把明文 H.264 片源按浏览器发来的 Range 原样透传；返回 true 表示已接管响应。
-// 在拿到上游 2xx 之前失败会返回 false，让调用方落回原来的下载转码兜底。
+// 在拿到上游 2xx 之前失败会返回 false，让调用方落回本地解密成品兜底。
 func (g *gateway) proxyDramaStream(w http.ResponseWriter, r *http.Request, videoID, quality string, src webapi.DramaSource) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "只支持 GET/HEAD", http.StatusMethodNotAllowed)
@@ -64,6 +64,7 @@ func (g *gateway) proxyDramaStream(w http.ResponseWriter, r *http.Request, video
 		w.Header().Set("Accept-Ranges", "bytes")
 	}
 	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("X-Drama-Codec", dramaCodecHeader(src.Codec))
 	w.WriteHeader(upstream.StatusCode)
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"hash/fnv"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,7 @@ func stopServer(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
+	log.Printf("停止服务端 pid=%d", cmd.Process.Pid)
 	_ = cmd.Process.Kill()
 	_, _ = cmd.Process.Wait()
 }

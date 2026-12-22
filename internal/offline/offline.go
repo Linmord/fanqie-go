@@ -28,7 +28,7 @@ const (
 	StateError       = "error"
 )
 
-// batchSize 一批多少章：接口单次上限 30，取满能少等几轮 6 秒节流
+// batchSize 每批汇总的章节数；正文进度已在逐章回调里实时落盘。
 const batchSize = 30
 
 // Item 一本书的离线状态，前端直接照着渲染
@@ -46,10 +46,11 @@ type Item struct {
 	Missing []string `json:"missing,omitempty"`
 	// 漫画书：Comic 决定书架 / 离线卡片显示「漫」角标，
 	// Images / ImagesDone 是图片下载进度（一张图算一个单位）。
-	Comic       bool   `json:"comic,omitempty"`
-	ComicLayout string `json:"comicLayout,omitempty"`
-	Images      int    `json:"images"`
-	ImagesDone  int    `json:"imagesDone"`
+	Comic        bool   `json:"comic,omitempty"`
+	ComicLayout  string `json:"comicLayout,omitempty"`
+	ComicQuality string `json:"comicQuality,omitempty"`
+	Images       int    `json:"images"`
+	ImagesDone   int    `json:"imagesDone"`
 	// Chapters / Cached 是整本书的章节数与「本地已有正文」的章数。
 	// Done 只统计这次下载范围内下完的，两个一起才能画出「已缓存 12 / 540 章」。
 	Chapters int `json:"chapters"`
@@ -65,6 +66,8 @@ type Item struct {
 	SeriesID string `json:"seriesId,omitempty"`
 	Episodes int    `json:"episodes,omitempty"`
 	Bytes    int64  `json:"bytes,omitempty"`
+	// CachedOnly 表示这是从本地阅读缓存整理出来的条目，不是显式下载任务。
+	CachedOnly bool `json:"cachedOnly,omitempty"`
 }
 
 // record 落盘的索引结构
@@ -170,6 +173,13 @@ func loadRecord(bookID string) (record, error) {
 }
 
 func save(t *task) {
+	bookID := t.book()
+	mu.Lock()
+	current := tasks[bookID]
+	mu.Unlock()
+	if current != t {
+		return
+	}
 	t.mu.Lock()
 	if t.removed {
 		t.mu.Unlock()
@@ -199,6 +209,8 @@ type Options struct {
 	Cover string
 	// ComicLayout 是漫画排版能力（all / vertical），离线书架要靠它恢复横/竖标识。
 	ComicLayout string
+	// ComicQuality 是漫画下载画质：high=原画，low=流畅(480p)。
+	ComicQuality string
 }
 
 // pickRange 按 From / To 在全书章节里切出要下的那一段。
@@ -238,6 +250,7 @@ func Start(api *appapi.AppApi, bookID, title string, chapterIDs []string, opts O
 	}
 	// 实际要下的是用户圈定的那一段；进度仍按全书算，离线页显示「已缓存 / 总章」
 	scope := pickRange(chapterIDs, opts)
+	comicQuality := appapi.NormalizeComicQuality(opts.ComicQuality)
 
 	// 断网时详情页只剩这份本地快照可看，作者 / 分类 / 封面都在这里捞一次
 	var snapBook map[string]any
@@ -247,32 +260,41 @@ func Start(api *appapi.AppApi, bookID, title string, chapterIDs []string, opts O
 
 	mu.Lock()
 	ensureLoaded()
-	t, exists := tasks[bookID]
-	if !exists {
-		t = &task{cancel: make(chan struct{})}
-		tasks[bookID] = t
+	old := tasks[bookID]
+	var prevTitle, prevCover, prevLayout string
+	var prevComic bool
+	if old != nil {
+		old.mu.Lock()
+		downloading := old.rec.State == StateDownloading
+		snap := old.rec.Item
+		prevTitle, prevCover = old.rec.Title, old.rec.Cover
+		prevComic, prevLayout = old.rec.Comic, old.rec.ComicLayout
+		old.mu.Unlock()
+		if downloading {
+			mu.Unlock()
+			return snap, nil
+		}
+		old.once.Do(func() { close(old.cancel) })
 	}
+	// 每次重新开始都换一个 task 对象：上一轮尚未退出的 goroutine 写盘时
+	// 会被 save 里的 current==t 检查拦下，不能覆盖这次的新进度。
+	t := &task{cancel: make(chan struct{})}
+	tasks[bookID] = t
 	mu.Unlock()
 
 	t.mu.Lock()
-	if t.rec.State == StateDownloading {
-		snap := t.rec.Item
-		t.mu.Unlock()
-		return snap, nil
-	}
-	if exists {
-		// 重新开始：换一条取消通道（旧 goroutine 已退出）
-		t.cancel = make(chan struct{})
-		t.once = sync.Once{}
+	comic := prevComic
+	if snapBook != nil {
+		comic = metaComic(snapBook)
 	}
 	if title != "" {
-		t.rec.Title = title
+		prevTitle = title
 	}
-	if t.rec.Title == "" {
-		t.rec.Title = bookID
+	if prevTitle == "" {
+		prevTitle = bookID
 	}
 	if opts.Cover != "" {
-		t.rec.Cover = opts.Cover
+		prevCover = opts.Cover
 	}
 	// 已落盘的章节先算进进度，续传时进度条不会从 0 开始
 	done := chapters.CachedCount(chapterIDs, bookID)
@@ -280,20 +302,25 @@ func Start(api *appapi.AppApi, bookID, title string, chapterIDs []string, opts O
 	t.rec = record{
 		Item: Item{
 			BookID:    bookID,
-			Title:     t.rec.Title,
+			Title:     prevTitle,
 			Total:     len(chapterIDs),
 			Done:      done,
 			State:     StateDownloading,
 			StartedAt: time.Now().UnixMilli(),
 			// 离线页要显示「已缓存章 / 总章」，所以全书章节都记下来
-			Chapters:    len(chapterIDs),
-			Cached:      done,
-			Cover:       t.rec.Cover,
-			ComicLayout: opts.ComicLayout,
-			Author:      fcutil.StrOf(snapBook["author"]),
-			Category:    fcutil.StrOf(snapBook["category"]),
+			Chapters:     len(chapterIDs),
+			Cached:       done,
+			Cover:        prevCover,
+			Comic:        comic,
+			ComicLayout:  opts.ComicLayout,
+			ComicQuality: comicQuality,
+			Author:       fcutil.StrOf(snapBook["author"]),
+			Category:     fcutil.StrOf(snapBook["category"]),
 		},
 		ChapterIDs: chapterIDs,
+	}
+	if t.rec.ComicLayout == "" {
+		t.rec.ComicLayout = prevLayout
 	}
 	snap := t.rec.Item
 	t.mu.Unlock()
@@ -314,12 +341,12 @@ func Start(api *appapi.AppApi, bookID, title string, chapterIDs []string, opts O
 	if coverURL != "" {
 		go func() { _ = SaveCover(bookID, coverURL) }()
 	}
-	go download(api, t, scope)
+	go download(api, t, scope, comicQuality)
 	return snap, nil
 }
 
 // download 后台循环：逐批取、逐批落盘、逐批更新索引
-func download(api *appapi.AppApi, t *task, chapterIDs []string) {
+func download(api *appapi.AppApi, t *task, chapterIDs []string, comicQuality string) {
 	worker <- struct{}{}
 	defer func() { <-worker }()
 	if t.isRemoved() {
@@ -357,7 +384,7 @@ func download(api *appapi.AppApi, t *task, chapterIDs []string) {
 		pending = append(noImgCached, pending...)
 	}
 	if len(cachedImgs) > 0 {
-		t.downloadImages(cachedImgs)
+		t.downloadImages(cachedImgs, comicQuality)
 		save(t)
 	}
 
@@ -377,39 +404,42 @@ func download(api *appapi.AppApi, t *task, chapterIDs []string) {
 		}
 		pending = pending[len(batch):]
 
-		got, err := api.FetchChapters(batch, bookID, 2)
+		stored := make(map[string]bool, len(batch))
+		var pendingImages []appapi.ComicImage
+		_, err := api.FetchChaptersProgress(batch, bookID, 4, func(id, xhtml string) {
+			data, ok := chapters.StoreChapterDetail(id, xhtml)
+			if !ok {
+				return
+			}
+			stored[id] = true
+			t.addBytes(int64(len(xhtml)))
+			t.bump(1, 0)
+			if len(data.Images) > 0 {
+				pendingImages = append(pendingImages, data.Images...)
+			}
+			save(t)
+		})
 		if err != nil {
 			t.finish(StateError, err.Error(), append(missing, batch...))
 			return
 		}
-		fresh := 0
-		var pendingImages []appapi.ComicImage
+		failedThisBatch := 0
 		for _, id := range batch {
-			xhtml, ok := got[id]
-			if !ok {
-				missing = append(missing, id)
+			if stored[id] {
 				continue
 			}
-			data, ok := chapters.StoreChapterDetail(id, xhtml)
-			if !ok {
-				missing = append(missing, id)
-				continue
-			}
-			fresh++
-			// 漫画章：把本章的图片排进下载队列（按 md5 去重，已下过的直接跳过）
-			if len(data.Images) > 0 {
-				pendingImages = append(pendingImages, data.Images...)
-			}
+			missing = append(missing, id)
+			failedThisBatch++
 		}
-		if fresh > 0 || len(missing) > 0 {
-			t.bump(fresh, len(batch)-fresh)
+		if failedThisBatch > 0 {
+			t.bump(0, failedThisBatch)
 		}
 		// 图片下载不阻塞章节进度：下完这一批的图再进下一批，
 		// 这样 ImagesDone 单调增长，前端进度条不会来回跳。
 		if len(pendingImages) > 0 {
-			t.downloadImages(pendingImages)
+			t.downloadImages(pendingImages, comicQuality)
 		}
-		if fresh > 0 || len(missing) > 0 || len(pendingImages) > 0 {
+		if failedThisBatch > 0 || len(pendingImages) > 0 {
 			save(t)
 		}
 	}
@@ -428,18 +458,19 @@ func (t *task) book() string {
 
 // downloadImages 逐图落盘（6 并发）。图片失败不算章节失败——
 // 章节正文已经在本地了，只是少几张图，重试一次下载就会补上。
-func (t *task) downloadImages(images []appapi.ComicImage) {
+func (t *task) downloadImages(images []appapi.ComicImage, quality string) {
 	seen := map[string]struct{}{}
 	queue := make([]appapi.ComicImage, 0, len(images))
 	for _, im := range images {
-		if im.MD5 == "" {
+		cacheID := chapters.ImageCacheID(im, quality)
+		if cacheID == "" {
 			continue
 		}
-		if _, dup := seen[im.MD5]; dup {
+		if _, dup := seen[cacheID]; dup {
 			continue
 		}
-		seen[im.MD5] = struct{}{}
-		if chapters.ImageLocal(im.MD5) {
+		seen[cacheID] = struct{}{}
+		if chapters.ImageLocal(cacheID) {
 			continue
 		}
 		queue = append(queue, im)
@@ -456,6 +487,7 @@ func (t *task) downloadImages(images []appapi.ComicImage) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	okCount := 0
+	var okBytes int64
 	for _, im := range queue {
 		wg.Add(1)
 		go func(img appapi.ComicImage) {
@@ -465,30 +497,45 @@ func (t *task) downloadImages(images []appapi.ComicImage) {
 			if t.isRemoved() {
 				return
 			}
+			cacheID := chapters.ImageCacheID(img, quality)
+			if cacheID == "" {
+				return
+			}
 			// 先记下取图信息：万一这次没下成（断网/地址过期），下次打开章节
 			// 还能靠它重新回源，不必把整本书重下一遍。
-			_ = chapters.SaveImageSource(img.MD5, chapters.ImageSource{
-				URL: img.URL, OriginURL: img.OriginURL, EncryptKey: img.EncryptKey,
-			})
-			body, err := chapters.FetchImage(img)
+			_ = chapters.SaveImageSourceQuality(img, quality)
+			body, err := chapters.FetchImageVariant(img, quality)
 			if err != nil {
 				return
 			}
-			if err := chapters.SaveImage(img.MD5, body); err != nil {
+			if err := chapters.SaveImage(cacheID, body); err != nil {
 				return
 			}
 			mu.Lock()
 			okCount++
+			okBytes += int64(len(body))
 			mu.Unlock()
 		}(im)
 	}
 	wg.Wait()
 
+	if okBytes > 0 {
+		t.addBytes(okBytes)
+	}
 	if okCount > 0 {
 		t.mu.Lock()
 		t.rec.ImagesDone += okCount
 		t.mu.Unlock()
 	}
+}
+
+func (t *task) addBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	t.rec.Bytes += n
+	t.mu.Unlock()
 }
 
 func (t *task) bump(fresh, failed int) {
@@ -599,6 +646,17 @@ func List() []Item {
 	for _, drama := range DramaList() {
 		out = append(out, drama.Item())
 	}
+	present := make(map[string]bool, len(out))
+	for _, it := range out {
+		present[it.BookID] = true
+	}
+	for _, entry := range cachedComicEntries() {
+		if present[entry.item.BookID] {
+			continue
+		}
+		present[entry.item.BookID] = true
+		out = append(out, entry.item)
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if (out[i].State == StateDownloading) != (out[j].State == StateDownloading) {
 			return out[i].State == StateDownloading
@@ -686,13 +744,19 @@ func Remove(bookID string) error {
 		if rec, err := loadRecord(bookID); err == nil {
 			ids = append(ids, rec.ChapterIDs...)
 		}
+		if len(ids) == 0 {
+			// 没有下载任务、只有阅读缓存的漫画：删掉它本地已缓存的章节
+			ids = append(ids, cachedComicChapterIDs(bookID)...)
+		}
 	}
 
 	for _, id := range ids {
 		if data, hit := chapters.CachedData(id); hit {
 			for _, img := range data.Images {
-				if img.MD5 != "" {
-					chapters.DropImage(img.MD5)
+				for _, quality := range []string{"high", "low"} {
+					if cacheID := chapters.ImageCacheID(img, quality); cacheID != "" {
+						chapters.DropImage(cacheID)
+					}
 				}
 			}
 		}
@@ -743,6 +807,11 @@ func ProtectedIDs() map[string]struct{} {
 	}
 	for videoID := range mappedDramaEpisodes() {
 		out[videoID] = struct{}{}
+	}
+	for _, entry := range cachedComicEntries() {
+		for _, id := range entry.chapterIDs {
+			out[id] = struct{}{}
+		}
 	}
 	return out
 }

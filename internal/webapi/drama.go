@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -295,6 +296,37 @@ func classifyDrama(contentType int, videoCategory string) string {
 	}
 }
 
+// classifyDramaFromInfo 用短剧详情统一按 App 口径归类，播放页与系列探活共用：
+// 基础分类之后，ai_usage_type 非 0 视为 AI 剧；content_type=1 且 video_platform=0
+// 是真人讲书，其中部分 genre_type=180 的书目实际是 AI 剧。
+func classifyDramaFromInfo(api *appapi.AppApi, seriesID string, info any) string {
+	contentType := int(fcutil.Num(at(info, "content_type")))
+	videoPlatform := int(fcutil.Num(at(info, "video_platform")))
+	videoCategory := fcutil.StrOf(at(info, "video_category_type"))
+	dramaType := classifyDrama(contentType, videoCategory)
+	if fcutil.Truthy(at(info, "ai_usage_type")) {
+		dramaType = "AI剧"
+	}
+	if contentType == 1 && videoPlatform == 0 {
+		dramaType = "真人讲书"
+	}
+	if dramaType == "真人讲书" && api != nil {
+		if bookInfo, err := api.BookInfo(seriesID); err == nil &&
+			strings.TrimSpace(fcutil.StrOf(at(bookInfo, "genre_type"))) == "180" {
+			dramaType = "AI剧"
+		}
+	}
+	return dramaType
+}
+
+func relatedAlbumIDOf(info any) string {
+	album := strings.TrimSpace(fcutil.StrOf(at(info, "related_album_id")))
+	if album == "0" {
+		return ""
+	}
+	return album
+}
+
 // GetDramaPlay 取一部短剧的分集列表和某一集的播放地址。
 // videoID 为空时从第一集开始（跳过要解锁的集）；传进来时按它定位第几集。
 func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, error) {
@@ -385,8 +417,8 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 	// 官网回退是单路明文源，本身不返回清晰度列表；只要之前 App 通道记过这份
 	// 列表（下载、切档或旧播放过的集），就补回响应，别让前端误以为只能播单路。
 	hydrateDramaResolutionMeta(&play, pick)
-	// 源是 HEVC + CENC 加密，浏览器既解不了 DRM 也基本不支持 HEVC；
-	// 统一走网关同源流，由网关解密转成 H.264 再喂 <video>。
+	// 源是 HEVC/H.264/VVC + CENC 加密，浏览器既解不了 DRM 也未必支持编码；
+	// 统一走网关同源流，由网关解密（VVC 额外无损标准化容器）再交给 libmedia。
 	streamURL := "/drama-stream/" + pick
 	status := "连载中"
 	if s := int(fcutil.Num(at(info, "series_status"))); s == 2 {
@@ -420,9 +452,15 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 	if id := fcutil.StrOf(at(info, "related_novel_book_id")); id != "" && id != "0" {
 		out["relatedNovelBookId"] = id
 	}
+	if celebrities := normalizeDramaCelebrities(info); len(celebrities) > 0 {
+		out["celebrities"] = celebrities
+	}
 	out["contentType"] = int(fcutil.Num(at(info, "content_type")))
 	out["videoCategory"] = fcutil.StrOf(at(info, "video_category_type"))
-	out["dramaType"] = classifyDrama(int(fcutil.Num(at(info, "content_type"))), fcutil.StrOf(at(info, "video_category_type")))
+	out["dramaType"] = classifyDramaFromInfo(api, seriesID, info)
+	if album := relatedAlbumIDOf(info); album != "" {
+		out["relatedAlbumId"] = album
+	}
 	defaultQuality := play.quality
 	if best := bestDramaResolution(play.resolutions); best >= 0 {
 		defaultQuality = play.resolutions[best].label
@@ -431,6 +469,114 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 	out["playUrl"] = dramaStreamURL(pick, defaultQuality)
 	out["resolutions"] = play.resolutionList(pick)
 	return out, nil
+}
+
+func normalizeDramaCelebrities(info any) []any {
+	raw, _ := at(info, "celebrities").([]any)
+	out := make([]any, 0, len(raw))
+	for _, item := range raw {
+		name := firstNonEmpty(fcutil.StrOf(at(item, "nickname")), fcutil.StrOf(at(item, "name")))
+		if name == "" {
+			continue
+		}
+		role := firstNonEmpty(fcutil.StrOf(at(item, "role_name")), fcutil.StrOf(at(item, "roleName")))
+		avatar := fcutil.StrOf(at(item, "avatar"))
+		celeb := map[string]any{
+			"name":   name,
+			"role":   role,
+			"avatar": avatar,
+		}
+		if id := fcutil.StrOf(at(item, "celebrity_id")); id != "" {
+			celeb["id"] = id
+		}
+		out = append(out, celeb)
+	}
+	return out
+}
+
+const dramaRecommendationCellID = "7644549578355654718"
+
+// GetDramaRecommendations 取短剧详情页的「猜你喜欢」推荐。
+func GetDramaRecommendations(api *appapi.AppApi, seriesID, cookie string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, fmt.Errorf("series_id 不能为空")
+	}
+	if api == nil {
+		return nil, fmt.Errorf("短剧推荐需要 APP 通道，客户端未初始化")
+	}
+	params := [][2]string{
+		{"cell_id", dramaRecommendationCellID},
+		{"related_book_id", seriesID},
+		{"limit", "10"},
+		{"offset", "0"},
+		{"screen_width_px", "1079"},
+	}
+	raw, err := api.CellChange("/bookapi/bookmall/cell/change/v1/", params, cookie)
+	if err != nil {
+		return nil, err
+	}
+	items, err := parseDramaRecommendations(raw, seriesID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"cellName": "猜你喜欢",
+		"items":    items,
+	}, nil
+}
+
+func parseDramaRecommendations(raw, currentSeriesID string) ([]any, error) {
+	v, err := decodeStrict([]byte(raw))
+	if err != nil {
+		return nil, err
+	}
+	if code := fcutil.Num(at(v, "code")); code != 0 {
+		return nil, fmt.Errorf("短剧推荐接口返回 code=%d %s", int(code), fcutil.StrOf(at(v, "message")))
+	}
+	view := at(at(v, "data"), "cell_view")
+	cells, _ := at(view, "cell_data").([]any)
+	items := make([]any, 0, 8)
+	seen := make(map[string]bool, 8)
+	for _, cell := range cells {
+		videos, _ := at(cell, "video_data").([]any)
+		for _, video := range videos {
+			item := normalizeDramaRecommendation(video)
+			if item == nil {
+				continue
+			}
+			sid := fcutil.StrOf(item["seriesId"])
+			if sid == currentSeriesID || seen[sid] {
+				continue
+			}
+			seen[sid] = true
+			items = append(items, item)
+		}
+	}
+	return items, nil
+}
+
+func normalizeDramaRecommendation(v any) map[string]any {
+	seriesID := firstNonEmpty(fcutil.StrOf(at(v, "series_id")), fcutil.StrOf(at(v, "seriesId")))
+	if seriesID == "" {
+		return nil
+	}
+	title := firstNonEmpty(fcutil.StrOf(at(v, "title")), fcutil.StrOf(at(v, "series_title")))
+	if title == "" {
+		return nil
+	}
+	out := map[string]any{
+		"seriesId":     seriesID,
+		"title":        title,
+		"cover":        fcutil.StrOf(at(v, "cover")),
+		"episodeCount": int(fcutil.Num(at(v, "episode_cnt"))),
+		"recText":      firstNonEmpty(fcutil.StrOf(at(v, "rec_text")), fcutil.StrOf(at(v, "recText"))),
+		"score":        fcutil.Num(at(v, "score")),
+		"playCount":    fcutil.NumJSON(fcutil.Num(at(v, "play_cnt"))),
+		"vertical":     fcutil.Truthy(at(v, "vertical")),
+		"contentType":  int(fcutil.Num(at(v, "content_type"))),
+	}
+	return out
 }
 
 // hydrateDramaResolutionMeta 把已落盘的清晰度列表补回单路直连模型；列表里的
@@ -488,7 +634,7 @@ func GetDramaResolutions(api *appapi.AppApi, videoID, cookie string) (any, error
 }
 
 // DramaSeriesInfo 是给「这本书有没有改编短剧」用的轻量探活：
-// 只读短剧详情（自带 TTL 缓存），不取播放地址、不预热、不触发转码。
+// 只读短剧详情（自带 TTL 缓存），不取播放地址、不预热、不触发解密任务。
 // 正文里的「剧」入口先用它确认，避免没有改编剧的书点进去报 101121。
 func DramaSeriesInfo(api *appapi.AppApi, seriesID, cookie string) (any, error) {
 	seriesID = strings.TrimSpace(seriesID)
@@ -514,21 +660,7 @@ func buildDramaSeriesInfo(api *appapi.AppApi, seriesID string, detail dramaDetai
 	contentType := int(fcutil.Num(at(info, "content_type")))
 	videoPlatform := int(fcutil.Num(at(info, "video_platform")))
 	videoCategory := fcutil.StrOf(at(info, "video_category_type"))
-	dramaType := classifyDrama(contentType, videoCategory)
-	if fcutil.Truthy(at(info, "ai_usage_type")) {
-		dramaType = "AI剧"
-	}
-	if contentType == 1 && videoPlatform == 0 {
-		dramaType = "真人讲书"
-	}
-	// 少数「真人讲书」在 App 详情里其实是 AI 剧（genre_type=180），
-	// 短剧详情只给 content_type=1，必须再问一次书目详情才能按 App 标签归类。
-	if dramaType == "真人讲书" {
-		if bookInfo, err := api.BookInfo(seriesID); err == nil &&
-			strings.TrimSpace(fcutil.StrOf(at(bookInfo, "genre_type"))) == "180" {
-			dramaType = "AI剧"
-		}
-	}
+	dramaType := classifyDramaFromInfo(api, seriesID, info)
 	out := map[string]any{
 		"seriesId":      seriesID,
 		"title":         fcutil.StrOf(at(info, "series_title")),
@@ -541,6 +673,9 @@ func buildDramaSeriesInfo(api *appapi.AppApi, seriesID string, detail dramaDetai
 	}
 	if id := fcutil.StrOf(at(info, "related_novel_book_id")); id != "" && id != "0" {
 		out["relatedNovelBookId"] = id
+	}
+	if album := relatedAlbumIDOf(info); album != "" {
+		out["relatedAlbumId"] = album
 	}
 	return out
 }
@@ -620,12 +755,14 @@ func buildDramaEpisodes(info, dir any) []any {
 			idx = i + 1
 		}
 		out = append(out, map[string]any{
-			"index":      idx,
-			"videoId":    vid,
-			"title":      fcutil.StrOf(at(it, "title")),
-			"duration":   fcutil.Num(at(it, "duration")), // 秒
-			"needUnlock": locked[vid] || fcutil.Truthy(at(it, "need_unlock")),
-			"cover":      fcutil.StrOf(at(it, "cover")),
+			"index":       idx,
+			"videoId":     vid,
+			"title":       fcutil.StrOf(at(it, "title")),
+			"duration":    fcutil.Num(at(it, "duration")), // 秒
+			"needUnlock":  locked[vid] || fcutil.Truthy(at(it, "need_unlock")),
+			"cover":       fcutil.StrOf(at(it, "cover")),
+			"diggedCount": fcutil.NumJSON(fcutil.Num(at(it, "digged_count"))),
+			"liked":       fcutil.Truthy(at(it, "user_digg")),
 		})
 	}
 	return out
@@ -655,7 +792,7 @@ type dramaURL struct {
 	kid    string
 	codec  string
 	size   int64
-	// duration 是源片时长（秒）。VVC 那条转码路要用它反算帧率，缺了就按 30fps 猜。
+	// duration 是源片时长（秒）。
 	duration float64
 	// quality 是默认选的清晰度；resolutions 只用于前端展示，不暴露多路直链。
 	quality     string
@@ -873,6 +1010,127 @@ func selectDramaResolution(list []dramaResolution, quality string) int {
 	return pickDramaResolution(list)
 }
 
+func isDramaBrowserPlayableCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "", "h264", "avc1", "avc3", "hevc", "h265", "hvc1", "hev1", "bytevc1":
+		return true
+	}
+	return false
+}
+
+func isDramaVVCCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "bytevc2", "bvc2", "h266", "vvc", "vvc1", "vvi1", "vvc2", "vvc3":
+		return true
+	}
+	return false
+}
+
+// isDramaPlayableSourceCodec 判断某一档能否由网关生成可播放成品：
+// HEVC/H.264 纯 Go 解密直出，VVC 解密并标准化成 vvc1 后交给前端 WASM。
+func isDramaPlayableSourceCodec(codec string) bool {
+	return isDramaBrowserPlayableCodec(codec) || isDramaVVCCodec(codec)
+}
+
+func dramaQualityHeight(label string, height int) int {
+	if height > 0 {
+		return height
+	}
+	lower := strings.ToLower(strings.TrimSpace(label))
+	if strings.Contains(lower, "4k") {
+		return 2160
+	}
+	n, has := 0, false
+	for _, r := range lower {
+		if r >= '0' && r <= '9' {
+			has = true
+			n = n*10 + int(r-'0')
+			continue
+		}
+		if has {
+			break
+		}
+	}
+	if has {
+		return n
+	}
+	return 0
+}
+
+// pickPlayableDramaResolution 为播放/下载选一条能出成品的档位。
+// 明确请求的档位可用时原样保留；自动档取最高档；未知编码按高度找最接近的可播放档。
+func pickPlayableDramaResolution(list []dramaResolution, quality string) int {
+	want := strings.ToLower(strings.TrimSpace(quality))
+	target := 0
+	if want != "" {
+		for i, r := range list {
+			if strings.ToLower(strings.TrimSpace(r.label)) != want {
+				continue
+			}
+			if isDramaPlayableSourceCodec(r.codec) {
+				return i
+			}
+			target = dramaQualityHeight(r.label, r.height)
+			break
+		}
+		if target <= 0 {
+			target = dramaQualityHeight(want, 0)
+		}
+	}
+	best := -1
+	bestHeight := 0
+	bestDistance := int(^uint(0) >> 1)
+	for i, r := range list {
+		if !isDramaPlayableSourceCodec(r.codec) {
+			continue
+		}
+		h := dramaQualityHeight(r.label, r.height)
+		if target <= 0 {
+			if best < 0 || h > bestHeight || (h == bestHeight && r.bitrate > list[best].bitrate) {
+				best, bestHeight = i, h
+			}
+			continue
+		}
+		if h <= 0 {
+			continue
+		}
+		distance := h - target
+		if distance < 0 {
+			distance = -distance
+		}
+		if best < 0 || distance < bestDistance ||
+			(distance == bestDistance && (h > bestHeight || (h == bestHeight && r.bitrate > list[best].bitrate))) {
+			best, bestHeight, bestDistance = i, h, distance
+		}
+	}
+	return best
+}
+
+func dramaPlayableVariant(u dramaURL, quality string) (dramaURL, error) {
+	if u.direct || len(u.resolutions) == 0 {
+		if u.direct || isDramaPlayableSourceCodec(u.codec) {
+			return u, nil
+		}
+		return dramaURL{}, fmt.Errorf("这一集只提供 %s 编码，无法生成可播放的成品", u.codec)
+	}
+	idx := pickPlayableDramaResolution(u.resolutions, quality)
+	if idx < 0 {
+		return dramaURL{}, fmt.Errorf("这一集没有可识别的清晰度编码，暂时无法播放")
+	}
+	chosen := u.resolutions[idx]
+	out := u
+	out.url = chosen.url
+	out.backup = chosen.backup
+	out.width = chosen.width
+	out.height = chosen.height
+	out.codec = chosen.codec
+	out.spadeA = chosen.spadeA
+	out.kid = chosen.kid
+	out.size = chosen.size
+	out.quality = chosen.label
+	return out, nil
+}
+
 // bestDramaResolution 返回最高一档（按分辨率，其次码率）。「自动」默认取它。
 func bestDramaResolution(list []dramaResolution) int {
 	best := -1
@@ -941,8 +1199,15 @@ func dramaCachedVariantKeys(videoID, quality string) []string {
 	}
 
 	if want != "" {
-		add(DramaVariantID(videoID, want))
-		if (fallbackLabel != "" && want == fallbackLabel) || (fallbackLabel == "" && want == "720p") {
+		actual := want
+		if idx := pickPlayableDramaResolution(meta, want); idx >= 0 {
+			actual = strings.ToLower(strings.TrimSpace(meta[idx].label))
+		}
+		add(DramaVariantID(videoID, actual))
+		if actual != want {
+			add(DramaVariantID(videoID, want))
+		}
+		if (fallbackLabel != "" && actual == fallbackLabel) || (fallbackLabel == "" && actual == "720p") {
 			add(videoID)
 		}
 		return keys
@@ -954,6 +1219,10 @@ func dramaCachedVariantKeys(videoID, quality string) []string {
 	}
 	sort.SliceStable(order, func(i, j int) bool {
 		a, b := meta[order[i]], meta[order[j]]
+		aPlayable, bPlayable := isDramaPlayableSourceCodec(a.codec), isDramaPlayableSourceCodec(b.codec)
+		if aPlayable != bPlayable {
+			return aPlayable
+		}
 		if a.height != b.height {
 			return a.height > b.height
 		}
@@ -972,50 +1241,105 @@ func dramaCachedVariantKeys(videoID, quality string) []string {
 // CachedDramaVariantPath 在短剧成品目录里解析某一集对应清晰度的文件。
 // 兼容旧无后缀成品和各清晰度独立成品；元数据缺失时，自动档会再扫一次同集
 // 已存在的 `<videoID>_*.mp4`，避免已缓存却仍被当成未下载。
+var (
+	dramaLocalPath        = dramavid.LocalPath
+	dramaLocalPathVariant = dramavid.LocalPathVariant
+	dramaLocalH264Variant = dramavid.LocalPathH264Variant
+)
+
 func CachedDramaVariantPath(dir, videoID, quality string) (string, bool) {
 	videoID = strings.TrimSpace(videoID)
 	if !dramavid.ValidID(videoID) {
 		return "", false
 	}
 	for _, key := range dramaCachedVariantKeys(videoID, quality) {
-		if path, ok := dramavid.LocalPath(dir, key); ok {
+		if path, ok := dramaLocalPath(dir, key); ok {
 			return path, true
 		}
 	}
 	if strings.TrimSpace(quality) != "" {
 		return "", false
 	}
-	patterns := []string{
-		filepath.Join(dir, "*", videoID+"_*.mp4"),
-		filepath.Join(dir, "_items", videoID+"_*.mp4"),
-		filepath.Join(dir, videoID+"_*.mp4"),
-	}
-	var found []string
-	for _, pattern := range patterns {
-		hits, _ := filepath.Glob(pattern)
-		found = append(found, hits...)
-	}
-	if len(found) == 0 {
+	return dramaLocalPathVariant(dir, videoID)
+}
+
+func CachedDramaH264Path(dir, videoID, quality string) (string, bool) {
+	videoID = strings.TrimSpace(videoID)
+	if !dramavid.ValidID(videoID) {
 		return "", false
 	}
-	sort.SliceStable(found, func(i, j int) bool {
-		ai, ei := os.Stat(found[i])
-		aj, ej := os.Stat(found[j])
-		if ei == nil && ej == nil && !ai.ModTime().Equal(aj.ModTime()) {
-			return ai.ModTime().After(aj.ModTime())
-		}
-		return found[i] < found[j]
-	})
-	for _, hit := range found {
-		key := strings.TrimSuffix(filepath.Base(hit), ".mp4")
-		if !strings.HasPrefix(key, videoID+"_") {
-			continue
-		}
-		if path, ok := dramavid.LocalPath(dir, key); ok {
+	for _, key := range dramaCachedVariantKeys(videoID, quality) {
+		if path, ok := dramaLocalPath(dir, key+".h264"); ok {
 			return path, true
 		}
 	}
-	return "", false
+	if strings.TrimSpace(quality) != "" {
+		return "", false
+	}
+	return dramaLocalH264Variant(dir, videoID)
+}
+
+// CachedDramaVariantPaths 批量解析已缓存成品，目录索引复用 + 有限并发探测，
+// 避免几百集恢复时逐集串行检查把 60 秒的 RPC 拖超时。
+func CachedDramaVariantPaths(dir string, videoIDs []string, quality string) map[string]string {
+	out := make(map[string]string)
+	ids := make([]string, 0, len(videoIDs))
+	seen := make(map[string]bool, len(videoIDs))
+	for _, raw := range videoIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] || !dramavid.ValidID(id) {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return out
+	}
+	workers := runtime.NumCPU()
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > 12 {
+		workers = 12
+	}
+	if workers > len(ids) {
+		workers = len(ids)
+	}
+	jobs := make(chan string)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for id := range jobs {
+				found := ""
+				for _, key := range dramaCachedVariantKeys(id, quality) {
+					if path, ok := dramaLocalPath(dir, key); ok {
+						found = path
+						break
+					}
+				}
+				if found == "" && strings.TrimSpace(quality) == "" {
+					if path, ok := dramaLocalPathVariant(dir, id); ok {
+						found = path
+					}
+				}
+				if found != "" {
+					mu.Lock()
+					out[id] = found
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, id := range ids {
+		jobs <- id
+	}
+	close(jobs)
+	wg.Wait()
+	return out
 }
 
 func dramaQualityMetaPath(videoID string) string {
@@ -1070,8 +1394,48 @@ func readDramaQualityMeta(videoID string) []dramaResolution {
 	return out
 }
 
-// pickDramaResolution 默认 720p，正好是现有转码链路的档位；没有 720p 就选不高于
-// 720p 的最高档，最后才退回最高档。1080p 不默认用，避免首次转码更慢、占更多磁盘。
+// DramaResolutionMeta 是落盘的短剧清晰度元数据（不含直链和密钥）。
+type DramaResolutionMeta struct {
+	Label   string
+	Width   int
+	Height  int
+	Bitrate int64
+	Codec   string
+}
+
+// LocalDramaResolutionMeta 读取某集已落盘的清晰度元数据；不联网、不检查 TTL，
+// 供离线回放重建清晰度菜单（是否真有本地文件由调用方另行判断）。
+func LocalDramaResolutionMeta(videoID string) []DramaResolutionMeta {
+	videoID = strings.TrimSpace(videoID)
+	if !dramavid.ValidID(videoID) {
+		return nil
+	}
+	body, err := os.ReadFile(dramaQualityMetaPath(videoID))
+	if err != nil {
+		return nil
+	}
+	var meta []dramaQualityMeta
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return nil
+	}
+	out := make([]DramaResolutionMeta, 0, len(meta))
+	for _, m := range meta {
+		label := strings.TrimSpace(m.Label)
+		if label == "" {
+			continue
+		}
+		out = append(out, DramaResolutionMeta{
+			Label:   label,
+			Width:   m.Width,
+			Height:  m.Height,
+			Bitrate: m.Bitrate,
+			Codec:   m.Codec,
+		})
+	}
+	return out
+}
+
+// pickDramaResolution 默认 720p；没有 720p 就选不高于 720p 的最高档，最后才退回最高档。
 func pickDramaResolution(list []dramaResolution) int {
 	if len(list) == 0 {
 		return -1
@@ -1194,6 +1558,48 @@ func cachedDramaDetail(seriesID string, now time.Time) (dramaDetailEntry, bool) 
 		return dramaDetailEntry{}, false
 	}
 	return e, true
+}
+
+// UpdateCachedDramaLike 把一次成功的分集点赞同步到内存详情缓存，切集返回时
+// 仍能读到正确的已赞状态和数量。这里替换 slice/map，避免修改正在被读取的旧快照。
+func UpdateCachedDramaLike(videoID string, liked bool) {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return
+	}
+	dramaDetailMu.Lock()
+	defer dramaDetailMu.Unlock()
+	for seriesID, entry := range dramaDetails {
+		changed := false
+		episodes := make([]any, len(entry.episodes))
+		copy(episodes, entry.episodes)
+		for i, raw := range entry.episodes {
+			ep, ok := raw.(map[string]any)
+			if !ok || fcutil.StrOf(ep["videoId"]) != videoID {
+				continue
+			}
+			prevLiked := fcutil.Truthy(ep["liked"])
+			count := int64(fcutil.Num(ep["diggedCount"]))
+			if liked && !prevLiked {
+				count++
+			}
+			if !liked && prevLiked && count > 0 {
+				count--
+			}
+			next := make(map[string]any, len(ep)+2)
+			for key, value := range ep {
+				next[key] = value
+			}
+			next["liked"] = liked
+			next["diggedCount"] = fcutil.NumJSON(float64(count))
+			episodes[i] = next
+			changed = true
+		}
+		if changed {
+			entry.episodes = episodes
+			dramaDetails[seriesID] = entry
+		}
+	}
 }
 
 // normalizeDramaBook 把新版详情的 video_relate_book.book_info 整形成前端 Book。
@@ -1523,18 +1929,19 @@ func ForgetDramaModel(videoID string) {
 }
 
 // DramaSource 是一集的原始片源：直链 + 解密要的密钥材料。
-// 网关拿它去本地下载、解密、转码，前端从不接触这些字段。
+// 网关拿它去本地下载、解密，前端从不接触这些字段。
 type DramaSource struct {
 	VideoID string
+	Quality string
 	URL     string
 	SpadeA  string
 	Kid     string
 	Codec   string
 	Size    int64
 	Encrypt bool
-	// Direct 为真表示明文 H.264 MP4（官网回退通道），网关直接 Range 代理，不用下载转码。
+	// Direct 为真表示明文 H.264 MP4（官网回退通道），网关直接 Range 代理，不用下载解密。
 	Direct bool
-	// Duration 是源片时长（秒），VVC 转码靠它算帧率。
+	// Duration 是源片时长（秒）。
 	Duration float64
 }
 
@@ -1548,11 +1955,19 @@ func GetDramaSource(api *appapi.AppApi, videoID, quality, cookie string) (DramaS
 		return DramaSource{}, fmt.Errorf("短剧需要 APP 通道，客户端未初始化")
 	}
 	play, err := loadDramaModel(api, videoID, quality, cookie)
+	if err != nil && strings.TrimSpace(quality) != "" {
+		play, err = loadDramaModel(api, videoID, "", cookie)
+	}
+	if err != nil {
+		return DramaSource{}, err
+	}
+	play, err = dramaPlayableVariant(play, quality)
 	if err != nil {
 		return DramaSource{}, err
 	}
 	return DramaSource{
 		VideoID:  videoID,
+		Quality:  play.quality,
 		URL:      play.url,
 		SpadeA:   play.spadeA,
 		Kid:      play.kid,

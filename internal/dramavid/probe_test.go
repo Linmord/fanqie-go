@@ -1,66 +1,81 @@
 package dramavid
 
 import (
+	"encoding/binary"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
-// 找一个能生成视频的 ffmpeg；找不到就跳过（CI 上可能没有）。
-func testFFmpeg(t *testing.T) string {
-	t.Helper()
-	ff, err := FindFFmpeg()
-	if err != nil {
-		t.Skip("没有 ffmpeg，跳过")
+func probeBox(kind string, payload ...[]byte) []byte {
+	n := 8
+	for _, part := range payload {
+		n += len(part)
 	}
-	return ff
+	out := make([]byte, n)
+	binary.BigEndian.PutUint32(out[:4], uint32(n))
+	copy(out[4:8], kind)
+	at := 8
+	for _, part := range payload {
+		at += copy(out[at:], part)
+	}
+	return out
 }
 
-// ProbeUsable 要能识别出「只有音轨、没有画面」的坏成品——这正是
-// 《明末孤城》第 114 集（bytevc2 源）转码后落到磁盘的样子。
-func TestProbeUsableRejectsAudioOnly(t *testing.T) {
-	ff := testFFmpeg(t)
-	ffprobe, err := FindFFprobe()
-	if err != nil {
-		t.Skip("没有 ffprobe，跳过")
-	}
-	dir := t.TempDir()
+func probeMP4(tag string) []byte {
+	stsd := probeBox("stsd", make([]byte, 8), probeBox(tag, make([]byte, 24)))
+	stbl := probeBox("stbl", stsd)
+	minf := probeBox("minf", stbl)
+	mdia := probeBox("mdia", minf)
+	trak := probeBox("trak", mdia)
+	moov := probeBox("moov", trak)
+	ftyp := probeBox("ftyp", []byte("isom\x00\x00\x02\x00isom"))
+	mdat := probeBox("mdat", make([]byte, 16))
+	return append(append(ftyp, mdat...), moov...)
+}
 
-	good := filepath.Join(dir, "good.mp4")
-	if out, err := exec.Command(ff, "-y", "-hide_banner", "-loglevel", "error",
-		"-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1",
-		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-		"-c:a", "aac", "-shortest", good).CombinedOutput(); err != nil {
-		t.Skipf("生成测试视频失败：%v %s", err, out)
+func TestProbeVideoCodec(t *testing.T) {
+	cases := []struct {
+		tag  string
+		want string
+	}{
+		{"avc1", "h264"},
+		{"hvc1", "hevc"},
+		{"vvc1", "vvc"},
+		{"bvc2", "vvc"},
 	}
-	if !ProbeUsable(ffprobe, good) {
-		t.Fatalf("正常成品应判定为可用：%s", good)
+	for _, tc := range cases {
+		path := filepath.Join(t.TempDir(), tc.tag+".mp4")
+		if err := os.WriteFile(path, probeMP4(tc.tag), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := ProbeVideoCodec(path); got != tc.want {
+			t.Fatalf("ProbeVideoCodec(%s) = %q, want %q", tc.tag, got, tc.want)
+		}
 	}
+}
 
-	bad := filepath.Join(dir, "bad.mp4")
-	if out, err := exec.Command(ff, "-y", "-hide_banner", "-loglevel", "error",
-		"-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-		"-c:a", "aac", bad).CombinedOutput(); err != nil {
-		t.Skipf("生成纯音频文件失败：%v %s", err, out)
-	}
-	if ProbeUsable(ffprobe, bad) {
-		t.Fatalf("只有音轨的成品不能判定为可用：%s", bad)
-	}
-
-	empty := filepath.Join(dir, "empty.mp4")
-	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+func TestProbeVideoCodecCachesModTime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "video.mp4")
+	if err := os.WriteFile(path, probeMP4("vvc1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if ProbeUsable(ffprobe, empty) {
-		t.Fatalf("空文件不能判定为可用：%s", empty)
+	first := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(path, first, first); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// 没有 ffprobe 时不能把正常播放挡住。
-func TestProbeUsableWithoutFFprobe(t *testing.T) {
-	if !ProbeUsable("", "whatever.mp4") {
-		t.Fatal("没有 ffprobe 时应放行")
+	if got := ProbeVideoCodec(path); got != "vvc" {
+		t.Fatalf("first probe = %q", got)
+	}
+	if err := os.WriteFile(path, probeMP4("avc1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, second, second); err != nil {
+		t.Fatal(err)
+	}
+	if got := ProbeVideoCodec(path); got != "h264" {
+		t.Fatalf("second probe = %q", got)
 	}
 }

@@ -2,6 +2,8 @@ package audioogg
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -120,5 +122,120 @@ func TestPageCRC(t *testing.T) {
 	// 两个包：5 字节 -> lacing 05，300 字节 -> ff 2d
 	if p[26] != 3 || p[27] != 5 || p[28] != 255 || p[29] != 45 {
 		t.Fatalf("lacing 错误: % x", p[26:30])
+	}
+}
+
+func buildAACMP4(t *testing.T, key []byte, plain [][]byte, ivs [][]byte) []byte {
+	t.Helper()
+	asc := []byte{0x12, 0x10}
+	dsi := append([]byte{0x05, byte(len(asc))}, asc...)
+	dcdPayload := append([]byte{0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, dsi...)
+	dcd := append([]byte{0x04, byte(len(dcdPayload))}, dcdPayload...)
+	esPayload := append([]byte{0, 0, 0}, dcd...)
+	esPayload = append(esPayload, 0x06, 0x01, 0x02)
+	esDesc := append([]byte{0x03, byte(len(esPayload))}, esPayload...)
+	esds := mkFull("esds", 0, 0, esDesc)
+
+	sampleFields := make([]byte, 28)
+	binary.BigEndian.PutUint16(sampleFields[6:], 1)
+	binary.BigEndian.PutUint16(sampleFields[16:], 2)
+	binary.BigEndian.PutUint16(sampleFields[18:], 16)
+	binary.BigEndian.PutUint32(sampleFields[24:], 48000<<16)
+	sinf := mkBox("sinf", mkBox("frma", []byte("mp4a")))
+	entry := mkBox("enca", sampleFields, sinf, esds)
+	stsd := mkFull("stsd", 0, 0, be32(1), entry)
+
+	sizes := make([][]byte, 0, len(plain)+2)
+	sizes = append(sizes, be32(0), be32(uint32(len(plain))))
+	for _, p := range plain {
+		sizes = append(sizes, be32(uint32(len(p))))
+	}
+	stsz := mkFull("stsz", 0, 0, sizes...)
+	stco := mkFull("stco", 0, 0, be32(1), be32(4096))
+	stsc := mkFull("stsc", 0, 0, be32(1), be32(1), be32(uint32(len(plain))), be32(1))
+	stts := mkFull("stts", 0, 0, be32(1), be32(uint32(len(plain))), be32(1024))
+	mdhd := mkFull("mdhd", 0, 0, be32(0), be32(0), be32(48000), be32(uint32(len(plain)*1024)), uint16Bytes(0x55c4), uint16Bytes(0))
+	sencBody := be32(uint32(len(ivs)))
+	for _, iv := range ivs {
+		sencBody = append(sencBody, iv...)
+	}
+	senc := mkFull("senc", 0, 0, sencBody)
+	stbl := mkBox("stbl", stsd, stsz, stco, stsc, stts, senc)
+	moov := mkBox("moov", mkBox("trak", mkBox("mdia", mdhd, mkBox("minf", stbl))))
+
+	src := append([]byte(nil), moov...)
+	if len(src) > 4096 {
+		t.Fatalf("测试 MP4 过大：%d", len(src))
+	}
+	src = append(src, make([]byte, 4096-len(src))...)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range plain {
+		iv := make([]byte, 16)
+		copy(iv, ivs[i])
+		ct := make([]byte, len(p))
+		cipher.NewCTR(block, iv).XORKeyStream(ct, p)
+		src = append(src, ct...)
+	}
+	return src
+}
+
+func uint16Bytes(v uint16) []byte {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], v)
+	return b[:]
+}
+
+func TestConvertAACBuildsM4A(t *testing.T) {
+	key := []byte("0123456789abcdef")
+	plain := [][]byte{
+		bytes.Repeat([]byte{0x11, 0x22}, 24),
+		bytes.Repeat([]byte{0x33, 0x44}, 32),
+	}
+	ivs := [][]byte{
+		bytes.Repeat([]byte{0x01}, 8),
+		bytes.Repeat([]byte{0x02}, 8),
+	}
+	src := buildAACMP4(t, key, plain, ivs)
+	tr, err := parseTrack(src)
+	if err != nil {
+		t.Fatalf("parseTrack: %v", err)
+	}
+	if tr.sampleRate != 48000 || tr.channels != 2 || !bytes.Equal(tr.asc, []byte{0x12, 0x10}) {
+		t.Fatalf("AAC 配置解析错误: rate=%d channels=%d asc=%x", tr.sampleRate, tr.channels, tr.asc)
+	}
+
+	done := 0
+	out, err := ConvertAAC(src, key, func(d, total int) {
+		done = d
+		if total != len(plain) {
+			t.Fatalf("total = %d, want %d", total, len(plain))
+		}
+	})
+	if err != nil {
+		t.Fatalf("ConvertAAC: %v", err)
+	}
+	if done != len(plain) {
+		t.Fatalf("progress done = %d, want %d", done, len(plain))
+	}
+	if len(out) < 12 || !bytes.Equal(out[4:8], []byte("ftyp")) {
+		t.Fatalf("输出缺少 ftyp：%x", out[:16])
+	}
+	if !bytes.Contains(out, []byte("mp4a")) || !bytes.Contains(out, []byte("esds")) {
+		t.Fatal("输出缺少 mp4a/esds")
+	}
+	payload := bytes.Join(plain, nil)
+	if !bytes.HasSuffix(out, payload) {
+		t.Fatal("mdat 内不是解密后的 AAC 样本")
+	}
+	stco := bytes.Index(out, []byte("stco"))
+	if stco < 0 || stco+16 > len(out) {
+		t.Fatal("输出缺少 stco")
+	}
+	offset := binary.BigEndian.Uint32(out[stco+12 : stco+16])
+	if int(offset) != len(out)-len(payload) {
+		t.Fatalf("stco = %d, want %d", offset, len(out)-len(payload))
 	}
 }
