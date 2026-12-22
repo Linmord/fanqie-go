@@ -1,110 +1,98 @@
-# 番茄桌面 1.7.0 发布说明与审阅稿
+# 番茄桌面 2.0.0 发布说明与审阅稿
 
-> 状态：`v1.7.0` 已正式发布，发布记录与验收结果已归档
-> 更新日期：2026-12-19  
-> 已发布版本：`v1.7.0`
+> 状态：`v2.0.0` 发布准备中，待发布 PR 合并与 tag 构建完成
+> 更新日期：2026-12-23
+> 目标版本：`v2.0.0`
 > 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`）
 
 ## 1. 基线与范围
 
-| 仓库 | 发布 PR | 基线 | 本版范围 / 合并提交 |
+| 仓库 | 功能 PR | 合并提交 | 本版范围 |
 | --- | --- | --- | --- |
-| `Linmord/fanqie-desktop`（前端） | [#4](https://github.com/Linmord/fanqie-desktop/pull/4) `release/v1.7.0` → `main` | `5cdb8f6`（包含 `v1.6.0` 与 `version.json` 同步） | 77 个文件（+9951 / -1706），合并提交 `4869e21` |
-| `Linmord/fanqie-go`（网关 / 桌面壳） | [#4](https://github.com/Linmord/fanqie-go/pull/4) `release/v1.7.0` → `master` | `0ba3643`（`v1.6.0`） | 59 个文件（+7128 / -648，含本文件），合并提交 `c7d2b2a` |
+| `Linmord/fanqie-desktop`（前端） | [#8](https://github.com/Linmord/fanqie-desktop/pull/8) `feat/offline-downloads-reader-ux` → `main` | `67b7df0` | 73 个文件（+18360 / -1352） |
+| `Linmord/fanqie-go`（网关 / 桌面壳） | [#6](https://github.com/Linmord/fanqie-go/pull/6) `feat/offline-downloads-pure-go-media` → `master` | `449e051` | 66 个文件（+7375 / -1743） |
 
-本版是 `v1.6.0` 之后累计多轮本地构建与手测后的正式整理版。除功能改动外，已清理不属于源码的探针输出（`audioalgo_*.json`、`probe_hit.json`、`cmd/rankprobe/`），并恢复 `cmd/fanqie-server/webdist/.gitkeep`。
+本版在 `v1.7.0` 基础上完成剧场三栏、无边框画中画、下载中心与离线媒体链路，并统一通过 `release/v2.0.0` PR 完成版本号、README 与发布说明更新。
 
 ## 2. 核心变更
 
 对外可读的完整版本说明见 `.github/public-release-notes.md`，下面按工程模块列出审阅重点。
 
-### 账号、设备与数据隔离
-- 新增多账号账号簿（`accounts.json`）及登录、切换、移除、取消扫码流程；旧 `account.json` 保持镜像兼容。
-- 账号级设备指纹：`accountStore` 保存每个账号的指纹与 DID/IID，切号时按账号画像重新注册并防止复用同一组指纹；超过 4 个账号自动派生不同分辨率 / DPI / 构建号。
-- 设置新增设备指纹页：自动注册 / 固定身份、4 组预置画像、自定义参数编辑、重新生成指纹。
-- 设备池失效设备自动暂停并持久化，轮换时跳过；v5 取流使用独立状态账本。
-- 前端新增账号作用域与账号状态桶；短剧清晰度 / 倍速 / 比例 / 弹幕 / 音量、短剧进度与竖屏、听书记录、历史缓存、侧栏标签等按账号隔离。
+### 短剧剧场与播放器
+- 重构 `.drama-page.theater-mode` 为三栏响应式剧场：简介栏、播放器、探索栏按窗体宽度自适应；侧栏默认保留贴边 peek，点击平滑滑出与收回，窗口缩放不溢出、不整栏消失。
+- 竖屏播放器保持可用高度、横屏保持可用宽度；页内全屏与系统全屏下调整左右栏、播放器控件与选集抽屉布局，选集居中且不被侧栏覆盖，全屏点击侧栏外部关闭。
+- 播放器整合原著链接、选集、收藏、赞、评、下载、弹幕与上一集/下一集/切屏；控制区随进度条隐藏，全屏下「简」「探」保持可用。
+- 修复键盘空格暂停/继续、方向键控制与 0.5x–3x 倍速；倍速、弹幕、画面比例、音量与进度按账号记忆。
+- 修复系列剧切季/切集映射、其他改编分组、右侧栏顺序与「其他改编」分组展示、评论徽章与表情弹幕渲染。
 
-### 发现、榜单与书籍详情
-- 推荐页新增「听书」频道与「听书榜」：听书频道走 `bookmall/tab` + `cell/change` 推荐流，听书榜走实时热度榜；榜单缓存版本与展示同步更新。
-- 听书书籍直达正文并自动分流真人主播 / AI 朗读；有声版通过 `audioOrigin` 反查原小说，详情 / 榜单侧优先带出 `novelId`。
-- 漫画榜改单请求读取服务端 `tab_index`，移除逐本详情复核；设备未下发漫画 tab 时自动换设备重试。短剧榜减少定位请求并批量取页。
-- `BookInfo` 切到 `/bookapi/detail/v1/`；云书架兼容有声书条目与类型化移除。
+### 无边框画中画
+- 新增 `cmd/fanqie-app/pip_window.go`：Windows 独立置顶 WebView2 顶层窗口，DWM 圆角、无边框、原生拖动/缩放，提供 `goPipIsOpen` 心跳与窗口自愈；非 Windows 平台由 `pip_window_other.go` 提供空实现以保持交叉编译。
+- 主窗体退出时回收 PiP 窗口与服务端进程；`WM_DESTROY` 处理避免多 WebView 残留进程。
+- 前端 `DramaPipOverlay` 支持弹幕层、0.5x–3x 倍速、弹幕开关、自动隐藏工具条、关闭与缩放拖动；通过 `pip=1` 与 `fanqie:player-prefs` / `fanqie:pip-prefs` 和主播放器双向同步，主窗体最小化仍持续播放，切集/跨季可继续。
 
-### 短剧
-- 官网公开回退取址 + 明文 H.264 Range 代理（`drama_web.go`、`drama_proxy.go`），含 `vid_list` 对齐 `v1_` 视频 id；公开源不可用集数做一次快速兜底并返回明确错误。
-- 新版 v5 取流签名（`internal/appsign/v5.go`、`appapi/video_v5*.go`）与多清晰度解析；`dramaResolutions` 接口、`_qualities` 侧车、按清晰度独立缓存及旧无后缀缓存兼容。
-- 播放器内随时切换清晰度并保持进度；设置里的分辨率改为默认偏好；显式档位不静默降级，缺档时给出重试与准确提示。
-- 下载 / 解密 / 转码并行合并、真实进度广播、单集队列、下一集预热、切季自动续播；`/drama-progress` 对接四点加载 + 玻璃卡遮罩。
-- 「其他改编」批量探活、多季与其他剧分类聚合、折叠展开、封面缓存、漫画听书跳原小说；短剧评论 / 弹幕 / 表情 / 徽标与空包重试完善。
+### 下载中心与离线
+- 新增 `/downloads` 页面、`DownloadTasks` 全局任务条、`downloadCenter` / `downloadMetrics` / `downloadRestore` 服务与 `offlineDownloads` 状态管理。
+- 统一短剧、听书、漫画任务的队列、进度、速度/ETA、暂停、继续、取消、失败重试、重启恢复与清除；支持选集/范围/清晰度。
+- 书架补充章节/集数进度、更新角标与批量删除进度/中止；已缓存漫画与听书音频离线页兼容，旧缓存与旧设置迁移。
+- 短剧按清晰度独立缓存、下一集预热与切季自动续播；播放优先最高已缓存档，显式选档不静默降级。
 
-### 听书、主播与阅读器
-- 听书音色按书持久到应用状态，解决桌面随机端口导致 `localStorage` 重启丢失；AI / 真人主播自动识别，AI 书隐藏主播分集与口播稿。
-- 主播口播稿全屏页、跟读暂停与恢复、统一音量控制；字幕窗口改用 `cue.start/end`，修正切集、跨章与段落高亮映射。
-- 迷你播放器贴边收起为侧边标签，口播稿与阅读页自动避让。
-- 阅读器四角热区 portal 到 body 并置顶；侧边翻页热区按几何绕开正文段落；开书动画改为摊开书本持续翻页；指针静止隐藏提示与光标。
-- 全局导航栈、左上角返回热区与右上角全屏热区：推荐页作为起点，返回逐级回退，深链自动补起点，阅读器保留自身四角手势。
+### 纯 Go 媒体链路
+- 移除 ffmpeg / ffprobe 外部组件配置与调用；新增 `internal/dramavid/cenc.go`、`direct.go`、`probe.go`、`vvc.go` 与 `cmd/fanqie-server/drama_cenc.go`，完成 CENC Range 解密直出、H.264 缓存、HEVC/VVC 探测与 VVC 封装规范化。
+- 新增 `github.com/gen2brain/h265 v0.3.3` 依赖；短剧官网公开回退与新版 App v5 签名取流并存，多档清晰度与 Range 缓存路径完整。
+- 前端新增 `wasm/bvc2/`、`public/workers/bvc2-worker.js` 与 `dramaTranscode.ts`，将 VVC/HEVC 本地片源转为 H.264/AAC；FFmpeg（LGPL）与 x264（GPL）许可已写入 `THIRD_PARTY_NOTICES.md`。
+- `/heic-img` 兼容 CDN 直接返回 JPEG、PNG/GIF 纯 Go 转 JPEG，修复 `.heic` 头像/配图 502；补齐跨域与缓存测试。
 
-### 视觉与交互
-- 重做「开源与关于」弹窗（品牌头图、更新状态卡、外链宫格、参考项目、免责声明）。
-- 统一加载体系：`InlineLoading` 四点动画 + 文案 + 主题玻璃卡，全局 `.ant-spin-dot-item` 跟随主题强调色；短剧准备遮罩、搜索、改编加载、设置统计等统一使用。
-- 关于、背景、设置、书架批量操作等页面适配浅色 / 深色与全部阅读主题；批量删除增加实时进度与中止。
+### 阅读、听书与界面
+- 阅读器完善双页/自动阅读布局、返回优先级、四角与侧边热区避让正文、开书翻页动画与离线缓存面板。
+- 听书/真人主播识别、口播稿全屏、字幕 cue 同步、统一音量控制与迷你播放器贴边收起。
+- 统一四点加载动画、消息提示、更新检查与玻璃卡片弹出层；重做「开源与关于」弹窗并适配浅深色与全部阅读主题。
 
 ## 3. 接口与兼容性
 
-### 新增 WebSocket 方法
-- `audioOrigin`
-- `dramaResolutions`
-- `dramaProbeBatch`
-- `listAccounts`、`switchAccount`、`removeAccount`、`cancelLogin`
-- `deviceRegistration`、`renewDevice`、`setDeviceIdentity`、`updateDeviceProfile`
+### 前端路由与入口
+- 新增 `/downloads` 下载中心与全局下载任务入口。
+- 新增 `DramaPipOverlay` 画中画页面模式（`?pip=1`），与主播放器通过 `fanqie:player-prefs` / `fanqie:pip-prefs` 同步。
 
-### 新增 HTTP 路由
-- `GET /heic-img?url=...`：评论头像 / 配图的 HEIC → JPEG 转换与缓存
-- `GET /drama-progress?videoId=...&q=...`：短剧准备 / 下载 / 转码进度
+### 网关 / 桌面壳
+- 新增 `cmd/fanqie-app/pip_window*.go`，Windows 使用独立置顶 WebView2 窗口；其他平台保留 stub。
+- 增加媒体 CENC 解密、H.264 缓存、HEVC/VVC 探测与 VVC 规范化逻辑；`/heic-img` 行为增强并保持既有 URL 接口。
+- `go.mod` 新增纯 Go H.265 依赖 `github.com/gen2brain/h265 v0.3.3`。
 
 ### 数据与迁移
-- `account.json` 继续写入当前账号，`accounts.json` 存放多账号；旧版本回退后仍可读到当前账号。
-- 旧 `device.json` 可直接读取，新字段（暂停信息、v5 状态、替换原因等）按默认值兼容。
-- 旧短剧无后缀缓存可被新清晰度解析兼容；新分档缓存使用 `_<label>` 后缀，旧版本忽略未知文件。
-- 旧版全局 `appState` 播放 / 历史键迁移到当前账号桶，其他账号不串数据。
-- `package.json`、`package-lock.json`、`version.json` 统一为 `1.7.0`；更新说明与公开 Release 保持一致。
+- `package.json`、`package-lock.json`、`version.json` 统一为 `2.0.0`；版本说明与公开 Release 保持一致。
+- 旧账号、书架、下载缓存、清晰度无后缀缓存与旧版播放偏好保持兼容；新增的画中画/剧场/离线状态不破坏旧数据。
+- 版本历史与回滚：`v1.7.0` 为上一稳定版本；本版不删除旧数据，回退时忽略未知字段即可。
 
 ## 4. 验证记录
 
 ### 自动化校验（本机）
-- 前端：`npm run typecheck` ✅
-- 前端：`npm test` ✅（55 项通过）
-- 前端：`npm run build` ✅
-- 后端：变更 / 新增 Go 文件 `gofmt` 检查 ✅
-- 后端：`go vet ./internal/... ./cmd/fanqie-server/...` ✅
-- 后端：`go test ./internal/... ./cmd/fanqie-server/... -count=1` ✅（全部包通过）
+- 前端：`npm run typecheck` 通过
+- 前端：`npm test` 通过（81 项）
+- 后端：变更 / 新增 Go 文件 `gofmt` 通过
+- 后端：`go vet ./internal/... ./cmd/fanqie-server/...` 通过
+- 后端：`go test ./internal/... ./cmd/fanqie-server/... -count=1` 通过
 
-### 真实运行与手测
-- 短剧缓存清晰度实测：`dramaResolutions` 返回 5 档；720p / 540p / 1080p / 无 `q` 的 `/drama-stream` 均命中本地文件，自动档落到最高档。
-- 播放器分辨率菜单实测展示 5 档并可切换；设置清晰度不再导致缓存误报单路。
-- Headless Edge 真实链路：推荐 → 短剧 → 设置 → 返回短剧 → 返回推荐；推荐页为起点、深链回推荐、阅读器不叠加全局热区。
-- Headless Edge 视觉：开书翻页动画、阅读器热区层级、搜索 / 关于加载卡、主题强调色（mist 主题）。
-- 本机 Windows x64 真实接口与手测由爱月确认通过；macOS / Linux 由 CI 构建，无真机手测。
+### CI / PR
+- [x] 前端功能 PR [#8](https://github.com/Linmord/fanqie-desktop/pull/8) CI 通过（run 51166999853）并合并到 `main`
+- [x] 网关功能 PR [#6](https://github.com/Linmord/fanqie-go/pull/6) CI 通过（run 51166995435）并合并到 `master`
+- [ ] 前端 `release/v2.0.0` PR 检查通过并合并
+- [ ] 网关 `release/v2.0.0` PR 检查通过并合并
+- [ ] 打 tag `v2.0.0`，六平台构建与双仓 Release 同步完成
+- [ ] 校验两仓 Release 资产、`SHA256SUMS.txt`、`version.json` 与 `/healthz`
 
-### PR / CI / Release
-- [x] 创建前端版本 PR [#4](https://github.com/Linmord/fanqie-desktop/pull/4) 并合并到 `Linmord/fanqie-desktop:main`
-- [x] 创建网关版本 PR [#4](https://github.com/Linmord/fanqie-go/pull/4) 并合并到 `Linmord/fanqie-go:master`
-- [x] 两条 PR 的 GitHub Actions 检查通过
-- [x] 打 tag `v1.7.0`，等待六平台构建与 Release 同步完成（[run 50473159912](https://github.com/Linmord/fanqie-go/actions/runs/50473159912)）
-- [x] 校验 Release 资产、`SHA256SUMS.txt`、`version.json` 与公开仓库文案（两仓各 11 个资产，均正式发布）
-- [x] 发布完成后更新公开 README（[PR #5](https://github.com/Linmord/fanqie-desktop/pull/5)，合并提交 `c22db23`）
+### 实机验证
+- Windows x64 经多轮真实运行与手测：剧场三栏、侧栏 peek/滑出、全屏竖屏/横屏、选集抽屉、空格键与倍速、下载中心恢复、无边框画中画（拖动/缩放/最小化/同步/切集）均通过。
+- macOS / Linux 由 CI 交叉编译，未经真机手测；Linux 桌面版依赖 GTK 3 / WebKitGTK 4.1 与 glibc 2.39+。
 
-## 5. 已知限制与回滚
+## 5. 已知限制
 
-- 短剧官网公开回退仅覆盖游客开放的集数；未开放集数依赖 App v5 多清晰度通道（设备空响应时自动换设备）。
-- 评论图片转码依赖 ffmpeg 外部组件；无 ffmpeg 时该代理无法转换 HEIC。
-- 跨平台桌面版由 CI 构建，Windows x64 为本机验证平台；macOS / Linux 未经真机手测。
-- 本版不做破坏性数据删除；回滚到 `v1.6.0` 时旧逻辑会忽略 `accounts.json`、清晰度侧车与新增 app-state 键，当前账号仍由 `account.json` 提供。
+- 无边框应用内画中画仅 Windows 实现；macOS / Linux 保留平台 stub，不提供同等独立窗口。
+- VVC/HEVC 本地转码由浏览器 WebAssembly 完成，低配设备首次转码耗时可能增加；已缓存 H.264 档位不受影响。
+- macOS / Linux 桌面版由 CI 构建，未做真机手测；产物未签名，需按 README 的放行/执行权限提示操作。
 
-## 6. 实际发布信息
+## 6. 发布记录
 
-- `fanqie-desktop` PR #4：`release: v1.7.0 多账号设备身份、榜单与短剧/阅读体验升级`
-- `fanqie-go` PR #4：`release: v1.7.0 账号设备隔离、榜单与短剧/阅读体验升级`
-- 公开 Release：https://github.com/Linmord/fanqie-desktop/releases/tag/v1.7.0
-- 网关 Release：https://github.com/Linmord/fanqie-go/releases/tag/v1.7.0
+- 功能 PR：`fanqie-desktop#8`、`fanqie-go#6`
+- 发布 PR：待发布
+- 公开 Release：待 `v2.0.0` 构建完成后回填
+- 网关 Release：待 `v2.0.0` 构建完成后回填
