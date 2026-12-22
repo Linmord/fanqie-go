@@ -1,7 +1,9 @@
 name: 构建与发布
 
-# 打 tag（v*）编译六平台单文件客户端并发布到本仓库 Release；
-# 也可以在 Actions 页面手动运行，只出构建产物不发布。
+# 打 tag（v*）时：各平台并行构建前端 + 网关/桌面壳，直接上传到双仓 Release 草稿；
+# 全部产物就绪后统一生成 SHA256SUMS、发布 Release，并同步 version.json。
+# 不经过 Actions Artifacts，避免账号 Artifact 存储配额影响发版。
+# workflow_dispatch 只做编译验证，不创建 Release。
 on:
   push:
     tags:
@@ -9,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "手动构建时的版本号（如 1.2.0），不会创建 Release"
+        description: "手动构建时的版本号（如 2.0.0），不会创建 Release"
         required: false
         default: "dev"
 
@@ -23,47 +25,47 @@ env:
 
 jobs:
   # ----------------------------------------------------------------
-  # 1. 前端构建一次，六个平台共用同一份 dist（构建时拷进 webdist 内嵌进二进制）
+  # 0. tag 发布前先在双仓创建 Release 草稿，后续各平台直接上传资产
   # ----------------------------------------------------------------
-  frontend:
-    name: 构建前端
+  prepare:
+    name: 准备 Release 草稿
     runs-on: ubuntu-latest
     steps:
-      - name: 检出前端仓库
+      - name: 检出仓库
         uses: actions/checkout@v4
         with:
-          repository: ${{ env.FRONTEND_REPO }}
-          ref: ${{ env.FRONTEND_REF }}
-          path: frontend
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
 
-      - name: 安装 Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: 安装依赖
-        working-directory: frontend
-        run: npm ci --loglevel=error
-
-      - name: 构建前端
-        working-directory: frontend
-        run: npm run build:web > build.log 2>&1 || (tail -40 build.log; exit 1)
-
-      - name: 上传前端产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: web-dist
-          path: frontend/dist
-          if-no-files-found: error
+      - name: 创建或复用双仓 Release 草稿
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME}"
+          CURRENT_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)"
+          if [ -z "$CURRENT_ID" ]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "$TAG" --notes-file .github/public-release-notes.md
+          fi
+          PUBLIC_ID="$(GH_TOKEN="${PUBLIC_GH_TOKEN}" gh api --paginate \
+            "repos/${FRONTEND_REPO}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)"
+          if [ -z "$PUBLIC_ID" ]; then
+            GH_TOKEN="${PUBLIC_GH_TOKEN}" gh release create "$TAG" --repo "$FRONTEND_REPO" \
+              --draft --target main --title "$TAG" --notes-file .github/public-release-notes.md
+          fi
+          echo "Release 草稿就绪：${TAG}"
 
   # ----------------------------------------------------------------
-  # 2. 纯 Go 交叉编译：不需要 CGO，也不需要目标平台的工具链
+  # 1. 纯 Go 交叉编译：不需要 CGO，也不需要目标平台工具链
   # ----------------------------------------------------------------
   build:
     name: 编译 ${{ matrix.goos }}/${{ matrix.goarch }}
-    needs: frontend
+    needs: prepare
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -85,11 +87,27 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: 取回前端产物并放进 webdist
-        uses: actions/download-artifact@v4
+      - name: 检出前端仓库
+        uses: actions/checkout@v4
         with:
-          name: web-dist
-          path: cmd/fanqie-server/webdist
+          repository: ${{ env.FRONTEND_REPO }}
+          ref: ${{ env.FRONTEND_REF }}
+          path: frontend
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 构建前端并放进 webdist
+        run: |
+          set -eu
+          cd frontend
+          npm ci --loglevel=error
+          npm run build:web > build.log 2>&1 || (tail -40 build.log; exit 1)
+          cp -R dist/. ../cmd/fanqie-server/webdist/
 
       - name: 编译单文件客户端
         env:
@@ -108,21 +126,23 @@ jobs:
           go build -trimpath -ldflags "-s -w -X main.serverVersion=${VERSION}" -o "out/${NAME}" ./cmd/fanqie-server
           ls -lh out
 
-      - name: 上传产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: out/*
-          if-no-files-found: error
-
+      - name: 上传产物到双仓 Release 草稿
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          gh release upload "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          GH_TOKEN="${PUBLIC_GH_TOKEN}" gh release upload "$GITHUB_REF_NAME" out/* --repo "$FRONTEND_REPO" --clobber
 
   # ----------------------------------------------------------------
-  # 3. 桌面壳：cgo + 系统 WebView（Windows 用 WebView2，macOS 用 WebKit）
+  # 2. 桌面壳：cgo + 系统 WebView（Windows WebView2 / macOS WebKit）
   #    壳里内嵌对应平台的服务端可执行文件，交付物是单文件 fanqie-desktop
   # ----------------------------------------------------------------
   app:
     name: 打包桌面版 ${{ matrix.name }}
-    needs: frontend
+    needs: prepare
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -141,11 +161,28 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: 取回前端产物并放进 webdist
-        uses: actions/download-artifact@v4
+      - name: 检出前端仓库
+        uses: actions/checkout@v4
         with:
-          name: web-dist
-          path: cmd/fanqie-server/webdist
+          repository: ${{ env.FRONTEND_REPO }}
+          ref: ${{ env.FRONTEND_REF }}
+          path: frontend
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 构建前端并放进 webdist
+        shell: bash
+        run: |
+          set -eu
+          cd frontend
+          npm ci --loglevel=error
+          npm run build:web > build.log 2>&1 || (tail -40 build.log; exit 1)
+          cp -R dist/. ../cmd/fanqie-server/webdist/
 
       - name: 编译服务端与桌面壳
         shell: bash
@@ -179,30 +216,30 @@ jobs:
             -o "out/fanqie-desktop-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" ./cmd/fanqie-app
           ls -lh out
 
-      - name: 上传产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: out/*
-          if-no-files-found: error
+      - name: 上传产物到双仓 Release 草稿
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          gh release upload "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          GH_TOKEN="${PUBLIC_GH_TOKEN}" gh release upload "$GITHUB_REF_NAME" out/* --repo "$FRONTEND_REPO" --clobber
+
   # ----------------------------------------------------------------
-  # 3b. Linux 桌面壳：直接跑在 ubuntu-24.04 宿主上装 libwebkit2gtk-4.1-dev。
-  #     早期用 22.04 容器是为了 webkit2gtk-4.0，但裸容器里 apt 装 GTK+WebKit
-  #     开发包实测要 25 分钟以上；换 24.04 的 4.1 之后整条 job 约 1 分钟。
-  #     代价：产物要求 glibc 2.39，只能在 Ubuntu 24.04+ 上运行。
+  # 3. Linux 桌面壳：ubuntu-24.04 宿主上使用 WebKitGTK 4.1。
+  #    系统库装不上时不让整个发布卡死，Linux 单文件服务端仍照常发布。
   # ----------------------------------------------------------------
   app-linux:
     name: 打包桌面版 Linux x64
-    needs: frontend
-    # 系统库装不上时不要让整个发布卡死；
-    # Release 里就少一个 Linux 桌面文件，Linux 的单文件服务端照常出。
+    needs: prepare
     continue-on-error: true
     runs-on: ubuntu-24.04
     steps:
       - name: 装系统依赖
         run: |
           set -eu
-          # 镜像源偶发抖动，失败重试三次
           install() {
             for i in 1 2 3; do
               if sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"; then
@@ -214,7 +251,6 @@ jobs:
             return 1
           }
           install ca-certificates curl git build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
-          # webview_go 的 cgo 指令写死了 webkit2gtk-4.0，24.04 只有 4.1，补一个 pc 别名
           PC="$(ls /usr/lib/*/pkgconfig/webkit2gtk-4.1.pc | head -n 1)"
           sudo ln -sf "$PC" "$(dirname "$PC")/webkit2gtk-4.0.pc"
           pkg-config --modversion webkit2gtk-4.0
@@ -228,11 +264,27 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: 取回前端产物并放进 webdist
-        uses: actions/download-artifact@v4
+      - name: 检出前端仓库
+        uses: actions/checkout@v4
         with:
-          name: web-dist
-          path: cmd/fanqie-server/webdist
+          repository: ${{ env.FRONTEND_REPO }}
+          ref: ${{ env.FRONTEND_REF }}
+          path: frontend
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 构建前端并放进 webdist
+        run: |
+          set -eu
+          cd frontend
+          npm ci --loglevel=error
+          npm run build:web > build.log 2>&1 || (tail -40 build.log; exit 1)
+          cp -R dist/. ../cmd/fanqie-server/webdist/
 
       - name: 编译服务端与桌面壳
         env:
@@ -255,67 +307,87 @@ jobs:
           ls -lh out
           ldd "out/fanqie-desktop-${VERSION}-linux-amd64" | grep -Ei 'webkit|gtk' || true
 
-      - name: 上传产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-linux-amd64
-          path: out/*
-          if-no-files-found: error
+      - name: 上传产物到双仓 Release 草稿
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          gh release upload "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --clobber
+          GH_TOKEN="${PUBLIC_GH_TOKEN}" gh release upload "$GITHUB_REF_NAME" out/* --repo "$FRONTEND_REPO" --clobber
 
   # ----------------------------------------------------------------
-  # 4. 只有打 tag 才发 Release
+  # 4. 汇总草稿资产、生成校验和，然后正式发布双仓 Release
   # ----------------------------------------------------------------
   release:
     name: 发布 Release
-    needs: [build, app, app-linux]
+    needs: [prepare, build, app, app-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      # 发布说明存在 .github/public-release-notes.md，没有 checkout 就取不到这个文件，
-      # 之前 body_path 直接被忽略、Release 说明是空的。
       - name: 检出仓库
         uses: actions/checkout@v4
         with:
           sparse-checkout: .github
           sparse-checkout-cone-mode: false
 
-      - name: 收集产物
-        uses: actions/download-artifact@v4
-        with:
-          pattern: '{bin-*,app-*}'
-          path: artifacts
-          merge-multiple: true
+      - name: 下载草稿中的产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p artifacts
+          RELEASE_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${GITHUB_REF_NAME}\") | .id" | head -n 1)"
+          if [ -z "$RELEASE_ID" ]; then
+            echo "未找到 ${GITHUB_REF_NAME} 的 Release 草稿" >&2
+            exit 1
+          fi
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
+            --jq '.[] | [.id, .name] | @tsv' > assets.tsv
+          while IFS=$'\t' read -r id name; do
+            if [ -z "$id" ]; then continue; fi
+            if [ "$name" = "SHA256SUMS.txt" ]; then continue; fi
+            gh api -H "Accept: application/octet-stream" \
+              "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" > "artifacts/${name}"
+          done < assets.tsv
+          ls -lh artifacts
+          COUNT="$(find artifacts -maxdepth 1 -type f -name 'fanqie-*' | wc -l | tr -d ' ')"
+          echo "已收集产物数量：${COUNT}"
+          if [ "$COUNT" -lt 9 ]; then
+            echo "产物不足：至少需要 6 个服务端 + 3 个桌面端产物" >&2
+            exit 1
+          fi
 
       - name: 生成校验和
-        working-directory: artifacts
         run: |
-          ls -lh
-          sha256sum * > SHA256SUMS.txt
+          set -eu
+          cd artifacts
+          sha256sum fanqie-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: 创建 Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: ${{ github.ref_name }}
-          body_path: .github/public-release-notes.md
-          files: artifacts/*
+      - name: 上传校验和到双仓 Release 草稿
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          gh release upload "$GITHUB_REF_NAME" artifacts/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          GH_TOKEN="${PUBLIC_GH_TOKEN}" gh release upload "$GITHUB_REF_NAME" artifacts/SHA256SUMS.txt --repo "$FRONTEND_REPO" --clobber
 
-      # 私有仓编出来的二进制，同步一份到公开的前端仓库，那边才是用户的下载入口。
-      # 跨仓发布用不了默认 GITHUB_TOKEN（它只对当前仓库有权限），所以走 PUBLIC_RELEASE_TOKEN。
-      - name: 同步到公开仓库
-        uses: softprops/action-gh-release@v2
-        with:
-          repository: ${{ env.FRONTEND_REPO }}
-          token: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          target_commitish: main
-          body_path: .github/public-release-notes.md
-          files: artifacts/*
-          fail_on_unmatched_files: true
+      - name: 发布双仓 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft=false --latest --title "$GITHUB_REF_NAME" --notes-file .github/public-release-notes.md
+          GH_TOKEN="${PUBLIC_GH_TOKEN}" gh release edit "$GITHUB_REF_NAME" --repo "$FRONTEND_REPO" \
+            --draft=false --latest --title "$GITHUB_REF_NAME" --notes-file .github/public-release-notes.md
 
-      # version.json 是「检查更新」用的数据文件，里面只有版本号和一句说明。
-      # 发版时自动写回公开仓，免得每次手改一行再提交一次。
+      # version.json 是「检查更新」用的数据文件，发版时自动写回公开仓。
       - name: 同步 version.json 到公开仓库
         continue-on-error: true
         env:
@@ -323,7 +395,6 @@ jobs:
         run: |
           set -eu
           VERSION="${GITHUB_REF_NAME#v}"
-          # 约定：第 3 个非空行是一句话版本摘要，只取这一整行，避免截断摘要或混入后续小标题/条目。
           NOTES="$(awk 'NF { n++ } n == 3 { print; exit }' .github/public-release-notes.md)"
           if [ -z "$NOTES" ]; then
             echo "未找到版本摘要：public-release-notes.md 需要至少 3 个非空行" >&2
