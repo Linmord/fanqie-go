@@ -1,6 +1,7 @@
 package appapi
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ const (
 	VideoModelPathV2 = "/novel/player/video_model/v1/"
 	// VideoContentTypeDrama 短剧的内容类型，App 端固定 1004。
 	VideoContentTypeDrama = 1004
+	// DramaActionSetPath 短剧分集点赞/取消点赞。
+	DramaActionSetPath = "/reading/ugc/action/set/v1/"
 )
 
 // PLAYER_HOST 新版播放 RPC 的部署域名；a/b/c 三个入口实测都可用，固定 b 减少漂移。
@@ -110,6 +113,36 @@ func (a *AppApi) VideoSeriesV2Host(seriesID, fromVID string, contentType int, ho
 		host = PLAYER_HOST
 	}
 	return a.PostAPPBase(host, VideoDetailPathV2, nil, marshalBody(body), cookie)
+}
+
+// DramaLike 给短剧当前分集点赞或取消点赞（object_type=6 为 Item，action_type=3/4）。
+func (a *AppApi) DramaLike(videoID string, like bool, cookie string) error {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return errors.New("video_id 不能为空")
+	}
+	actionType := 4
+	if like {
+		actionType = 3
+	}
+	body := marshalBody(map[string]any{
+		"object_id":       videoID,
+		"object_type":     6,
+		"action_type":     actionType,
+		"action_category": 1,
+	})
+	_, err := a.PostAPPBase(COMMENT_HOST, DramaActionSetPath, nil, body, cookie)
+	if err != nil && like && isDramaLikeDuplicateError(err) {
+		return nil
+	}
+	return err
+}
+
+func isDramaLikeDuplicateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "DIGG_DUPLICATE_ADD_ERROR")
 }
 
 func videoSeriesV2Body(seriesID, fromVID string, contentType int) map[string]any {

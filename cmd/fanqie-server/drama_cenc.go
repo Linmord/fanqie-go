@@ -230,7 +230,7 @@ func fetchDramaUpstreamRange(ctx context.Context, url string, start, end int64) 
 	}
 }
 
-func parseDramaCencRange(header string, total, chunk int64) (start, end int64, partial, ok bool) {
+func parseDramaCencRange(header string, total int64) (start, end int64, partial, ok bool) {
 	if total <= 0 {
 		return 0, 0, false, false
 	}
@@ -279,9 +279,6 @@ func parseDramaCencRange(header string, total, chunk int64) (start, end int64, p
 			end = e
 		}
 	}
-	if chunk > 0 && end-start+1 > chunk {
-		end = start + chunk - 1
-	}
 	return start, end, true, true
 }
 
@@ -316,19 +313,26 @@ func writeDramaCencHeaders(w http.ResponseWriter, start, end, total int64, parti
 }
 
 // proxyDramaCencStream 把 CENC 加密的 HEVC/H.264 片源按浏览器 Range 边取边解密。
-// 在写出响应头之前失败会返回 false，让调用方退回原来的下载转码兜底。
+// 在写出响应头之前失败会返回 false，让调用方退回本地解密成品兜底。
 func (g *gateway) proxyDramaCencStream(w http.ResponseWriter, r *http.Request, videoID, quality string, src webapi.DramaSource) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
-	keyHex, err := dramavid.KeyHex(src.SpadeA)
-	if err != nil {
-		log.Printf("短剧 %s CENC 密钥推导失败: %v", videoID, err)
-		return false
+	decodeKey := func(source webapi.DramaSource) ([]byte, bool) {
+		keyHex, keyErr := dramavid.KeyHex(source.SpadeA)
+		if keyErr != nil {
+			log.Printf("短剧 %s CENC 密钥推导失败: %v", videoID, keyErr)
+			return nil, false
+		}
+		key, decErr := hex.DecodeString(keyHex)
+		if decErr != nil || len(key) != 16 {
+			log.Printf("短剧 %s CENC 密钥格式不对", videoID)
+			return nil, false
+		}
+		return key, true
 	}
-	key, err := hex.DecodeString(keyHex)
-	if err != nil || len(key) != 16 {
-		log.Printf("短剧 %s CENC 密钥格式不对", videoID)
+	key, ok := decodeKey(src)
+	if !ok {
 		return false
 	}
 	entry, err := loadDramaCencEntry(r.Context(), videoID, quality, src, key, false)
@@ -346,8 +350,9 @@ func (g *gateway) proxyDramaCencStream(w http.ResponseWriter, r *http.Request, v
 	if !isBrowserPlayableDramaCodec(codec) {
 		return false
 	}
+	w.Header().Set("X-Drama-Codec", dramaCodecHeader(codec))
 	rangeHeader := strings.TrimSpace(r.Header.Get("Range"))
-	start, end, partial, ok := parseDramaCencRange(rangeHeader, entry.total, dramaCencChunkSize)
+	start, end, partial, ok := parseDramaCencRange(rangeHeader, entry.total)
 	if !ok {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", entry.total))
 		http.Error(w, "请求的 Range 无效", http.StatusRequestedRangeNotSatisfiable)
@@ -357,35 +362,50 @@ func (g *gateway) proxyDramaCencStream(w http.ResponseWriter, r *http.Request, v
 		writeDramaCencHeaders(w, start, end, entry.total, partial)
 		return true
 	}
-	firstEnd := end
-	if firstEnd-start+1 > dramaCencChunkSize {
-		firstEnd = start + dramaCencChunkSize - 1
+	refreshSource := func() bool {
+		if g.svc == nil {
+			return false
+		}
+		webapi.ForgetDramaModel(videoID)
+		fresh, freshErr := g.svc.DramaSource(videoID, quality)
+		if freshErr != nil || fresh.URL == "" || !fresh.Encrypt {
+			return false
+		}
+		freshKey, keyOK := decodeKey(fresh)
+		if !keyOK {
+			return false
+		}
+		next, loadErr := loadDramaCencEntry(r.Context(), videoID, quality, fresh, freshKey, true)
+		if loadErr != nil {
+			return false
+		}
+		nextCodec := fresh.Codec
+		if next.plan != nil && next.plan.VideoCodec() != "" {
+			nextCodec = next.plan.VideoCodec()
+		}
+		if !isBrowserPlayableDramaCodec(nextCodec) {
+			return false
+		}
+		entry = next
+		return true
 	}
+	chunkEnd := func(from int64) int64 {
+		limit := from + dramaCencChunkSize - 1
+		if limit > end {
+			limit = end
+		}
+		return limit
+	}
+	firstEnd := chunkEnd(start)
 	buf, err := fetchDramaCencChunk(r.Context(), entry, start, firstEnd)
 	if err != nil {
-		webapi.ForgetDramaModel(videoID)
-		if fresh, ferr := g.svc.DramaSource(videoID, quality); ferr == nil && fresh.URL != "" {
-			if ne, nerr := loadDramaCencEntry(r.Context(), videoID, quality, fresh, key, true); nerr == nil {
-				entry = ne
-				if entry.plan != nil {
-					codec = entry.plan.VideoCodec()
-				}
-				if codec == "" {
-					codec = fresh.Codec
-				}
-				if !isBrowserPlayableDramaCodec(codec) {
-					return false
-				}
-				start, end, partial, ok = parseDramaCencRange(rangeHeader, entry.total, dramaCencChunkSize)
-				if !ok {
-					return false
-				}
-				firstEnd = end
-				if firstEnd-start+1 > dramaCencChunkSize {
-					firstEnd = start + dramaCencChunkSize - 1
-				}
-				buf, err = fetchDramaCencChunk(r.Context(), entry, start, firstEnd)
+		if refreshSource() {
+			start, end, partial, ok = parseDramaCencRange(rangeHeader, entry.total)
+			if !ok {
+				return false
 			}
+			firstEnd = chunkEnd(start)
+			buf, err = fetchDramaCencChunk(r.Context(), entry, start, firstEnd)
 		}
 	}
 	if err != nil {
@@ -394,24 +414,23 @@ func (g *gateway) proxyDramaCencStream(w http.ResponseWriter, r *http.Request, v
 		}
 		return false
 	}
+	streamTotal := entry.total
 	writeDramaCencHeaders(w, start, end, entry.total, partial)
 	if len(buf) > 0 {
 		if _, werr := w.Write(buf); werr != nil {
 			return true
 		}
 	}
-	if partial {
-		return true
-	}
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
 	for next := start + int64(len(buf)); next <= end; {
-		chunkEnd := next + dramaCencChunkSize - 1
-		if chunkEnd > end {
-			chunkEnd = end
+		part, perr := fetchDramaCencChunk(r.Context(), entry, next, chunkEnd(next))
+		if perr != nil {
+			if refreshSource() && streamTotal == entry.total {
+				part, perr = fetchDramaCencChunk(r.Context(), entry, next, chunkEnd(next))
+			}
 		}
-		part, perr := fetchDramaCencChunk(r.Context(), entry, next, chunkEnd)
 		if perr != nil {
 			if !isCanceled(r.Context(), perr) {
 				log.Printf("短剧 %s CENC 续流失败: %v", videoID, perr)

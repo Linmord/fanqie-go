@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	webview "github.com/webview/webview_go"
@@ -16,7 +18,16 @@ import (
 const appTitle = "番茄小说"
 
 func main() {
-	log.SetFlags(0)
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	initDesktopLog()
+	webviewArgs := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+	if webviewArgs == "" {
+		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--autoplay-policy=no-user-gesture-required")
+	} else if !strings.Contains(webviewArgs, "--autoplay-policy") {
+		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", strings.TrimSpace(webviewArgs)+" --autoplay-policy=no-user-gesture-required")
+	}
+	log.Printf("壳启动 pid=%d exe=%s", os.Getpid(), os.Args[0])
+	defer log.Printf("壳退出 pid=%d", os.Getpid())
 
 	// 1. 找一个空闲端口
 	port, err := freePort()
@@ -42,6 +53,7 @@ func main() {
 		fatal("启动服务端失败: %v", err)
 	}
 	defer stopServer(cmd)
+	log.Printf("服务端已启动 pid=%d 端口=%d 路径=%s", cmd.Process.Pid, port, serverPath)
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, token)
 	if err := waitHealthy(port, 30*time.Second); err != nil {
@@ -59,8 +71,28 @@ func main() {
 	applyWindowIcon(w)
 	// 真全屏：把窗口切进系统级全屏的绑定，必须在 Navigate 之前挂上
 	installShell(w)
+	// 自建无边框画中画窗口的桥接
+	bindPip(w)
 	w.Navigate(url)
+	log.Printf("窗口已创建，进入 webview.Run")
 	w.Run()
+	pipMgr.shutdown(1500 * time.Millisecond)
+	log.Printf("webview.Run 返回（窗口已被关闭或消息循环结束）")
+}
+
+// initDesktopLog 把壳日志落到 fanqie-app 缓存目录，GUI 进程没有控制台也能事后排查退出原因。
+func initDesktopLog() {
+	dir := cacheDir()
+	path := filepath.Join(dir, "desktop.log")
+	if st, err := os.Stat(path); err == nil && st.Size() > 1<<20 {
+		_ = os.Remove(path + ".1")
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	log.SetOutput(f)
 }
 
 func freePort() (int, error) {

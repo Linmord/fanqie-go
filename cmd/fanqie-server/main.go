@@ -274,9 +274,11 @@ func main() {
 	mux.HandleFunc("/audio-progress", g.handleAudioProgress())
 	mux.HandleFunc("/audio-cache/stats", g.handleAudioCacheStats())
 	mux.HandleFunc("/audio-cache/clear", g.handleAudioCacheClear(tk))
-	// 短剧：HEVC/H.264 的 CENC 源按 Range 纯 Go 解密直出，VVC 才回退本地转码；
+	// 短剧：HEVC/H.264 的 CENC 源按 Range 纯 Go 解密直出，VVC 无损标准化后落本地；
 	// 成品落在 <root>/data/drama 下，第二次起直接发文件（支持 Range）。
 	mux.HandleFunc("/drama-stream/", g.handleDramaStream())
+	mux.HandleFunc("/drama-source/", g.handleDramaSource())
+	mux.HandleFunc("/drama-cache/", g.handleDramaCacheUpload())
 	// 短剧准备进度：下载/处理成品的实时百分比
 	mux.HandleFunc("/drama-progress", g.handleDramaProgress())
 	// 离线封面：下载离线时顺手把封面落盘，断网时详情页 / 书架指到这里，
@@ -302,7 +304,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           withCrossOriginIsolation(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -699,6 +701,17 @@ func truthy(p map[string]any, k string) bool {
 		return s == "1" || s == "true" || s == "yes"
 	}
 	return false
+}
+
+// withCrossOriginIsolation 为页面和静态资源统一加上跨源隔离响应头，
+// 让浏览器开启 SharedArrayBuffer，供 bvc2 WASM 多线程转码使用。
+func withCrossOriginIsolation(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Embedder-Policy", "credentialless")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // spaHandler 托管前端文件（磁盘目录或编进二进制的产物都行），

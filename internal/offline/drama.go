@@ -223,6 +223,100 @@ func mappedDramaEpisodes() map[string]DramaMeta {
 	return out
 }
 
+// DramaEpisodeMeta 是一集在离线映射里的视频 id 与集号。
+type DramaEpisodeMeta struct {
+	VideoID string
+	Index   int
+}
+
+// DramaSeriesData 是一部剧在离线映射里的元信息与全部分集（不保证每集都有本地文件）。
+type DramaSeriesData struct {
+	SeriesID     string
+	Title        string
+	Cover        string
+	EpisodeCount int
+	Episodes     []DramaEpisodeMeta
+}
+
+// DramaSeriesEpisodes 按剧聚合离线映射（manifest + catalog 快照）里的全部分集。
+// 只读本地映射，不访问网络；断网打开已下载短剧时用它重建分集表。
+func DramaSeriesEpisodes(seriesID string) (DramaSeriesData, bool) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return DramaSeriesData{}, false
+	}
+	mappings := mappedDramaEpisodes()
+	out := DramaSeriesData{SeriesID: seriesID}
+	for videoID, meta := range mappings {
+		if strings.TrimSpace(meta.SeriesID) != seriesID {
+			continue
+		}
+		videoID = strings.TrimSpace(videoID)
+		if !validDramaFileID(videoID) {
+			continue
+		}
+		if out.Title == "" {
+			out.Title = strings.TrimSpace(meta.Title)
+		}
+		if out.Cover == "" {
+			out.Cover = strings.TrimSpace(meta.Cover)
+		}
+		if meta.EpisodeCount > out.EpisodeCount {
+			out.EpisodeCount = meta.EpisodeCount
+		}
+		out.Episodes = append(out.Episodes, DramaEpisodeMeta{VideoID: videoID, Index: meta.Index})
+	}
+	if len(out.Episodes) == 0 {
+		return DramaSeriesData{}, false
+	}
+	sort.SliceStable(out.Episodes, func(i, j int) bool {
+		ai, aj := out.Episodes[i].Index, out.Episodes[j].Index
+		if ai <= 0 {
+			ai = 1 << 30
+		}
+		if aj <= 0 {
+			aj = 1 << 30
+		}
+		if ai != aj {
+			return ai < aj
+		}
+		return out.Episodes[i].VideoID < out.Episodes[j].VideoID
+	})
+	// manifest 里个别条目可能还没写集号或重复（书架先占位、后台补全未完成），
+	// 补成不与已有集号冲突的顺序号，避免 rails / 进度算乱。
+	reserved := make(map[int]bool, len(out.Episodes))
+	for _, ep := range out.Episodes {
+		if ep.Index > 0 {
+			reserved[ep.Index] = true
+		}
+	}
+	assigned := make(map[int]bool, len(out.Episodes))
+	next := 1
+	maxIndex := 0
+	for i := range out.Episodes {
+		idx := out.Episodes[i].Index
+		if idx <= 0 || assigned[idx] {
+			for reserved[next] || assigned[next] {
+				next++
+			}
+			idx = next
+			reserved[idx] = true
+		}
+		assigned[idx] = true
+		out.Episodes[i].Index = idx
+		if idx > maxIndex {
+			maxIndex = idx
+		}
+	}
+	if out.EpisodeCount < maxIndex {
+		out.EpisodeCount = maxIndex
+	}
+	if out.EpisodeCount < len(out.Episodes) {
+		out.EpisodeCount = len(out.Episodes)
+	}
+	return out, true
+}
+
 // DramaSeriesID 返回一集已知的归属短剧，供新缓存按剧分目录。
 func DramaSeriesID(videoID string) string {
 	videoID = strings.TrimSpace(videoID)
@@ -329,6 +423,31 @@ func catalogDramaMeta(book map[string]any, chapters []any, seriesID string) Dram
 	return meta
 }
 
+// dramaMappingForFile 把成品文件名（已去 .mp4）对回 manifest。下载成品可能带
+// 清晰度后缀（<id>_720p.mp4），H.264 衍生缓存还会多一层 .h264
+// （<id>_720p.h264.mp4、<id>.h264.mp4）。这些都属于同一集，不能因为文件名带
+// 后缀就在离线书架里漏掉。
+func dramaMappingForFile(mappings map[string]DramaMeta, stem string) (string, DramaMeta, bool) {
+	stem = strings.TrimSpace(stem)
+	if stem == "" {
+		return "", DramaMeta{}, false
+	}
+	if strings.HasSuffix(strings.ToLower(stem), ".h264") {
+		stem = stem[:len(stem)-len(".h264")]
+	}
+	if meta, ok := mappings[stem]; ok {
+		return stem, meta, true
+	}
+	for i := strings.LastIndex(stem, "_"); i > 0; {
+		prefix := stem[:i]
+		if meta, ok := mappings[prefix]; ok {
+			return prefix, meta, true
+		}
+		i = strings.LastIndex(prefix, "_")
+	}
+	return "", DramaMeta{}, false
+}
+
 // DramaList 按 seriesId 聚合磁盘上的短剧 mp4。只有至少存在一个真实文件时才返回。
 func DramaList() []DramaItem {
 	mappings := mappedDramaEpisodes()
@@ -340,7 +459,7 @@ func DramaList() []DramaItem {
 		title        string
 		cover        string
 		episodeCount int
-		episodes     int
+		episodes     map[string]struct{}
 		bytes        int64
 		updatedAt    int64
 	}
@@ -355,13 +474,10 @@ func DramaList() []DramaItem {
 		if !strings.HasSuffix(lower, ".mp4") || strings.HasSuffix(lower, ".part.mp4") {
 			return nil
 		}
-		videoID := strings.TrimSuffix(name, filepath.Ext(name))
-		if !validDramaFileID(videoID) {
-			return nil
-		}
-		meta, ok := mappings[videoID]
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
 		// 没有 manifest 归属的 mp4 绝不猜剧名。旧版按父目录纯数字回退，会把
 		// 早期 _items/<videoId>/<videoId>.mp4 显示成以 videoId 为标题的无名剧。
+		videoID, meta, ok := dramaMappingForFile(mappings, stem)
 		if !ok || meta.SeriesID == "" {
 			return nil
 		}
@@ -371,7 +487,7 @@ func DramaList() []DramaItem {
 		}
 		item := bySeries[meta.SeriesID]
 		if item == nil {
-			item = &aggregate{}
+			item = &aggregate{episodes: map[string]struct{}{}}
 			bySeries[meta.SeriesID] = item
 		}
 		if item.title == "" && meta.Title != "" {
@@ -383,7 +499,7 @@ func DramaList() []DramaItem {
 		if meta.EpisodeCount > item.episodeCount {
 			item.episodeCount = meta.EpisodeCount
 		}
-		item.episodes++
+		item.episodes[videoID] = struct{}{}
 		item.bytes += info.Size()
 		if updated := info.ModTime().UnixMilli(); updated > item.updatedAt {
 			item.updatedAt = updated
@@ -393,9 +509,10 @@ func DramaList() []DramaItem {
 
 	out := make([]DramaItem, 0, len(bySeries))
 	for seriesID, item := range bySeries {
+		episodes := len(item.episodes)
 		episodeCount := item.episodeCount
-		if episodeCount < item.episodes {
-			episodeCount = item.episodes
+		if episodeCount < episodes {
+			episodeCount = episodes
 		}
 		title := item.title
 		if title == "" {
@@ -406,7 +523,7 @@ func DramaList() []DramaItem {
 			Title:        title,
 			Cover:        item.cover,
 			EpisodeCount: episodeCount,
-			Cached:       item.episodes,
+			Cached:       episodes,
 			Bytes:        item.bytes,
 			UpdatedAt:    item.updatedAt,
 		})
@@ -418,6 +535,44 @@ func DramaList() []DramaItem {
 		return out[i].SeriesID < out[j].SeriesID
 	})
 	return out
+}
+
+func removeDramaFlatSeriesFiles(mappings map[string]DramaMeta, seriesID string) error {
+	var firstErr error
+	dirs := []string{
+		dramaDir(),
+		filepath.Join(dramaDir(), "_items"),
+	}
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(strings.ToLower(name), ".mp4") {
+				continue
+			}
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			_, meta, ok := dramaMappingForFile(mappings, stem)
+			if !ok || meta.SeriesID != seriesID {
+				continue
+			}
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 func removeDramaSeries(seriesID string) (bool, error) {
@@ -455,6 +610,11 @@ func removeDramaSeries(seriesID string) (bool, error) {
 		}
 	}
 	if err := removeDramaSeriesDir(seriesID); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	// 旧版平铺在 drama/ 或 _items/ 的清晰度成品、.h264 缓存也要一起清掉，
+	// 否则删完离线记录后 DramaList 还会把它们重新聚出来。
+	if err := removeDramaFlatSeriesFiles(mapped, seriesID); err != nil && firstErr == nil {
 		firstErr = err
 	}
 

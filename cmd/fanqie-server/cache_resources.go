@@ -159,7 +159,7 @@ func cachePathPart(rel string, index int) string {
 
 func cacheBaseID(name string) string {
 	lower := strings.ToLower(name)
-	for _, suffix := range []string{".v2.ogg", ".tmp.m4a", ".part.mp4", ".enc.part", ".ogg", ".m4a", ".mp4", ".img", ".meta", ".json", ".part", ".tmp"} {
+	for _, suffix := range []string{".h264.mp4", ".v2.ogg", ".tmp.m4a", ".part.mp4", ".enc.part", ".ogg", ".m4a", ".mp4", ".img", ".meta", ".json", ".part", ".tmp"} {
 		if strings.HasSuffix(lower, suffix) {
 			return name[:len(name)-len(suffix)]
 		}
@@ -678,7 +678,7 @@ func listDramaResources(titles map[string]string) []cacheResource {
 		r.add(file)
 	}
 	for _, id := range group.order {
-		group.resources[id].finish(group.root, "短剧分集与转码临时文件")
+		group.resources[id].finish(group.root, "短剧分集与临时文件")
 	}
 	return group.list()
 }

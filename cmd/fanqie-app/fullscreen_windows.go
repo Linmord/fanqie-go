@@ -3,6 +3,7 @@
 package main
 
 import (
+	"log"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -24,6 +25,7 @@ var (
 	procGetWndRect  = fqUser32.NewProc("GetWindowRect")
 	procSetWndPtr   = fqUser32.NewProc("SetWindowLongPtrW")
 	procCallWndProc = fqUser32.NewProc("CallWindowProcW")
+	procPostQuitMsg = fqUser32.NewProc("PostQuitMessage")
 
 	fqMu    sync.Mutex
 	fqSaved *fqWindow
@@ -72,6 +74,13 @@ type fqMonitorInfo struct {
 var fqWndProc = syscall.NewCallback(fqWindowProc)
 
 func fqWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	if msg == 0x0010 {
+		log.Printf("窗口收到 WM_CLOSE (hwnd=%#x)", hwnd)
+	} else if msg == 0x0002 {
+		log.Printf("窗口收到 WM_DESTROY (hwnd=%#x)", hwnd)
+	} else if msg == 0x0016 {
+		log.Printf("窗口收到 WM_ENDSESSION (hwnd=%#x)", hwnd)
+	}
 	fqHookMu.Lock()
 	orig := fqHookOrig
 	view := fqHookView
@@ -88,6 +97,11 @@ func fqWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 	}
 	ret, _, _ := procCallWndProc.Call(orig, hwnd, msg, wParam, lParam)
+	// 存在画中画等其它 webview 窗口时，webview_go 的全局窗口计数不会归零，
+	// 主窗体关闭后需要自己结束主线程消息循环，否则进程会留下空壳。
+	if msg == 0x0010 {
+		procPostQuitMsg.Call(0)
+	}
 	return ret
 }
 

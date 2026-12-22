@@ -26,8 +26,8 @@ import (
 
 // Source 是生成一集成品需要的全部输入。
 //
-// Codec 是服务端标的编码：bytevc1 是 HEVC（可直接解密播放），bytevc2 是 H.266/VVC
-// （浏览器不能直接播放，这类纯 VVC 片源会明确报不支持）。
+// Codec 是服务端标的编码：bytevc1 是 HEVC，bytevc2 是 H.266/VVC；两者都由网关
+// 纯 Go 解密（VVC 额外做容器标签标准化），再由前端 libmedia WASM 解码播放。
 type Source struct {
 	VideoID  string
 	SeriesID string
@@ -258,6 +258,15 @@ func locatePath(dir, videoID string) (string, bool) {
 
 // LocalPathVariant 在缺元数据时按前缀兜底查找清晰度成品。
 func LocalPathVariant(dir, videoID string) (string, bool) {
+	return localPathVariantMatch(dir, videoID, "")
+}
+
+// LocalPathH264Variant 在缺元数据时按前缀兜底查找已转好的 `.h264.mp4` 缓存。
+func LocalPathH264Variant(dir, videoID string) (string, bool) {
+	return localPathVariantMatch(dir, videoID, ".h264")
+}
+
+func localPathVariantMatch(dir, videoID, suffix string) (string, bool) {
 	videoID = strings.TrimSpace(videoID)
 	if !safeVideoID(videoID) {
 		return "", false
@@ -265,9 +274,13 @@ func LocalPathVariant(dir, videoID string) (string, bool) {
 	prefix := videoID + "_"
 	var found []string
 	for key, path := range indexedFiles(dir) {
-		if strings.HasPrefix(key, prefix) {
-			found = append(found, path)
+		if !strings.HasPrefix(key, prefix) {
+			continue
 		}
+		if suffix != "" && !strings.HasSuffix(strings.ToLower(key), suffix) {
+			continue
+		}
+		found = append(found, path)
 	}
 	if len(found) == 0 {
 		return "", false
@@ -342,7 +355,7 @@ func usable(path string, _ os.FileInfo) bool {
 	return validMP4File(path)
 }
 
-// job 是一次正在进行的转码，同一集并发进来只做一份。
+// job 是一次正在进行的解密/标准化，同一集并发进来只做一份。
 type job struct {
 	done chan struct{}
 	path string
@@ -384,7 +397,7 @@ func encryptedPathForRun(dir string, src Source, run uint64) (encPath, outputDir
 }
 
 // Prepare 确保某一集的 H.264 成品在本地，返回它的路径。
-// 首次调用要下载密文并转码，720p 一集（约 160 秒）大概十几秒。
+// 首次调用要下载密文并解密（VVC 额外无损标准化容器）。
 func Prepare(dir string, src Source, logf func(string, ...any)) (string, error) {
 	return PrepareWithProgress(dir, src, logf, nil)
 }
@@ -494,7 +507,8 @@ func DownloadEncryptedRun(dir string, src Source, run uint64, logf func(string, 
 }
 
 // TranscodeEncrypted（历史名称）把已经下载好的片源保存为浏览器可播成品。
-// HEVC/H.264 纯 Go 解密直出，官网明文源直接搬运；VVC 明确返回不支持。
+// HEVC/H.264 纯 Go 解密直出，官网明文源直接搬运；VVC 解密后把私有容器标签
+// 无损标准化成标准 vvc1/vvcC，码流不变，交给前端 libmedia WASM 解码。
 // 成功后删除密文；失败也清理，避免留下半成品占盘。
 func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...any), progress func(percent int, bytes, total int64)) (string, error) {
 	if !ValidID(src.VideoID) {
@@ -517,9 +531,6 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 	sourceBytes := encInfo.Size()
 	defer os.Remove(enc)
 
-	if isVVC(src.Codec) {
-		return "", errors.New("这一集只提供 VVC/H.266 编码，浏览器无法直接播放")
-	}
 	key := ""
 	if strings.TrimSpace(src.SpadeA) != "" {
 		key, err = KeyHex(src.SpadeA)
@@ -569,18 +580,35 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 		logf("短剧 %s：明文片源直接保存，用时 %s", src.VideoID, time.Since(start).Round(time.Second))
 		return out, nil
 	}
-	if key == "" {
-		return "", errors.New("片源缺少解密密钥，无法生成可播放的成品")
-	}
 	plan, err := readCENCPlanFile(enc)
 	if err != nil {
 		return "", fmt.Errorf("读取 CENC 解密信息失败：%w", err)
 	}
 	if !plan.Encrypted() {
-		return "", errors.New("片源里没有可解密的 CENC 样本")
+		// 免费集/未加密片源（App 会直接给明文 HEVC/MP4）没有 spade_a 是正常的：
+		// 不需要密钥，直接保存明文成品；VVC 仍要把私有容器标签标准化。
+		if err := copyProgressFile(enc, tmp, sourceBytes, func(pct int, _, _ int64) { reportBytes(pct) }); err != nil {
+			os.Remove(tmp)
+			return "", fmt.Errorf("保存明文片源失败：%w", err)
+		}
+		plainCodec := ProbeVideoCodec(tmp)
+		if isVVC(src.Codec) || isVVC(plainCodec) {
+			if _, nerr := NormalizeByteVc2File(tmp); nerr != nil {
+				os.Remove(tmp)
+				return "", fmt.Errorf("VVC 片源标准化失败：%w", nerr)
+			}
+		}
+		if err := os.Rename(tmp, out); err != nil {
+			os.Remove(tmp)
+			return "", err
+		}
+		invalidateDirIndex(dir)
+		reportBytes(100)
+		logf("短剧 %s：明文片源直接保存，用时 %s（%s）", src.VideoID, time.Since(start).Round(time.Second), codecName(plainCodec))
+		return out, nil
 	}
-	if !plan.DirectPlayable() {
-		return "", fmt.Errorf("这一集的视频编码 %s 无法由浏览器直接播放", plan.VideoCodec())
+	if key == "" {
+		return "", errors.New("片源缺少解密密钥，无法生成可播放的成品")
 	}
 	keyBytes, err := decodeKeyHex(key)
 	if err != nil {
@@ -590,26 +618,60 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 	if err != nil {
 		return "", err
 	}
-	decErr := decryptDirectFile(in, sourceBytes, tmp, keyBytes, plan, func(pct int, _, _ int64) { reportBytes(pct) })
+	if plan.DirectPlayable() {
+		decErr := decryptDirectFile(in, sourceBytes, tmp, keyBytes, plan, func(pct int, _, _ int64) { reportBytes(pct) })
+		_ = in.Close()
+		if decErr != nil {
+			os.Remove(tmp)
+			return "", fmt.Errorf("纯 Go 解密失败：%w", decErr)
+		}
+		if err := os.Rename(tmp, out); err != nil {
+			os.Remove(tmp)
+			return "", err
+		}
+		invalidateDirIndex(dir)
+		logf("短剧 %s：纯 Go 解密直出，用时 %s（%s）", src.VideoID, time.Since(start).Round(time.Second), plan.VideoCodec())
+		return out, nil
+	}
+	if !isVVC(src.Codec) && !isVVC(plan.VideoCodec()) {
+		_ = in.Close()
+		return "", fmt.Errorf("这一集的视频编码 %s 无法由浏览器直接播放", plan.VideoCodec())
+	}
+	// VVC/H.266：码流本身就是标准 H.266，只把 moov 里的私有标签 bvc2/bv2C
+	// 无损改写成 vvc1/vvcC；样本字节和文件布局保持不变，播放交给 libmedia WASM。
+	decErr := decryptDirectFile(in, sourceBytes, tmp, keyBytes, plan, func(pct int, _, _ int64) {
+		reportBytes(pct * 85 / 100)
+	})
 	_ = in.Close()
 	if decErr != nil {
 		os.Remove(tmp)
 		return "", fmt.Errorf("纯 Go 解密失败：%w", decErr)
+	}
+	reportBytes(88)
+	changed, nerr := NormalizeByteVc2File(tmp)
+	if nerr != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("VVC 片源标准化失败：%w", nerr)
+	}
+	if !changed && strings.EqualFold(plan.VideoCodec(), "bvc2") {
+		os.Remove(tmp)
+		return "", errors.New("VVC 片源标准化失败：未找到可改写的 bvc2/bv2C")
 	}
 	if err := os.Rename(tmp, out); err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
 	invalidateDirIndex(dir)
-	logf("短剧 %s：纯 Go 解密直出，用时 %s（%s）", src.VideoID, time.Since(start).Round(time.Second), plan.VideoCodec())
+	reportBytes(100)
+	logf("短剧 %s：纯 Go 解密并标准化 VVC 直出，用时 %s", src.VideoID, time.Since(start).Round(time.Second))
 	return out, nil
 }
 
 // isVVC 判断这一集是不是 H.266/VVC。服务端把这档叫 bytevc2，mp4 里的样本标签是 bvc2，
-// 浏览器不能直接解码，当前会明确返回不支持。
+// 需要标准化容器后交给前端 WASM 解码器。
 func isVVC(codec string) bool {
 	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "bytevc2", "bvc2", "h266", "vvc":
+	case "bytevc2", "bvc2", "h266", "vvc", "vvc1", "vvi1", "vvc2", "vvc3":
 		return true
 	}
 	return false

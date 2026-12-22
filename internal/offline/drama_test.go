@@ -10,10 +10,10 @@ import (
 
 func writeDramaTestFile(t *testing.T, name string, size int) string {
 	t.Helper()
-	if err := os.MkdirAll(dramaDir(), 0o755); err != nil {
+	path := filepath.Join(dramaDir(), name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dramaDir(), name)
 	if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +79,42 @@ func TestDramaManifestAggregatesRealFiles(t *testing.T) {
 	}
 }
 
+func TestDramaSeriesEpisodesRebuildsSortedEpisodes(t *testing.T) {
+	resetOffline(t)
+	seriesID := "series-rebuild"
+	for id, idx := range map[string]int{"ep-3": 3, "ep-1": 1, "ep-2": 2} {
+		if err := RecordDramaEpisode(id, DramaMeta{
+			SeriesID: seriesID, Title: "离线重建", Cover: "https://cover/rebuild", EpisodeCount: 10, Index: idx,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RecordDramaEpisode("ep-placeholder", DramaMeta{
+		SeriesID: seriesID, Title: "离线重建", Cover: "https://cover/rebuild", EpisodeCount: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := DramaSeriesEpisodes(seriesID)
+	if !ok {
+		t.Fatal("应从 manifest 重建出分集表")
+	}
+	if got.Title != "离线重建" || got.Cover != "https://cover/rebuild" || got.EpisodeCount != 10 {
+		t.Fatalf("剧集元信息不符：%#v", got)
+	}
+	if len(got.Episodes) != 4 {
+		t.Fatalf("应返回 4 集，实际 %#v", got.Episodes)
+	}
+	wantIDs := []string{"ep-1", "ep-2", "ep-3", "ep-placeholder"}
+	for i, want := range wantIDs {
+		if got.Episodes[i].VideoID != want || got.Episodes[i].Index != i+1 {
+			t.Fatalf("第 %d 项排序/集号不符：%#v", i, got.Episodes)
+		}
+	}
+	if _, ok := DramaSeriesEpisodes("unknown-series"); ok {
+		t.Fatal("不存在的剧不应返回空壳")
+	}
+}
+
 func TestDramaListIgnoresSeriesWithoutFiles(t *testing.T) {
 	resetOffline(t)
 	if err := RecordDramaEpisode("missing-video", DramaMeta{
@@ -91,6 +127,54 @@ func TestDramaListIgnoresSeriesWithoutFiles(t *testing.T) {
 	}
 	if got := List(); len(got) != 0 {
 		t.Fatalf("没有真实 mp4 时 List 也不应追加：%#v", got)
+	}
+}
+
+func TestDramaListAggregatesQualityAndH264Variants(t *testing.T) {
+	resetOffline(t)
+
+	seriesID := "variant-series"
+	video1 := "variant-video-1"
+	video2 := "variant-video-2"
+	meta := DramaMeta{SeriesID: seriesID, Title: "变体短剧", Cover: "https://cover/v", EpisodeCount: 5}
+	for _, id := range []string{video1, video2} {
+		if err := RecordDramaEpisode(id, meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 同一集可能有不同清晰度的原片与 H.264 衍生缓存；只算 1 集，字节数按实际文件累计。
+	writeDramaTestFile(t, filepath.Join(seriesID, video1+"_720p.mp4"), 100)
+	writeDramaTestFile(t, filepath.Join(seriesID, video1+"_720p.h264.mp4"), 50)
+	writeDramaTestFile(t, filepath.Join(seriesID, video2+"_1080p.mp4"), 200)
+	writeDramaTestFile(t, filepath.Join(seriesID, video2+".h264.mp4"), 80)
+	writeDramaTestFile(t, filepath.Join(seriesID, "unmapped-video_720p.mp4"), 999)
+
+	got := DramaList()
+	if len(got) != 1 {
+		t.Fatalf("清晰度与 h264 后缀都应归属同一部短剧，实际 %#v", got)
+	}
+	item := got[0]
+	if item.SeriesID != seriesID || item.Cached != 2 || item.Bytes != 430 {
+		t.Fatalf("应去重为 2 集 / 430 字节，实际 %#v", item)
+	}
+	if item.EpisodeCount != 5 || item.Title != meta.Title || item.Cover != meta.Cover {
+		t.Fatalf("元数据不符：%#v", item)
+	}
+
+	flat := "variant-flat-video"
+	if err := RecordDramaEpisode(flat, DramaMeta{SeriesID: "variant-flat-series", EpisodeCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	flatPath := writeDramaTestFile(t, flat+"_540p.mp4", 40)
+	got = DramaList()
+	if len(got) != 2 {
+		t.Fatalf("平铺的清晰度成品也应聚合，实际 %#v", got)
+	}
+	if err := Remove("variant-flat-series"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(flatPath); !os.IsNotExist(err) {
+		t.Fatalf("删除短剧后平铺清晰度成品也应删除：%v", err)
 	}
 }
 

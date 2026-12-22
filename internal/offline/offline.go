@@ -66,6 +66,8 @@ type Item struct {
 	SeriesID string `json:"seriesId,omitempty"`
 	Episodes int    `json:"episodes,omitempty"`
 	Bytes    int64  `json:"bytes,omitempty"`
+	// CachedOnly 表示这是从本地阅读缓存整理出来的条目，不是显式下载任务。
+	CachedOnly bool `json:"cachedOnly,omitempty"`
 }
 
 // record 落盘的索引结构
@@ -644,6 +646,17 @@ func List() []Item {
 	for _, drama := range DramaList() {
 		out = append(out, drama.Item())
 	}
+	present := make(map[string]bool, len(out))
+	for _, it := range out {
+		present[it.BookID] = true
+	}
+	for _, entry := range cachedComicEntries() {
+		if present[entry.item.BookID] {
+			continue
+		}
+		present[entry.item.BookID] = true
+		out = append(out, entry.item)
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if (out[i].State == StateDownloading) != (out[j].State == StateDownloading) {
 			return out[i].State == StateDownloading
@@ -731,13 +744,19 @@ func Remove(bookID string) error {
 		if rec, err := loadRecord(bookID); err == nil {
 			ids = append(ids, rec.ChapterIDs...)
 		}
+		if len(ids) == 0 {
+			// 没有下载任务、只有阅读缓存的漫画：删掉它本地已缓存的章节
+			ids = append(ids, cachedComicChapterIDs(bookID)...)
+		}
 	}
 
 	for _, id := range ids {
 		if data, hit := chapters.CachedData(id); hit {
 			for _, img := range data.Images {
-				if img.MD5 != "" {
-					chapters.DropImage(img.MD5)
+				for _, quality := range []string{"high", "low"} {
+					if cacheID := chapters.ImageCacheID(img, quality); cacheID != "" {
+						chapters.DropImage(cacheID)
+					}
 				}
 			}
 		}
@@ -788,6 +807,11 @@ func ProtectedIDs() map[string]struct{} {
 	}
 	for videoID := range mappedDramaEpisodes() {
 		out[videoID] = struct{}{}
+	}
+	for _, entry := range cachedComicEntries() {
+		for _, id := range entry.chapterIDs {
+			out[id] = struct{}{}
+		}
 	}
 	return out
 }

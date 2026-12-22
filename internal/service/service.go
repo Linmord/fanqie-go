@@ -1124,8 +1124,28 @@ func (s *Service) DramaPlay(seriesID, videoID string, quality ...string) (any, e
 	if len(quality) > 0 {
 		q = strings.TrimSpace(quality[0])
 	}
+	// 断网时优先走本地：manifest 里有分集表、磁盘上有成品就不必再等上游超时。
+	if netstate.Offline() {
+		if v, ok := s.offlineDramaPlay(seriesID, videoID, q); ok {
+			return v, nil
+		}
+		if strings.TrimSpace(videoID) != "" {
+			if _, ok := s.offlineDramaPlay(seriesID, "", q); ok {
+				return nil, errDramaEpisodeOfflineMissing
+			}
+		}
+	}
 	v, err := webapi.GetDramaPlay(s.api, seriesID, videoID, account.GetCookieHeader())
 	if err != nil {
+		netstate.Note(err)
+		if fallback, ok := s.offlineDramaPlay(seriesID, videoID, q); ok {
+			return fallback, nil
+		}
+		if strings.TrimSpace(videoID) != "" {
+			if _, ok := s.offlineDramaPlay(seriesID, "", q); ok {
+				return nil, errDramaEpisodeOfflineMissing
+			}
+		}
 		return nil, fmt.Errorf("取短剧失败: %w", err)
 	}
 	// 前端拿到地址马上就要播，先在后台把这一集转好，<video> 请求过来时多半已经命中成品。
@@ -1150,11 +1170,47 @@ func (s *Service) DramaResolutions(videoID string) (any, error) {
 	if videoID == "" {
 		return nil, errors.New("video_id 不能为空")
 	}
+	if netstate.Offline() {
+		if v, ok := s.offlineDramaResolutionsResult(videoID); ok {
+			return v, nil
+		}
+	}
 	v, err := webapi.GetDramaResolutions(s.api, videoID, account.GetCookieHeader())
 	if err != nil {
+		netstate.Note(err)
+		if fallback, ok := s.offlineDramaResolutionsResult(videoID); ok {
+			return fallback, nil
+		}
 		return nil, fmt.Errorf("取清晰度列表失败: %w", err)
 	}
 	return v, nil
+}
+
+// DramaRecommendations 取短剧详情页的「猜你喜欢」。
+func (s *Service) DramaRecommendations(seriesID string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return nil, errors.New("series_id 不能为空")
+	}
+	v, err := webapi.GetDramaRecommendations(s.api, seriesID, account.GetCookieHeader())
+	if err != nil {
+		netstate.Note(err)
+		return nil, fmt.Errorf("取短剧推荐失败: %w", err)
+	}
+	return v, nil
+}
+
+// DramaLike 给当前短剧分集点赞或取消点赞。
+func (s *Service) DramaLike(videoID string, like bool) (any, error) {
+	videoID = strings.TrimSpace(videoID)
+	if videoID == "" {
+		return nil, errors.New("video_id 不能为空")
+	}
+	if err := s.api.DramaLike(videoID, like, account.GetCookieHeader()); err != nil {
+		return nil, fmt.Errorf("短剧点赞失败: %w", err)
+	}
+	webapi.UpdateCachedDramaLike(videoID, like)
+	return map[string]any{"videoId": videoID, "liked": like}, nil
 }
 
 // DramaDanmaku 取某一集的弹幕；startOffsetMS 是当前播放进度（毫秒），durationSec 是单集时长（秒）。
@@ -1822,8 +1878,12 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 			lastErr = fmt.Errorf("取播放地址失败: %w", err)
 			continue
 		}
+		actualQuality := strings.TrimSpace(src.Quality)
+		if actualQuality == "" {
+			actualQuality = quality
+		}
 		p, err := dramavid.PrepareWithProgress(dramaCacheDir(), dramavid.Source{
-			VideoID:  key,
+			VideoID:  dramaVariantID(videoID, actualQuality),
 			SeriesID: offline.DramaSeriesID(videoID),
 			URL:      src.URL,
 			SpadeA:   src.SpadeA,
@@ -1843,6 +1903,7 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 type dramaDownloadState struct {
 	videoID         string
 	quality         string
+	actualQuality   string
 	runID           uint64
 	encPath         string
 	meta            offline.DramaMeta
@@ -1971,6 +2032,9 @@ func (s *Service) dramaDownloadSnapshot(videoID, quality string) map[string]any 
 	}
 	if st.err != "" {
 		out["error"] = st.err
+	}
+	if actual := strings.TrimSpace(st.actualQuality); actual != "" {
+		out["actualQuality"] = actual
 	}
 	if st.endedAt > 0 {
 		out["endedAt"] = st.endedAt
@@ -2196,10 +2260,12 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 	s.dramaDownloads[key] = st
 	s.dramaDownloadMu.Unlock()
 
-	variantID := dramaVariantID(videoID, quality)
-	srcFor := func(src webapi.DramaSource) dramavid.Source {
+	srcFor := func(src webapi.DramaSource, actualQuality string) dramavid.Source {
+		if strings.TrimSpace(actualQuality) == "" {
+			actualQuality = quality
+		}
 		return dramavid.Source{
-			VideoID:  variantID,
+			VideoID:  dramaVariantID(videoID, actualQuality),
 			SeriesID: offline.DramaSeriesID(videoID),
 			URL:      src.URL,
 			SpadeA:   src.SpadeA,
@@ -2230,16 +2296,21 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 			lastErr = fmt.Errorf("取播放地址失败: %w", err)
 			continue
 		}
+		actualQuality := strings.TrimSpace(src.Quality)
+		if actualQuality == "" {
+			actualQuality = quality
+		}
 		s.dramaDownloadMu.Lock()
 		if cur, ok := s.dramaDownloads[key]; ok && cur.runID == runID && !cur.cancel {
 			cur.src = src
+			cur.actualQuality = actualQuality
 			cur.updatedAt = time.Now().UnixMilli()
 			s.dramaDownloads[key] = cur
 		}
 		s.dramaDownloadMu.Unlock()
 		encPath, err = dramavid.DownloadEncryptedRun(
 			dramaCacheDir(),
-			srcFor(src),
+			srcFor(src, actualQuality),
 			runID,
 			log.Printf,
 			func(percent int, loaded, total int64) {
@@ -2335,7 +2406,10 @@ func (s *Service) transcodeDramaDownload(key string, runID uint64) {
 	st.percentRate = 0
 	st.etaSec = 0
 	src := st.src
-	videoID, quality := st.videoID, st.quality
+	videoID, quality := st.videoID, st.actualQuality
+	if strings.TrimSpace(quality) == "" {
+		quality = st.quality
+	}
 	downloaded := st.downloadedBytes
 	encPath := st.encPath
 	s.dramaDownloads[key] = st
@@ -2403,7 +2477,11 @@ func (s *Service) cleanupDramaEncrypted(st dramaDownloadState) {
 		_ = os.Remove(st.encPath)
 		return
 	}
-	variantID := dramaVariantID(st.videoID, st.quality)
+	quality := st.actualQuality
+	if strings.TrimSpace(quality) == "" {
+		quality = st.quality
+	}
+	variantID := dramaVariantID(st.videoID, quality)
 	enc, _ := dramavid.EncryptedPath(dramaCacheDir(), dramavid.Source{
 		VideoID:  variantID,
 		SeriesID: offline.DramaSeriesID(st.videoID),

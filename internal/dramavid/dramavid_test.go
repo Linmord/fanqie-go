@@ -1,6 +1,7 @@
 package dramavid
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,6 +45,42 @@ func TestKeyHexEmpty(t *testing.T) {
 func TestKeyHexGarbage(t *testing.T) {
 	if _, err := KeyHex("abc"); err == nil {
 		t.Fatal("坏 base64 应该报错")
+	}
+}
+
+func TestTranscodeEncryptedSavesUnencryptedSourceWithoutKey(t *testing.T) {
+	root := t.TempDir()
+	dramaDir := filepath.Join(root, "drama")
+	seriesDir := filepath.Join(dramaDir, "plain-series")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plainData, err := os.ReadFile(writeMinimalMP4(t, "plain.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPath := filepath.Join(seriesDir, "plain-video-1.enc.part")
+	if err := os.WriteFile(encPath, plainData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := TranscodeEncrypted(dramaDir, encPath, Source{
+		VideoID: "plain-video-1", SeriesID: "plain-series", Codec: "bytevc1",
+	}, t.Logf, nil)
+	if err != nil {
+		t.Fatalf("未加密源不应要求密钥：%v", err)
+	}
+	if want := filepath.Join(seriesDir, "plain-video-1.mp4"); out != want {
+		t.Fatalf("输出路径 = %q，想要 %q", out, want)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, plainData) {
+		t.Fatal("未加密源保存后内容应保持不变")
+	}
+	if _, err := os.Stat(encPath); !os.IsNotExist(err) {
+		t.Fatalf("下载临时文件应被清理：%v", err)
 	}
 }
 

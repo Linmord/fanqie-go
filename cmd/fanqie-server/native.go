@@ -325,6 +325,12 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["dramaResolutions"] = func(p map[string]any) (any, error) {
 		return svc.DramaResolutions(pickS(p, "videoId", "video_id"))
 	}
+	m["dramaRecommendations"] = func(p map[string]any) (any, error) {
+		return svc.DramaRecommendations(pickS(p, "seriesId", "series_id"))
+	}
+	m["dramaLike"] = func(p map[string]any) (any, error) {
+		return svc.DramaLike(pickS(p, "videoId", "video_id"), pickB(p, "like"))
+	}
 	// dramaComments(seriesId, count, channel, cursor) → 短剧评论列表
 	m["dramaComments"] = func(p map[string]any) (any, error) {
 		return svc.DramaComments(
@@ -955,6 +961,7 @@ func offlineItem(it offline.Item) map[string]any {
 		"comicQuality": it.ComicQuality,
 		"images":       it.Images,
 		"imagesDone":   it.ImagesDone,
+		"cachedOnly":   it.CachedOnly,
 		// chapters / cached 给「已缓存 12 / 540 章」，小说和漫画都适用
 		"chapters": it.Chapters,
 		"cached":   it.Cached,
