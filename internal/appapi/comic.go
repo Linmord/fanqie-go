@@ -139,9 +139,98 @@ func OriginImageURL(md5 string) string {
 	return "https://p3-novel.byteimg.com/origin/novel-pic/" + md5
 }
 
-// newComicImage 归一化一张图：地址补 https、md5 缺失时从地址里取、补原图地址。
+// UnescapeImageURL 把 HTML 实体还原成真实地址。
+//
+// 漫画正文是 XHTML，图片地址写在 <img src="…"> 里，查询串里的 & 一律被转义成 &amp;。
+// 老版本原样存下来，请求时参数就变成 "amp;x-expires=…"，CDN 直接回 403，
+// 再回落到原图域又是 404，用户看到的就是「图片取回失败：图片地址返回 404」。
+func UnescapeImageURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" || !strings.Contains(u, "&") {
+		return u
+	}
+	// &amp; 必须先换（&amp;lt; 这种双重转义才有可能被继续展开，顺序反过来会误伤）
+	u = strings.ReplaceAll(u, "&amp;", "&")
+	u = strings.ReplaceAll(u, "&#38;", "&")
+	u = strings.ReplaceAll(u, "&#x26;", "&")
+	u = strings.ReplaceAll(u, "&#x2F;", "/")
+	u = strings.ReplaceAll(u, "&#47;", "/")
+	u = strings.ReplaceAll(u, "&lt;", "<")
+	u = strings.ReplaceAll(u, "&gt;", ">")
+	u = strings.ReplaceAll(u, "&quot;", "\"")
+	u = strings.ReplaceAll(u, "&#39;", "'")
+	u = strings.ReplaceAll(u, "&#x27;", "'")
+	return u
+}
+
+// fanqieImageHost 判断是不是番茄的图片 CDN 域（补原图地址只对自家域有意义）
+func fanqieImageHost(u string) bool {
+	rest, ok := strings.CutPrefix(u, "https://")
+	if !ok {
+		return false
+	}
+	host := rest
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	for _, suffix := range []string{".fqnovelpic.com", ".byteimg.com", ".bytetos.com", ".bytegoofy.com"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// OriginImageURLFor 按签名地址的路径形态拼对应的原图地址。
+//
+// 实测三种形态（md5 相同，路径前缀不同，原图位置也不同）：
+//
+//	/novel-pic/<md5>       → /origin/novel-pic/<md5>        200
+//	/tos-cn-i-<space>/<md5> → /origin/novel-pic/<md5>        200（同一份原图）
+//	/novel-pic-r/<md5>     → 无原图入口：/origin/novel-pic-r 403、/origin/novel-pic 404
+//
+// 以前不看路径，一律拼 /origin/novel-pic/，于是 novel-pic-r（头部漫画、条漫的大量图）
+// 永远回落 404；而签名地址又因为 &amp; 没解转义而 403，两个地址全废，图就是取不回来。
+func OriginImageURLFor(rawURL, md5 string) string {
+	if md5 == "" || !fanqieImageHost(rawURL) {
+		return ""
+	}
+	// novel-pic-r 是另一套存储，没有可直连的原图入口，只能靠签名地址
+	if strings.Contains(rawURL, "/novel-pic-r/") {
+		return ""
+	}
+	return OriginImageURL(md5)
+}
+
+// NormalizeImageURLs 修正一对（签名地址，原图地址）：解 HTML 转义 + 按路径重算原图域。
+// 老缓存和老侧车文件里存的都是没解转义的地址，读出来先过这里，不用重下章节。
+func NormalizeImageURLs(rawURL, originURL string) (string, string) {
+	u := UnescapeImageURL(rawURL)
+	o := UnescapeImageURL(originURL)
+	if u == "" {
+		return u, o
+	}
+	md5 := md5FromImageURL(u)
+	if md5 == "" {
+		return u, o
+	}
+	if fixed := OriginImageURLFor(u, md5); fixed != o {
+		o = fixed
+	}
+	return u, o
+}
+
+// NormalizeComicImage 修一份可能来自老缓存 / HTML 正文的图片记录。
+func NormalizeComicImage(im ComicImage) ComicImage {
+	im.URL, im.OriginURL = NormalizeImageURLs(im.URL, im.OriginURL)
+	im.LowURL, im.LowOriginURL = NormalizeImageURLs(im.LowURL, im.LowOriginURL)
+	return im
+}
+
+// newComicImage 归一化一张图：地址解转义、补 https、md5 缺失时从地址里取、补原图地址。
 func newComicImage(rawURL string, w, h int64, md5 string) (ComicImage, bool) {
-	u := strings.TrimSpace(rawURL)
+	// 先解 HTML 转义再判前缀：&amp; 不改掉的话签名参数全废，CDN 一定回 403
+	u := UnescapeImageURL(rawURL)
 	if u == "" {
 		return ComicImage{}, false
 	}
@@ -156,7 +245,7 @@ func newComicImage(rawURL string, w, h int64, md5 string) (ComicImage, bool) {
 	}
 	img := ComicImage{MD5: md5, URL: u, Width: w, Height: h}
 	if md5 != "" {
-		img.OriginURL = OriginImageURL(md5)
+		img.OriginURL = OriginImageURLFor(u, md5)
 	}
 	return img, true
 }

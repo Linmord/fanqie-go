@@ -171,6 +171,8 @@ func SaveImageSource(md5 string, src ImageSource) error {
 	if p == "" {
 		return errors.New("图片 md5 无效")
 	}
+	// 先解 HTML 转义、重算原图域：这里存的地址会被网关直接拿去做 HTTP 请求
+	src.URL, src.OriginURL = appapi.NormalizeImageURLs(src.URL, src.OriginURL)
 	if src.URL == "" && src.OriginURL == "" {
 		return errors.New("没有可用地址")
 	}
@@ -212,6 +214,9 @@ func LoadImageSource(md5 string) (ImageSource, bool) {
 	if err := json.Unmarshal(b, &src); err != nil {
 		return ImageSource{}, false
 	}
+	// 老侧车存的是 HTML 原文（&amp; 未解），读的时候就地修正，
+	// 否则网关拿着错地址回源，CDN 一律 403 —— 用户看到的就是「502 图片地址返回 404」。
+	src.URL, src.OriginURL = appapi.NormalizeImageURLs(src.URL, src.OriginURL)
 	return src, src.URL != "" || src.OriginURL != ""
 }
 
@@ -295,9 +300,12 @@ func FetchImage(img appapi.ComicImage) ([]byte, error) {
 // 优先保证页面能显示，而不是卡死在空白。
 func FetchImageVariant(img appapi.ComicImage, quality string) ([]byte, error) {
 	rawURL, originURL, _, _, _ := img.Variant(quality)
+	// 走到这里可能是一张从老缓存/老侧车拿到的图，地址里可能还带着 &amp;。
+	// 统一在这里再解一次：发出去的不是合法查询串，CDN 一定回 403/404。
+	rawURL, originURL = appapi.NormalizeImageURLs(rawURL, originURL)
 	candidates := make([]string, 0, 4)
 	seen := map[string]bool{}
-	for _, u := range []string{rawURL, originURL, img.URL, img.OriginURL} {
+	for _, u := range []string{rawURL, originURL, appapi.UnescapeImageURL(img.URL), appapi.UnescapeImageURL(img.OriginURL)} {
 		u = strings.TrimSpace(u)
 		if u == "" || seen[u] {
 			continue
