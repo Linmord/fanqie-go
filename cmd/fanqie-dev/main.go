@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"fanqie-go/internal/mcpclient"
+	"fanqie-go/internal/webviewdata"
 )
 
 // 默认 MCP server 可执行文件位置，可用 FANQIE_MCP_BIN 覆盖。
@@ -282,6 +283,10 @@ func main() {
 	winW := flag.Int("width", 1400, "窗口宽度；高 DPI 屏需要调大")
 	winH := flag.Int("height", 900, "窗口高度")
 	flag.Parse()
+
+	// 与桌面壳共用固定 WebView2 用户数据目录，避免按 exe 文件名新建 profile。
+	webviewdata.Prepare()
+	mygo.App.SetName(webviewdata.AppName)
 
 	a := &app{
 		bin:        defaultServerBinary(),

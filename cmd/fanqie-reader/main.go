@@ -31,6 +31,7 @@ import (
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/service"
 	"fanqie-go/internal/store"
+	"fanqie-go/internal/webviewdata"
 )
 
 const (
@@ -160,6 +161,11 @@ func main() {
 		root = filepath.Join(cfg, "fanqie-go")
 	}
 	fcutil.InitRoot(root)
+
+	// 固定 WebView2 用户数据目录；MyGO 应用名也固定成同一目录名，避免它按
+	// exe 文件名在 LOCALAPPDATA 下另建目录或创建空的旧名字目录。
+	webviewdata.Prepare()
+	mygo.App.SetName(webviewdata.AppName)
 
 	a := &reader{
 		svc:            service.New(),
