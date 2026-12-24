@@ -203,6 +203,69 @@ func TestCleanupLeavesOtherProgramsAndNonWebViewData(t *testing.T) {
 	}
 }
 
+func TestMigrateSuccessCleanupDeletesOnlyLegacyWebViewDirs(t *testing.T) {
+	clearTargetEnv(t)
+	appData := t.TempDir()
+	local := t.TempDir()
+	currentExe := "fanqie-desktop-2.0.3.exe"
+
+	// 当前 exe 的旧目录会被真正迁移，用来触发本次的 cleanupLegacy。
+	writeFile(t, filepath.Join(legacyEB(appData, currentExe), "Default", "Cookies"), "current-login")
+
+	// 同批其它变体旧目录都带 EBWebView：迁移成功后应被清理。
+	legacyVariants := []string{
+		"fanqie-desktop.exe",
+		"fanqie-desktop-1.0.0.exe",
+		"fanqie-dev.exe",
+		"fanqie-dev-1.2.3.exe",
+		"fanqie-reader.exe",
+		"fanqie-reader-1.2.3.exe",
+	}
+	for _, name := range legacyVariants {
+		writeFile(t, filepath.Join(legacyEB(appData, name), "Default", "Cookies"), "cookie-"+name)
+	}
+
+	// 其它程序目录不能动。
+	writeFile(t, filepath.Join(legacyEB(appData, "magpie.exe"), "Default", "Cookies"), "magpie-cookie")
+	writeFile(t, filepath.Join(appData, "magpie.exe", "keep.txt"), "magpie-keep")
+
+	// 无 EBWebView 的同名/变体目录也不能动。
+	notWebView := []string{
+		"fanqie-desktop-not-webview.exe",
+		"fanqie-dev-not-webview.exe",
+		"fanqie-reader-not-webview.exe",
+	}
+	for _, name := range notWebView {
+		writeFile(t, filepath.Join(appData, name, "keep.txt"), "keep-"+name)
+	}
+
+	target, err := PrepareWith(Options{AppDataDir: appData, LocalAppData: local, ExeName: currentExe})
+	if err != nil {
+		t.Fatalf("PrepareWith: %v", err)
+	}
+	if got := readFile(t, filepath.Join(target, ProfileDir, "Default", "Cookies")); got != "current-login" {
+		t.Fatalf("固定目录应包含当前 exe 迁移后的 cookie，得到 %q", got)
+	}
+
+	for _, name := range append([]string{currentExe}, legacyVariants...) {
+		if _, err := os.Stat(filepath.Join(appData, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s 应在迁移成功后被清理: %v", name, err)
+		}
+	}
+
+	if got := readFile(t, filepath.Join(legacyEB(appData, "magpie.exe"), "Default", "Cookies")); got != "magpie-cookie" {
+		t.Fatalf("magpie 的 EBWebView 被动了: %q", got)
+	}
+	if got := readFile(t, filepath.Join(appData, "magpie.exe", "keep.txt")); got != "magpie-keep" {
+		t.Fatalf("magpie 目录其它文件被动了: %q", got)
+	}
+	for _, name := range notWebView {
+		if got := readFile(t, filepath.Join(appData, name, "keep.txt")); got != "keep-"+name {
+			t.Fatalf("非 WebView 同名目录 %s 被改动了: %q", name, got)
+		}
+	}
+}
+
 func TestMigrateFailureFallsBackAndRetries(t *testing.T) {
 	clearTargetEnv(t)
 	appData := t.TempDir()
