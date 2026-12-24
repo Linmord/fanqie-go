@@ -13,6 +13,8 @@ import (
 	"time"
 
 	webview "github.com/webview/webview_go"
+
+	"fanqie-go/internal/webviewdata"
 )
 
 const appTitle = "番茄小说"
@@ -20,6 +22,8 @@ const appTitle = "番茄小说"
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	initDesktopLog()
+	// 固定 WebView2 用户数据目录，所有窗口（主窗、错误窗、画中画）共用同一份登录态。
+	webviewdata.Prepare()
 	webviewArgs := os.Getenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
 	if webviewArgs == "" {
 		_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--autoplay-policy=no-user-gesture-required")

@@ -33,3 +33,6 @@ require (
 	golang.org/x/text v0.43.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 )
+
+// fanqie-go: 本地补丁版 webview_go，支持 WEBVIEW2_USER_DATA_FOLDER。
+replace github.com/webview/webview_go => ./third_party/webview_go
