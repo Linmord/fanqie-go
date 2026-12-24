@@ -65,6 +65,7 @@ type gateway struct {
 
 func newGateway() *gateway {
 	svc := service.New()
+	svc.SetDramaWarmHook(warmDramaStreamFirstBlock)
 	g := &gateway{
 		svc: svc,
 		methods: map[string]methodFunc{

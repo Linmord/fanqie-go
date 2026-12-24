@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,6 +65,11 @@ type Service struct {
 	dramaWarmQueue      chan dramaWarmTask
 	dramaWarmMu         sync.Mutex
 	dramaWarmQueued     map[string]bool
+	dramaWarmRunMu      sync.Mutex
+	dramaWarmRunning    map[string]bool
+	dramaWarmHookMu     sync.RWMutex
+	dramaWarmHook       func(videoID, quality string, src webapi.DramaSource)
+	dramaSourceFetch    func(videoID, quality string, hevcNative bool) (webapi.DramaSource, error)
 	dramaEnrichMu       sync.Mutex
 	dramaEnrichTried    map[string]bool
 	dramaEnrichPending  int
@@ -1155,11 +1161,9 @@ func (s *Service) DramaPlay(seriesID, videoID string, quality ...string) (any, e
 		if q == "" {
 			q = fcutil.StrOf(m["defaultResolution"])
 		}
-		// 官网回退的明文 H.264 直接 Range 代理秒开，不需要提前下载转码；
-		// 前端切集前的 dramaPlay 预取会自己把下一集地址取好。
-		if !fcutil.Truthy(m["direct"]) {
-			s.warmDrama(m, q)
-		}
+		// 官网回退的明文 H.264 直接 Range 代理秒开，但轻预热仍可先缓存 moov，
+		// 不再下载整集；CENC 源由后台 hook 预拉首个 block。
+		s.warmDrama(m, q)
 	}
 	return v, nil
 }
@@ -1597,12 +1601,26 @@ type dramaWarmTask struct {
 	quality string
 }
 
+const dramaWarmWindow = 3
+
 func (s *Service) warmDrama(play map[string]any, quality string) {
-	next := dramaNextVideoID(play)
-	if !dramavid.ValidID(next) {
-		return
+	for _, next := range dramaNextVideoIDs(play, dramaWarmWindow) {
+		s.queueDramaWarm(next, quality)
 	}
-	s.queueDramaWarm(next, quality)
+}
+
+// SetDramaWarmHook 注入轻预热的流式首块预热实现（由 cmd 层提供，避免循环依赖）。
+func (s *Service) SetDramaWarmHook(fn func(videoID, quality string, src webapi.DramaSource)) {
+	s.dramaWarmHookMu.Lock()
+	s.dramaWarmHook = fn
+	s.dramaWarmHookMu.Unlock()
+}
+
+func (s *Service) dramaWarmHookFunc() func(videoID, quality string, src webapi.DramaSource) {
+	s.dramaWarmHookMu.RLock()
+	fn := s.dramaWarmHook
+	s.dramaWarmHookMu.RUnlock()
+	return fn
 }
 
 func (s *Service) queueDramaWarm(videoID, quality string) {
@@ -1645,34 +1663,112 @@ func dramaWarmKey(videoID, quality string) string {
 }
 
 func dramaNextVideoID(play map[string]any) string {
-	idx, _ := play["index"].(int)
+	ids := dramaNextVideoIDs(play, 1)
+	if len(ids) == 0 {
+		return ""
+	}
+	return ids[0]
+}
+
+// dramaNextVideoIDs 按集序号取当前集之后最多 limit 个未锁定（!needUnlock）的后续集。
+func dramaEpisodeIndex(v any) int {
+	switch t := v.(type) {
+	case int:
+		return t
+	case int64:
+		return int(t)
+	case float64:
+		return int(t)
+	case json.Number:
+		if n, err := t.Int64(); err == nil {
+			return int(n)
+		}
+	}
+	return int(fcutil.Num(v))
+}
+
+func dramaNextVideoIDs(play map[string]any, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	cur := dramaEpisodeIndex(play["index"])
 	eps, _ := play["episodes"].([]any)
+	type candidate struct {
+		index int
+		id    string
+	}
+	candidates := make([]candidate, 0, len(eps))
 	for _, it := range eps {
 		ep, _ := it.(map[string]any)
 		if ep == nil {
 			continue
 		}
-		epIdx, _ := ep["index"].(int)
-		if epIdx != idx+1 {
+		idx := dramaEpisodeIndex(ep["index"])
+		if idx <= cur || fcutil.Truthy(ep["needUnlock"]) {
 			continue
 		}
-		if !fcutil.Truthy(ep["needUnlock"]) {
-			return fcutil.StrOf(ep["videoId"])
+		id := strings.TrimSpace(fcutil.StrOf(ep["videoId"]))
+		if id == "" {
+			continue
 		}
-		return ""
+		candidates = append(candidates, candidate{index: idx, id: id})
 	}
-	return ""
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].index < candidates[j].index })
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		out = append(out, c.id)
+	}
+	return out
 }
 
+// warmDramaOne 做轻预热：只刷新签名地址/模型缓存并预取 moov 与首个 2MiB block，
+// 不再后台抢跑整集下载解密落盘。
 func (s *Service) warmDramaOne(videoID, quality string) {
 	if _, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
 		return
 	}
-	if src, err := webapi.GetDramaSource(s.api, videoID, quality, account.GetCookieHeader()); err == nil && src.Direct {
+	runKey := dramaWarmKey(videoID, quality)
+	s.dramaWarmRunMu.Lock()
+	if s.dramaWarmRunning == nil {
+		s.dramaWarmRunning = make(map[string]bool)
+	}
+	if s.dramaWarmRunning[runKey] {
+		s.dramaWarmRunMu.Unlock()
 		return
 	}
-	if _, err := s.PrepareDramaVideoQuality(videoID, quality); err != nil {
-		log.Printf("短剧预热 %s (%s) 失败：%v", videoID, quality, err)
+	s.dramaWarmRunning[runKey] = true
+	s.dramaWarmRunMu.Unlock()
+	defer func() {
+		s.dramaWarmRunMu.Lock()
+		delete(s.dramaWarmRunning, runKey)
+		s.dramaWarmRunMu.Unlock()
+	}()
+	src, err := s.DramaSourceWithPref(videoID, quality, true)
+	if err != nil {
+		log.Printf("短剧预热 %s (%s) 取片源失败：%v", videoID, quality, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	switch {
+	case src.Direct:
+		if err := dramavid.PrefetchMoov(ctx, src.URL); err != nil {
+			log.Printf("短剧预热 %s (%s) 预取 moov 失败：%v", videoID, quality, err)
+		}
+	case src.Encrypt:
+		if err := dramavid.PrefetchCenc(ctx, src.URL); err != nil {
+			log.Printf("短剧预热 %s (%s) 预取 CENC moov 失败：%v", videoID, quality, err)
+		}
+	default:
+		if err := dramavid.PrefetchMoov(ctx, src.URL); err != nil {
+			log.Printf("短剧预热 %s (%s) 预取 moov 失败：%v", videoID, quality, err)
+		}
+	}
+	if hook := s.dramaWarmHookFunc(); hook != nil {
+		hook(videoID, quality, src)
 	}
 }
 
@@ -1694,9 +1790,14 @@ func dramaVariantID(videoID, quality string) string {
 
 // CachedDramaVideoQuality 按清晰度查成品。quality 为空时等同于默认 720p 档。
 func (s *Service) CachedDramaVideoQuality(videoID, quality string) (string, bool) {
+	return s.CachedDramaVideoQualityWithPref(videoID, quality, true)
+}
+
+// CachedDramaVideoQualityWithPref 按客户端 HEVC 能力匹配同档位不同编码的成品。
+func (s *Service) CachedDramaVideoQualityWithPref(videoID, quality string, hevcNative bool) (string, bool) {
 	// 离线下载的剧集不能按转码缓存的 72 小时规则删掉，否则断网后
 	// 第一次能播、过几天换集就找不到文件了。
-	return webapi.CachedDramaVariantPath(dramaCacheDir(), videoID, quality)
+	return webapi.CachedDramaVariantPathWithPref(dramaCacheDir(), videoID, quality, hevcNative)
 }
 
 // PrepareDramaVideo 确保某一集的 H.264 成品在本地，返回文件路径。
@@ -1716,7 +1817,15 @@ func (s *Service) PrepareDramaVideoQuality(videoID, quality string) (string, err
 
 // DramaSource 取一集的原始片源信息；/drama-stream 用它判断能否走明文 Range 透明代理。
 func (s *Service) DramaSource(videoID, quality string) (webapi.DramaSource, error) {
-	return webapi.GetDramaSource(s.api, videoID, quality, account.GetCookieHeader())
+	return s.DramaSourceWithPref(videoID, quality, true)
+}
+
+// DramaSourceWithPref 按客户端 HEVC 能力选同档位编码。
+func (s *Service) DramaSourceWithPref(videoID, quality string, hevcNative bool) (webapi.DramaSource, error) {
+	if s.dramaSourceFetch != nil {
+		return s.dramaSourceFetch(videoID, quality, hevcNative)
+	}
+	return webapi.GetDramaSourceWithPref(s.api, videoID, quality, account.GetCookieHeader(), hevcNative)
 }
 
 type dramaPrepState struct {
@@ -1873,7 +1982,7 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 			report("downloading", 1)
 			time.Sleep(time.Duration(attempt-1) * 1500 * time.Millisecond)
 		}
-		src, err := webapi.GetDramaSource(s.api, videoID, quality, account.GetCookieHeader())
+		src, err := webapi.GetDramaSourceWithPref(s.api, videoID, quality, account.GetCookieHeader(), true)
 		if err != nil {
 			lastErr = fmt.Errorf("取播放地址失败: %w", err)
 			continue
@@ -1883,7 +1992,7 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 			actualQuality = quality
 		}
 		p, err := dramavid.PrepareWithProgress(dramaCacheDir(), dramavid.Source{
-			VideoID:  dramaVariantID(videoID, actualQuality),
+			VideoID:  webapi.DramaArtifactID(videoID, actualQuality, src.Codec),
 			SeriesID: offline.DramaSeriesID(videoID),
 			URL:      src.URL,
 			SpadeA:   src.SpadeA,

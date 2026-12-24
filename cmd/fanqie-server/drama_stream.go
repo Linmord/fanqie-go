@@ -63,22 +63,34 @@ func (g *gateway) handleDramaStreamMode(rawOnly bool) http.HandlerFunc {
 			http.Error(w, "清晰度参数不合法", http.StatusBadRequest)
 			return
 		}
+		hevcNative := parseDramaHevcPref(r.URL.Query().Get("hevc"))
 		if !rawOnly {
-			if cached, ok := webapi.CachedDramaH264Path(fcutil.Paths().Drama, id, quality); ok {
+			if cached, ok := webapi.CachedDramaH264PathWithPref(fcutil.Paths().Drama, id, quality, hevcNative); ok {
 				serveDramaFile(w, r, cached)
 				return
 			}
 		}
-		path, ok := g.svc.CachedDramaVideoQuality(id, quality)
+		path, ok := g.svc.CachedDramaVideoQualityWithPref(id, quality, hevcNative)
 		if !ok {
-			src, serr := g.svc.DramaSource(id, quality)
+			src, serr := g.svc.DramaSourceWithPref(id, quality, hevcNative)
 			if serr == nil && src.Direct {
 				if g.proxyDramaStream(w, r, id, quality, src) {
 					return
 				}
 			}
-			if serr == nil && src.Encrypt && !isDramaVVCCodec(src.Codec) {
-				if g.proxyDramaCencStream(w, r, id, quality, src) {
+			if serr == nil && src.Encrypt {
+				if rawOnly {
+					// /drama-source 给转码器用：VVC/HEVC/H.264 都允许流式 CENC 解密输出。
+					if g.proxyDramaCencStreamWithOptions(w, r, id, quality, src, dramaCencStreamOptions{
+						hevcNative: hevcNative,
+						allowCodec: isDramaPlayableSourceCodec,
+					}) {
+						return
+					}
+				} else if g.proxyDramaCencStreamWithOptions(w, r, id, quality, src, dramaCencStreamOptions{
+					hevcNative: hevcNative,
+					allowCodec: isBrowserPlayableDramaCodec,
+				}) {
 					return
 				}
 			}
@@ -208,6 +220,17 @@ func (g *gateway) handleDramaProgress() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(progress)
+	}
+}
+
+// parseDramaHevcPref 解析前端传入的 hevc 能力标记：0/false 表示原生 <video> 不支持 HEVC，
+// 其余（含不传）默认支持，保持向后兼容。
+func parseDramaHevcPref(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false":
+		return false
+	default:
+		return true
 	}
 }
 
