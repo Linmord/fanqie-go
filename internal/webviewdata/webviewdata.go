@@ -1,5 +1,10 @@
 // Package webviewdata 统一固定 WebView2 的用户数据目录，并把旧版本按 exe 文件名
 // 散落在 %APPDATA% 下的 WebView2 登录态迁移到固定目录。
+//
+// 多进程注意：桌面壳（fanqie-app）、fanqie-dev 与 fanqie-reader 共用同一个固定
+// profile，这里没有单实例锁；同时启动多个 GUI 进程可能争用同一个 WebView2 profile
+// （浏览器进程占用、profile 并发读写）。同一时间只运行一个 GUI 进程；需要并行
+// 调试时，用 FANQIE_WEBVIEW_DATA_DIR 或 WEBVIEW2_USER_DATA_FOLDER 指向独立目录。
 package webviewdata
 
 import (
@@ -35,6 +40,9 @@ type Options struct {
 	AppDataDir   string // %APPDATA%：旧版 webview_go 按 exe 名建目录的父目录
 	LocalAppData string // %LOCALAPPDATA%：固定目录的父目录
 	ExeName      string // 当前 exe 文件名（含 .exe），用于识别旧目录
+
+	// migrate 仅供测试注入迁移失败；为零值时使用 migrateEBWebView。
+	migrate func(src, dst string) error
 }
 
 // FixedDir 返回默认固定 userDataFolder：%LOCALAPPDATA%\fanqie-desktop\WebView2。
@@ -55,6 +63,9 @@ func FixedDir() string {
 // Prepare 在创建任何 WebView2 / MyGO 窗口之前调用：确定固定 userDataFolder，
 // 必要时迁移旧登录态、清理旧目录，并设置 WEBVIEW2_USER_DATA_FOLDER 让
 // webview_go 和 MyGO 都落到同一个目录。失败只记日志，不阻断程序启动。
+//
+// 迁移失败时本次进程会把 WEBVIEW2_USER_DATA_FOLDER 回退到旧的 exe 同名目录；
+// 固定目录保持为空，下次启动会重试迁移，只有迁移成功后才清理旧目录。
 func Prepare() string {
 	dir, err := PrepareWith(Options{})
 	if err != nil {
@@ -91,44 +102,79 @@ func PrepareWith(o Options) (string, error) {
 	}
 	target = absTarget
 
-	// 无论后续迁移是否成功，都先把环境变量指向固定目录，避免窗口退回
-	// 以 exe 文件名命名的 %APPDATA% 默认目录。
-	setEnvErr := os.Setenv(webview2Env, target)
 	if err := os.MkdirAll(target, 0o755); err != nil {
+		if ferr := fallbackLegacyEnv(appData, exeName, ""); ferr != nil {
+			return target, fmt.Errorf("创建 WebView2 固定目录 %s 失败: %w；回退旧目录环境变量也失败: %v", target, err, ferr)
+		}
 		return target, fmt.Errorf("创建 WebView2 固定目录 %s 失败: %w", target, err)
 	}
 
 	empty, err := targetIsEmpty(target)
 	if err != nil {
+		if ferr := fallbackLegacyEnv(appData, exeName, ""); ferr != nil {
+			return target, fmt.Errorf("检查 WebView2 固定目录失败: %w；回退旧目录环境变量也失败: %v", err, ferr)
+		}
 		return target, fmt.Errorf("检查 WebView2 固定目录失败: %w", err)
 	}
+
+	migrated := false
 	if empty && appData != "" {
 		src, err := findLegacyEBWebView(appData, exeName)
 		if err != nil {
+			if ferr := fallbackLegacyEnv(appData, exeName, ""); ferr != nil {
+				return target, fmt.Errorf("扫描旧 WebView2 目录失败: %w；回退旧目录环境变量也失败: %v", err, ferr)
+			}
 			return target, fmt.Errorf("扫描旧 WebView2 目录失败: %w", err)
 		}
 		if src != "" {
 			dst := filepath.Join(target, ProfileDir)
-			if err := migrateEBWebView(src, dst); err != nil {
-				// 迁移失败时保留旧目录，下次启动重试；此时不要清理任何旧目录。
+			migrate := o.migrate
+			if migrate == nil {
+				migrate = migrateEBWebView
+			}
+			if err := migrate(src, dst); err != nil {
+				// 迁移失败时本次启动回退到旧 userDataFolder（src 的父目录，即
+				// %APPDATA%\<旧 exe 名>，里面就是原 EBWebView），绝不能把
+				// WEBVIEW2_USER_DATA_FOLDER 继续指向空的固定目录，否则 WebView2
+				// 会往新目录写一个全新 profile，下次启动 targetIsEmpty 为 false
+				// 跳过迁移。migrateEBWebView 失败不会留下半截 EBWebView，且临时
+				// 目录在目标目录外，所以 target 仍为空，下次启动会重新尝试迁移；
+				// 在真正成功迁移之前一律不清理任何旧目录。
+				if ferr := fallbackLegacyEnv(appData, exeName, src); ferr != nil {
+					return target, fmt.Errorf("迁移旧 WebView2 数据 %s 到 %s 失败: %w；回退旧目录环境变量也失败: %v", src, dst, err, ferr)
+				}
 				return target, fmt.Errorf("迁移旧 WebView2 数据 %s 到 %s 失败: %w", src, dst, err)
 			}
+			migrated = true
 			log.Printf("webviewdata: 已迁移 WebView2 数据 %s -> %s", src, dst)
 		}
 	}
 
-	if appData != "" {
+	// 迁移成功或无需迁移（固定目录本来就有 profile）时才让 WebView2 使用固定目录。
+	if err := os.Setenv(webview2Env, target); err != nil {
+		return target, fmt.Errorf("设置 %s 失败: %w", webview2Env, err)
+	}
+
+	// 只有本次确实成功迁移过才清理旧目录；如果固定目录本来就有 profile
+	// （跳过迁移）或迁移失败，一律不删任何旧目录，避免误删唯一旧登录态。
+	if migrated && appData != "" {
 		if err := cleanupLegacy(appData, target); err != nil {
-			if setEnvErr != nil {
-				return target, fmt.Errorf("清理旧 WebView2 目录失败: %w (设置 %s 失败: %v)", err, webview2Env, setEnvErr)
-			}
 			return target, fmt.Errorf("清理旧 WebView2 目录失败: %w", err)
 		}
 	}
-	if setEnvErr != nil {
-		return target, fmt.Errorf("设置 %s 失败: %w", webview2Env, setEnvErr)
-	}
 	return target, nil
+}
+
+// fallbackLegacyEnv 把 WEBVIEW2_USER_DATA_FOLDER 指向旧版默认 userDataFolder，
+// 即旧 EBWebView 的父目录（%APPDATA%\<exe名>），让本次启动不往空的固定目录建新 profile。
+func fallbackLegacyEnv(appData, exeName, legacySrc string) error {
+	if legacySrc != "" {
+		return os.Setenv(webview2Env, filepath.Dir(legacySrc))
+	}
+	if appData != "" && exeName != "" {
+		return os.Setenv(webview2Env, filepath.Join(appData, exeName))
+	}
+	return os.Unsetenv(webview2Env)
 }
 
 func resolveTarget(explicit, localAppData string) string {
@@ -212,12 +258,14 @@ func isFanqieLegacyDir(name string) bool {
 		return false
 	}
 	switch n {
-	case "fanqie-desktop.exe", "fanqie-server.exe", "fanqie-app.exe":
+	case "fanqie-desktop.exe", "fanqie-server.exe", "fanqie-app.exe", "fanqie-dev.exe", "fanqie-reader.exe":
 		return true
 	}
 	return strings.HasPrefix(n, "fanqie-desktop-") ||
 		strings.HasPrefix(n, "fanqie-server-") ||
-		strings.HasPrefix(n, "fanqie-app-")
+		strings.HasPrefix(n, "fanqie-app-") ||
+		strings.HasPrefix(n, "fanqie-dev-") ||
+		strings.HasPrefix(n, "fanqie-reader-")
 }
 
 type legacyCandidate struct {
@@ -227,7 +275,7 @@ type legacyCandidate struct {
 }
 
 // findLegacyEBWebView 找到最值得迁移的旧 EBWebView：优先当前 exe 同名目录，
-// 其次是最新修改过的 fanqie-desktop-*.exe / fanqie-server-*.exe 目录。
+// 其次是最新修改过的 fanqie-desktop/server/app/dev/reader 白名单 exe 目录。
 func findLegacyEBWebView(appData, exeName string) (string, error) {
 	entries, err := os.ReadDir(appData)
 	if err != nil {
@@ -290,7 +338,9 @@ func migrateEBWebView(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
-	tmp := fmt.Sprintf("%s.migrating-%d", dst, os.Getpid())
+	// 临时目录放在 dst 所在固定目录的父目录（同一磁盘卷、但不进 target），
+	// 这样失败/清理残留的临时文件不会让下次启动误判 target 非空而跳过重试。
+	tmp := filepath.Join(filepath.Dir(filepath.Dir(dst)), fmt.Sprintf(".%s.migrating-%d", filepath.Base(dst), os.Getpid()))
 	_ = os.RemoveAll(tmp)
 	if err := copyDir(src, tmp); err != nil {
 		_ = os.RemoveAll(tmp)
@@ -363,8 +413,9 @@ func copyFile(src, dst string, e os.DirEntry) error {
 	return closeErr
 }
 
-// cleanupLegacy 清理 %APPDATA% 下遗留的 fanqie-*.exe 旧 WebView 目录。
-// 只处理有 EBWebView 子目录或迁移后变空的 exe 同名目录，绝不按通配符删其它程序。
+// cleanupLegacy 清理 %APPDATA% 下遗留的白名单 fanqie-*.exe 旧 WebView 目录。
+// 只在本次 PrepareWith 确实成功迁移过时调用；只处理有 EBWebView 子目录或迁移后
+// 变空的 exe 同名目录，绝不按通配符删其它程序。
 func cleanupLegacy(appData, target string) error {
 	entries, err := os.ReadDir(appData)
 	if err != nil {
