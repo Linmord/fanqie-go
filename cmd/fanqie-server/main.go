@@ -268,6 +268,10 @@ func main() {
 	mux.HandleFunc("/comic-img/", serveComicImage)
 	// 评论头像/配图是 .heic（Chromium 不解码），按需转成 JPEG 再吐给 <img>
 	mux.HandleFunc("/heic-img", serveHeicImage)
+	// 封面转发缓存：/cover-img/<去签名地址的稳定 key>?src=<当前签名地址>。
+	// 封面签名参数会轮换，前端直接用原始 URL 就等于每次换集都重新回源，
+	// 这里按稳定 key 落盘，命中直发并带 immutable 长缓存。
+	mux.HandleFunc("/cover-img/", serveCoverImage)
 	// 听书音频：CDN 挑 TLS 指纹，前端直接播必被断，网关下载后转发（Range 透传）
 	mux.HandleFunc("/audio/", g.handleAudioStream())
 	// 听书准备进度：前端「正在准备音频…」时轮询，显示下载/解码真实百分比

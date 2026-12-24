@@ -36,6 +36,14 @@ type ChapterData struct {
 	Images []appapi.ComicImage `json:"images,omitempty"`
 }
 
+// normalizeImages 就地修正一批图的地址（解 HTML 转义 + 重算原图域）。
+// 老缓存和老侧车都可能有 &amp; 形式的签名地址，不修正就取不回图。
+func normalizeImages(images []appapi.ComicImage) {
+	for i := range images {
+		images[i] = appapi.NormalizeComicImage(images[i])
+	}
+}
+
 // inflight 对应 Rust 的 watch::Receiver<Outcome>：结果只写一次，done 关闭后可读
 type inflight struct {
 	done chan struct{}
@@ -281,6 +289,9 @@ func readCached(id string) (ChapterData, bool) {
 		if err := json.Unmarshal(text, &data); err != nil {
 			continue
 		}
+		// 老缓存里的图片地址是 HTML 原文（&amp; 未解），直接拿去请求 CDN 一定 403。
+		// 读的时候就地修正，不用逼用户重下一遍章节。
+		normalizeImages(data.Images)
 		withCache(func(c *cacheState) { remember(c, id, data) })
 		return data, true
 	}
