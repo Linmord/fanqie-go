@@ -301,11 +301,13 @@ func FetchImage(img appapi.ComicImage) ([]byte, error) {
 func FetchImageVariant(img appapi.ComicImage, quality string) ([]byte, error) {
 	rawURL, originURL, _, _, _ := img.Variant(quality)
 	// 走到这里可能是一张从老缓存/老侧车拿到的图，地址里可能还带着 &amp;。
-	// 统一在这里再解一次：发出去的不是合法查询串，CDN 一定回 403/404。
+	// 所有候选统一走 NormalizeImageURLs：解 HTML 转义并重算原图域，
+	// 避免发出去的地址不是合法查询串导致 CDN 回 403/404。
 	rawURL, originURL = appapi.NormalizeImageURLs(rawURL, originURL)
+	baseURL, baseOriginURL := appapi.NormalizeImageURLs(img.URL, img.OriginURL)
 	candidates := make([]string, 0, 4)
 	seen := map[string]bool{}
-	for _, u := range []string{rawURL, originURL, appapi.UnescapeImageURL(img.URL), appapi.UnescapeImageURL(img.OriginURL)} {
+	for _, u := range []string{rawURL, originURL, baseURL, baseOriginURL} {
 		u = strings.TrimSpace(u)
 		if u == "" || seen[u] {
 			continue

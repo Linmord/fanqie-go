@@ -7,14 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"fanqie-go/internal/appapi"
 	"fanqie-go/internal/fcutil"
 )
 
@@ -27,12 +30,21 @@ import (
 //
 // key 里的地址永远是去签名形态（稳定）；?src= 只是回源提示，命中的时候完全不看它。
 const (
+	// 单张封面上限
 	coverCacheMaxBytes = 12 << 20
+	// 封面缓存目录总量上限：超出后按 mtime 淘汰最旧的文件，避免长期运行无限膨胀
+	coverCacheMaxTotalBytes int64 = 256 << 20
+	// 同一张封面最多跟随的重定向跳数
+	coverMaxRedirects = 5
 	// key 是 base64url 编的 URL，正常封面地址一两百字符，给到 4K 已经很宽
 	coverKeyMaxLen = 4096
 )
 
-var coverFetchMu sync.Map
+var (
+	coverFetchMu sync.Map
+	// 串行化淘汰，避免并发写入时同时扫描/删除
+	coverCachePruneMu sync.Mutex
+)
 
 // imageHostAllowed 只放行番茄自家图片 CDN。
 // /cover-img/ 与 /heic-img 都是替浏览器回源的代理，不设名单就等于一个任意地址转发器（SSRF）。
@@ -52,7 +64,12 @@ func imageHostAllowed(host string) bool {
 // coverHostAllowed 是回源域名检查。单测把它放开，才能用本地假 CDN 验证「命中不回源」。
 var coverHostAllowed = func(host string) bool { return imageHostAllowed(host) }
 
-// parseCoverURL 只接受 http(s) 且域名在名单内的绝对地址。
+// coverPortAllowed 只允许省略端口或标准 80/443；单测用本地随机端口时可放开。
+var coverPortAllowed = func(port string) bool {
+	return port == "" || port == "80" || port == "443"
+}
+
+// parseCoverURL 只接受 http(s)、无 userinfo、端口为省略/80/443 且域名在名单内的绝对地址。
 func parseCoverURL(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -65,7 +82,13 @@ func parseCoverURL(raw string) (string, bool) {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", false
 	}
+	if u.User != nil {
+		return "", false
+	}
 	if !coverHostAllowed(u.Hostname()) {
+		return "", false
+	}
+	if !coverPortAllowed(u.Port()) {
 		return "", false
 	}
 	return u.String(), true
@@ -119,7 +142,12 @@ func coverCacheFile(key string) string {
 
 // serveCoverImage 吐封面：本地有就直发（immutable 长缓存），没有就回源、落盘再发。
 func serveCoverImage(w http.ResponseWriter, r *http.Request) {
-	key, target, ok := decodeCoverKey(strings.TrimPrefix(r.URL.Path, "/cover-img/"))
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "只支持 GET/HEAD", http.StatusMethodNotAllowed)
+		return
+	}
+	key, _, ok := decodeCoverKey(strings.TrimPrefix(r.URL.Path, "/cover-img/"))
 	if !ok {
 		http.Error(w, "封面 key 不合法", http.StatusBadRequest)
 		return
@@ -131,12 +159,17 @@ func serveCoverImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 回源地址优先用前端带来的当前签名地址（签名会过期，磁盘命中时用不上它）
-	fetchURL := target
-	if hint := strings.TrimSpace(r.URL.Query().Get("src")); hint != "" {
-		if u, okHint := parseCoverURL(hint); okHint {
-			fetchURL = u
-		}
+	// 回源必须带当前签名地址：key 里的是去签名地址，直接打 CDN 只会 403，
+	// 所以没有合法 ?src= 就明确拒绝，绝不拿 target 去回源。命中缓存时完全不看 src。
+	srcHint := strings.TrimSpace(r.URL.Query().Get("src"))
+	if srcHint == "" {
+		http.Error(w, "封面回源需要带签名的 src 地址", http.StatusBadRequest)
+		return
+	}
+	fetchURL, okHint := parseCoverURL(srcHint)
+	if !okHint {
+		http.Error(w, "封面回源需要带签名的 src 地址", http.StatusBadRequest)
+		return
 	}
 
 	// 同一个封面并发进来只回源一次，避免一屏封面把并发打满
@@ -158,26 +191,91 @@ func serveCoverImage(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "封面不存在", http.StatusNotFound)
 			return
 		}
-		http.Error(w, "封面取回失败："+err.Error(), http.StatusBadGateway)
+		log.Printf("cover-img 回源失败 key=%s: %v", key, err)
+		http.Error(w, "封面取回失败", http.StatusBadGateway)
 		return
 	}
 	if err := os.MkdirAll(coverCacheDir(), 0o755); err != nil {
 		// 落不了盘也别让用户看不到封面
+		log.Printf("cover-img 创建缓存目录失败: %v", err)
 		writeImageBytes(w, body, key)
 		return
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {
 		_ = os.Remove(tmp)
+		log.Printf("cover-img 写缓存临时文件失败: %v", err)
 		writeImageBytes(w, body, key)
 		return
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
+		log.Printf("cover-img 提交缓存文件失败: %v", err)
 		writeImageBytes(w, body, key)
 		return
 	}
+	if err := pruneCoverCache(coverCacheDir(), coverCacheMaxTotalBytes); err != nil {
+		log.Printf("cover-img 清理封面缓存失败: %v", err)
+	}
 	writeImageFile(w, r, path, key, false)
+}
+
+// pruneCoverCache 在缓存目录超过 limit 字节时按 mtime 淘汰最旧的文件。
+// 只统计 .img 正式文件；临时文件与目录跳过。best-effort，删除失败不影响出图。
+func pruneCoverCache(dir string, limit int64) error {
+	if limit <= 0 {
+		return nil
+	}
+	coverCachePruneMu.Lock()
+	defer coverCachePruneMu.Unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	type cacheEntry struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	files := make([]cacheEntry, 0, len(entries))
+	var total int64
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".img") {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, cacheEntry{
+			path:    filepath.Join(dir, ent.Name()),
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+		total += info.Size()
+	}
+	if total <= limit {
+		return nil
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].modTime.Equal(files[j].modTime) {
+			return files[i].path < files[j].path
+		}
+		return files[i].modTime.Before(files[j].modTime)
+	})
+	for _, f := range files {
+		if total <= limit {
+			break
+		}
+		if err := os.Remove(f.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		total -= f.size
+	}
+	return nil
 }
 
 // coverStatusError 让上游 404 和上游挂掉区分开：前者回 404，后者回 502。
@@ -192,7 +290,20 @@ func fetchCoverBytes(r *http.Request, rawURL string) ([]byte, error) {
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	req.Header.Set("Referer", "https://fanqienovel.com/")
-	res, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	client := &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= coverMaxRedirects {
+				return errors.New("封面回源重定向次数过多")
+			}
+			// 白名单必须对每一跳都重新校验，避免 CDN 302 把网关带去内网/非白名单地址
+			if _, ok := parseCoverURL(req.URL.String()); !ok {
+				return errors.New("封面回源重定向目标不允许")
+			}
+			return nil
+		},
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -209,6 +320,9 @@ func fetchCoverBytes(r *http.Request, rawURL string) ([]byte, error) {
 	}
 	if len(body) == 0 {
 		return nil, errors.New("封面为空")
+	}
+	if !appapi.LooksLikeImage(body) {
+		return nil, errors.New("上游返回的不是图片")
 	}
 	return body, nil
 }
