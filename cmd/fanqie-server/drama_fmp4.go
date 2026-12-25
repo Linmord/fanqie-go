@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"fanqie-go/internal/dramavid"
+	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/webapi"
 )
 
@@ -94,7 +95,12 @@ func (g *gateway) dramaRemuxCachedPath(videoID, quality string, hevcNative bool)
 	if g.svc == nil {
 		return "", false
 	}
-	return g.svc.CachedDramaVideoQualityWithPref(videoID, quality, hevcNative)
+	if path, ok := g.svc.CachedDramaVideoQualityWithPref(videoID, quality, hevcNative); ok {
+		return path, true
+	}
+	// 离线下载若产出的是 H.264 成品（旧版本/特定档位），同样可直接用于全剧 remux，
+	// 避免断网时因为没有同名原始缓存又去请求远端片源。
+	return webapi.CachedDramaH264PathWithPref(fcutil.Paths().Drama, videoID, quality, hevcNative)
 }
 
 func (g *gateway) dramaRemuxResolveSource(videoID, quality string, hevcNative bool) (webapi.DramaSource, error) {

@@ -71,6 +71,9 @@ func TestOfflineDramaPlayRebuildsOnlyCachedEpisodes(t *testing.T) {
 	if second["videoId"] != ep2 || second["index"] != 2 {
 		t.Fatalf("第二集映射不符：%#v", second)
 	}
+	if d, ok := episodes[0].(map[string]any)["duration"].(float64); !ok || d <= 0 {
+		t.Fatalf("离线全剧分集需带正时长占位或实测时长：%#v", episodes[0])
+	}
 	resolutions := play["resolutions"].([]any)
 	if len(resolutions) != 1 {
 		t.Fatalf("应只列出本地真实存在的 720p 档：%#v", resolutions)
@@ -94,5 +97,11 @@ func TestOfflineDramaPlayRebuildsOnlyCachedEpisodes(t *testing.T) {
 	}
 	if _, ok := svc.offlineDramaPlay(seriesID, ep3, ""); ok {
 		t.Fatal("未缓存的指定集不应被离线回放静默替换成别的集")
+	}
+	if _, err := svc.OfflineDramaPlay(seriesID, "", ""); err != nil {
+		t.Fatalf("导出离线全剧入口应返回可播放数据：%v", err)
+	}
+	if _, err := svc.OfflineDramaPlay("7700000000000000999", "", ""); err == nil {
+		t.Fatal("没有任何已缓存分集的季应返回明确错误")
 	}
 }

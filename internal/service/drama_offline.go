@@ -3,8 +3,11 @@ package service
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 
 	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/offline"
@@ -12,6 +15,80 @@ import (
 )
 
 var errDramaEpisodeOfflineMissing = errors.New("这一集还没有离线缓存，切回已下载的集或联网后再试")
+
+type offlineDramaDurationEntry struct {
+	size     int64
+	modNano  int64
+	duration float64
+}
+
+var offlineDramaDurationCache sync.Map
+
+// offlineDramaFileDuration 读取本地下载成品的视频解码跨度，供离线全剧时间轴对齐；
+// 解析失败（如测试占位文件）时返回 0，交给播放器按 init 头再修正。
+func offlineDramaFileDuration(path string) float64 {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return 0
+	}
+	if cached, ok := offlineDramaDurationCache.Load(path); ok {
+		if entry, ok := cached.(offlineDramaDurationEntry); ok && entry.size == fi.Size() && entry.modNano == fi.ModTime().UnixNano() {
+			return entry.duration
+		}
+	}
+	moov, err := dramavid.ReadMP4MoovFile(path)
+	if err != nil {
+		return 0
+	}
+	info, err := dramavid.ParseMP4Moov(moov)
+	if err != nil || info == nil {
+		return 0
+	}
+	duration := info.VideoSeamDuration()
+	if !(duration > 0) {
+		duration = info.Duration
+	}
+	if !(duration > 0) {
+		return 0
+	}
+	duration = math.Round(duration*1e6) / 1e6
+	offlineDramaDurationCache.Store(path, offlineDramaDurationEntry{
+		size:     fi.Size(),
+		modNano:  fi.ModTime().UnixNano(),
+		duration: duration,
+	})
+	return duration
+}
+
+func offlineDramaEpisodeDuration(dir, videoID, quality string) float64 {
+	qualities := []string{quality}
+	if quality != "" {
+		qualities = append(qualities, "")
+	}
+	for _, q := range qualities {
+		if path, ok := webapi.CachedDramaH264Path(dir, videoID, q); ok {
+			if d := offlineDramaFileDuration(path); d > 0 {
+				return d
+			}
+		}
+		if path, ok := webapi.CachedDramaVariantPath(dir, videoID, q); ok {
+			if d := offlineDramaFileDuration(path); d > 0 {
+				return d
+			}
+		}
+	}
+	return 0
+}
+
+// OfflineDramaPlay 为离线/下载区提供全剧播放数据：只包含真实已缓存分集，
+// 时长取本地成品视频解码跨度，断网或在线都可不经远端 remux 直接连播离线文件。
+func (s *Service) OfflineDramaPlay(seriesID, videoID, quality string) (any, error) {
+	raw, ok := s.offlineDramaPlay(seriesID, videoID, quality)
+	if !ok {
+		return nil, errors.New("这一季还没有离线缓存的短剧分集")
+	}
+	return raw, nil
+}
 
 func dramaOfflineFileExists(dir, videoID, quality string) bool {
 	if !dramavid.ValidID(strings.TrimSpace(videoID)) {
@@ -172,11 +249,16 @@ func (s *Service) offlineDramaPlay(seriesID, videoID, preferredQuality string) (
 	}
 	episodes := make([]any, 0, len(cached))
 	for _, ep := range cached {
+		duration := offlineDramaEpisodeDuration(dir, ep.videoID, defaultLabel)
+		if duration <= 0 {
+			// 占位时长防止时间轴把零时长分集当无效跳过；播放器拿到 init 头后会再修正。
+			duration = 1
+		}
 		episodes = append(episodes, map[string]any{
 			"videoId":    ep.videoID,
 			"index":      ep.index,
 			"title":      fmt.Sprintf("第 %d 集", ep.index),
-			"duration":   0,
+			"duration":   duration,
 			"needUnlock": false,
 			"cover":      data.Cover,
 		})
