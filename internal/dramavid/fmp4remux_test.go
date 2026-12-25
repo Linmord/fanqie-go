@@ -757,17 +757,12 @@ func TestBuildSegmentWindowsCoverAllSamples(t *testing.T) {
 		t.Fatalf("ParseMP4Bytes: %v", err)
 	}
 	fetch := testFileFetcher(t, data)
-	base := uint64(len(testFtyp()) + len(info.Moov) + 8)
 
 	// 记录每个样本在 mdat 里的字节，用来核对 fragment 数据。
 	videoBytes := make([][]byte, 12)
-	videoSizes := make([]uint32, 12)
-	off := uint64(0)
 	for i := 0; i < 12; i++ {
 		sz := info.Video.Samples[i].Size
-		videoSizes[i] = sz
 		videoBytes[i] = testSampleBytes(0, i, int(sz))
-		off += uint64(sz)
 	}
 	audioBytes := make([][]byte, 14)
 	for i := 0; i < 14; i++ {
@@ -857,7 +852,7 @@ func TestBuildSegmentWindowsCoverAllSamples(t *testing.T) {
 				t.Fatalf("窗口 %v 视频 trun 样本 %d: %+v，想要 dur=%d size=%d cts=%d",
 					w.start, idx, s, want.Duration, want.Size, want.CTS)
 			}
-			got := mdat[uint64(i)*uint64(0)+func() uint64 {
+			got := mdat[func() uint64 {
 				var pre uint64
 				for _, prev := range vt.Samples[:i] {
 					pre += uint64(prev.Size)
@@ -895,9 +890,6 @@ func TestBuildSegmentWindowsCoverAllSamples(t *testing.T) {
 			}
 			pos += int(s.Size)
 		}
-		_ = base
-		_ = videoSizes
-		off = off
 	}
 	// 三次窗口收集到的视频样本序列必须与全集完全一致、不重不漏。
 	if len(collected) != 12 {
