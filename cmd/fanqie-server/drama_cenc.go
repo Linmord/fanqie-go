@@ -386,6 +386,9 @@ func (g *gateway) serveDramaCencBlocks(w http.ResponseWriter, r *http.Request, p
 		if !p.opts.allowCodec(nextCodec) {
 			return false
 		}
+		if req := strings.TrimSpace(p.requestQuality); req != "" && !strings.EqualFold(strings.TrimSpace(fresh.Quality), req) {
+			return false
+		}
 		p.entry = next
 		p.codec = nextCodec
 		p.key = freshKey

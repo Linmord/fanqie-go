@@ -36,6 +36,8 @@ type Source struct {
 	Codec    string
 	Duration float64
 	Direct   bool
+	// Quality 是请求/片源对应的显式清晰度标签（如 1080p）。留空时从 VideoID 后缀推断。
+	Quality string
 }
 
 // ProgressFunc receives a coarse stage and an overall percentage.
@@ -183,7 +185,7 @@ func buildVideoDirIndex(dir string) map[string]string {
 			return nil
 		}
 		base := strings.TrimSuffix(entry.Name(), ".mp4")
-		if !safeVideoID(base) || strings.HasSuffix(base, ".part") {
+		if !safeVideoID(base) || strings.HasSuffix(base, ".part") || strings.Contains(base, ".invalid-") {
 			return nil
 		}
 		rel, err := filepath.Rel(dir, path)
@@ -301,7 +303,7 @@ func localPathVariantMatch(dir, videoID, suffix string) (string, bool) {
 		if usable(path, st) {
 			return path, true
 		}
-		os.Remove(path)
+		_, _ = QuarantineArtifact(path)
 		invalidateDirIndex(dir)
 	}
 	return "", false
@@ -323,8 +325,8 @@ func CachedPath(dir, videoID string) (string, bool) {
 		return "", false
 	}
 	if !usable(p, st) {
-		// 坏成品直接删掉，下次按新片源重转，不要一直发黑屏
-		os.Remove(p)
+		// 坏成品/清晰度不符的脏缓存改名隔离，下次按新片源重转，不要一直发黑屏
+		_, _ = QuarantineArtifact(p)
 		invalidateDirIndex(dir)
 		return "", false
 	}
@@ -343,16 +345,17 @@ func LocalPath(dir, videoID string) (string, bool) {
 		return "", false
 	}
 	if !usable(p, st) {
-		os.Remove(p)
+		_, _ = QuarantineArtifact(p)
 		invalidateDirIndex(dir)
 		return "", false
 	}
 	return p, true
 }
 
-// usable 用纯 Go 检查 MP4 顶层结构，确认成品仍可交给浏览器播放。
+// usable 用纯 Go 检查 MP4 顶层结构与文件名里的显式清晰度标签，
+// 确认成品仍可交给浏览器播放且没有用低清片源冒充高档次。
 func usable(path string, _ os.FileInfo) bool {
-	return validMP4File(path)
+	return ValidateArtifactPath(path) == nil
 }
 
 // job 是一次正在进行的解密/标准化，同一集并发进来只做一份。
@@ -609,7 +612,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 			os.Remove(tmp)
 			return "", fmt.Errorf("保存明文片源失败：%w", err)
 		}
-		if err := os.Rename(tmp, out); err != nil {
+		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -635,7 +638,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 				return "", fmt.Errorf("VVC 片源标准化失败：%w", nerr)
 			}
 		}
-		if err := os.Rename(tmp, out); err != nil {
+		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -662,7 +665,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 			os.Remove(tmp)
 			return "", fmt.Errorf("纯 Go 解密失败：%w", decErr)
 		}
-		if err := os.Rename(tmp, out); err != nil {
+		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -694,7 +697,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 		os.Remove(tmp)
 		return "", errors.New("VVC 片源标准化失败：未找到可改写的 bvc2/bv2C")
 	}
-	if err := os.Rename(tmp, out); err != nil {
+	if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
