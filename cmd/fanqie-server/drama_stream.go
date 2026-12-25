@@ -48,6 +48,9 @@ func (g *gateway) handleDramaSource() http.HandlerFunc {
 
 func (g *gateway) handleDramaStreamMode(rawOnly bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if g.denyDramaCrossSite(w, r) {
+			return
+		}
 		prefix := "/drama-stream/"
 		if rawOnly {
 			prefix = "/drama-source/"
@@ -63,39 +66,51 @@ func (g *gateway) handleDramaStreamMode(rawOnly bool) http.HandlerFunc {
 			http.Error(w, "清晰度参数不合法", http.StatusBadRequest)
 			return
 		}
+		hevcNative := parseDramaHevcPref(r.URL.Query().Get("hevc"))
 		if !rawOnly {
-			if cached, ok := webapi.CachedDramaH264Path(fcutil.Paths().Drama, id, quality); ok {
+			if cached, ok := webapi.CachedDramaH264PathWithPref(fcutil.Paths().Drama, id, quality, hevcNative); ok {
 				serveDramaFile(w, r, cached)
 				return
 			}
 		}
-		path, ok := g.svc.CachedDramaVideoQuality(id, quality)
+		path, ok := g.svc.CachedDramaVideoQualityWithPref(id, quality, hevcNative)
 		if !ok {
-			src, serr := g.svc.DramaSource(id, quality)
+			src, serr := g.svc.DramaSourceWithPref(id, quality, hevcNative)
 			if serr == nil && src.Direct {
 				if g.proxyDramaStream(w, r, id, quality, src) {
 					return
 				}
 			}
-			if serr == nil && src.Encrypt && !isDramaVVCCodec(src.Codec) {
-				if g.proxyDramaCencStream(w, r, id, quality, src) {
+			if serr == nil && src.Encrypt {
+				if rawOnly {
+					// /drama-source 给转码器用：VVC/HEVC/H.264 都允许流式 CENC 解密输出。
+					if g.proxyDramaCencStreamWithOptions(w, r, id, quality, src, dramaCencStreamOptions{
+						hevcNative: hevcNative,
+						allowCodec: isDramaPlayableSourceCodec,
+					}) {
+						return
+					}
+				} else if g.proxyDramaCencStreamWithOptions(w, r, id, quality, src, dramaCencStreamOptions{
+					hevcNative: hevcNative,
+					allowCodec: isBrowserPlayableDramaCodec,
+				}) {
 					return
 				}
 			}
 			if serr != nil {
-				log.Printf("短剧 %s 取片源失败: %v", id, serr)
+				log.Printf("短剧 %s 取片源失败: %s", id, redactDramaErr(serr))
 				if webapi.IsWebDramaUnavailable(serr) {
 					http.Error(w, "这一集暂不可播：官网公开片源没有开放这一集", http.StatusBadGateway)
 					return
 				}
-				http.Error(w, "这一集暂时取不到片源："+serr.Error(), http.StatusBadGateway)
+				http.Error(w, "这一集暂时取不到片源，请稍后重试", http.StatusBadGateway)
 				return
 			}
 			var err error
 			path, err = g.svc.PrepareDramaVideoQuality(id, quality)
 			if err != nil {
-				log.Printf("短剧 %s 准备片源失败: %v", id, err)
-				http.Error(w, "这一集暂时准备不出来："+err.Error(), http.StatusBadGateway)
+				log.Printf("短剧 %s 准备片源失败: %s", id, redactDramaErr(err))
+				http.Error(w, "这一集暂时准备不出来，请稍后重试", http.StatusBadGateway)
 				return
 			}
 		}
@@ -113,6 +128,9 @@ const maxDramaH264Upload = 512 << 20
 
 func (g *gateway) handleDramaCacheUpload() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if g.denyDramaCrossSite(w, r) {
+			return
+		}
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -190,6 +208,9 @@ func (g *gateway) handleDramaCacheUpload() http.HandlerFunc {
 // 前端在「正在准备这一集…」期间轮询它，把固定文案换成真实进度条。
 func (g *gateway) handleDramaProgress() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if g.denyDramaCrossSite(w, r) {
+			return
+		}
 		videoID := strings.TrimSpace(r.URL.Query().Get("videoId"))
 		quality := strings.TrimSpace(r.URL.Query().Get("q"))
 		if !dramavid.ValidID(videoID) {
@@ -208,6 +229,17 @@ func (g *gateway) handleDramaProgress() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(progress)
+	}
+}
+
+// parseDramaHevcPref 解析前端传入的 hevc 能力标记：0/false 表示原生 <video> 不支持 HEVC，
+// 其余（含不传）默认支持，保持向后兼容。
+func parseDramaHevcPref(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false":
+		return false
+	default:
+		return true
 	}
 }
 

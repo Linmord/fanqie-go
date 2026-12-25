@@ -1032,6 +1032,47 @@ func isDramaPlayableSourceCodec(codec string) bool {
 	return isDramaBrowserPlayableCodec(codec) || isDramaVVCCodec(codec)
 }
 
+// dramaCodecFamily 把各种别名归一到三种编码族，供缓存变体键区分同档位不同编码。
+func dramaCodecFamily(codec string) string {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	switch {
+	case c == "h264" || c == "avc1" || c == "avc3":
+		return "h264"
+	case c == "hevc" || c == "h265" || c == "hvc1" || c == "hev1" || c == "bytevc1":
+		return "hevc"
+	case isDramaVVCCodec(c):
+		return "vvc"
+	}
+	return ""
+}
+
+// dramaCodecRank 越小越优先：H.264 永远优先；原生支持 HEVC 时 HEVC 次之，
+// 否则 HEVC 与 VVC 同档（都需要前端软解/转码，再按码率与高度挑负担小的）。
+func dramaCodecRank(codec string, hevcNative bool) int {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	switch {
+	case c == "h264" || c == "avc1" || c == "avc3":
+		return 0
+	case c == "hevc" || c == "h265" || c == "hvc1" || c == "hev1" || c == "bytevc1":
+		if hevcNative {
+			return 1
+		}
+		return 2
+	case isDramaVVCCodec(c):
+		return 2
+	default:
+		// 空 codec 历史上当成可播放源；排在明确编码之后兜底。
+		return 3
+	}
+}
+
+func dramaBitrateOrder(bitrate int64) int64 {
+	if bitrate <= 0 {
+		return int64(^uint64(0) >> 1)
+	}
+	return bitrate
+}
+
 func dramaQualityHeight(label string, height int) int {
 	if height > 0 {
 		return height
@@ -1057,18 +1098,43 @@ func dramaQualityHeight(label string, height int) int {
 	return 0
 }
 
-// pickPlayableDramaResolution 为播放/下载选一条能出成品的档位。
-// 明确请求的档位可用时原样保留；自动档取最高档；未知编码按高度找最接近的可播放档。
+// pickPlayableDramaResolution 为播放/下载选一条能出成品的档位（默认视为客户端原生支持 HEVC，
+// 保持旧的自动选档行为）。
 func pickPlayableDramaResolution(list []dramaResolution, quality string) int {
+	return pickPlayableDramaResolutionPref(list, quality, true)
+}
+
+// pickPlayableDramaResolutionPref 按编码优先级挑档：
+//   - 同一目标 label 内：H.264 > HEVC（hevcNative）/ VVC；helvNative=false 时 HEVC 与 VVC 同档，
+//     再优先低码率、合适高度，避免挑高码率源。
+//   - 目标 label 没有可播放编码时，按高度距离找最接近的可播放档；
+//   - 自动档（quality 为空）仍取最高可播放档，同高度时按编码优先级。
+func pickPlayableDramaResolutionPref(list []dramaResolution, quality string, hevcNative bool) int {
 	want := strings.ToLower(strings.TrimSpace(quality))
-	target := 0
 	if want != "" {
+		// 先在同一 label 的候选里挑编码最优的一条。
+		best := -1
 		for i, r := range list {
-			if strings.ToLower(strings.TrimSpace(r.label)) != want {
+			if strings.ToLower(strings.TrimSpace(r.label)) != want || !isDramaPlayableSourceCodec(r.codec) {
 				continue
 			}
-			if isDramaPlayableSourceCodec(r.codec) {
-				return i
+			if best < 0 {
+				best = i
+				continue
+			}
+			if dramaPickBetterSameLabel(r, list[best], hevcNative) {
+				best = i
+			}
+		}
+		if best >= 0 {
+			return best
+		}
+	}
+	target := 0
+	if want != "" {
+		for _, r := range list {
+			if strings.ToLower(strings.TrimSpace(r.label)) != want {
+				continue
 			}
 			target = dramaQualityHeight(r.label, r.height)
 			break
@@ -1080,14 +1146,17 @@ func pickPlayableDramaResolution(list []dramaResolution, quality string) int {
 	best := -1
 	bestHeight := 0
 	bestDistance := int(^uint(0) >> 1)
+	bestRank := 0
 	for i, r := range list {
 		if !isDramaPlayableSourceCodec(r.codec) {
 			continue
 		}
 		h := dramaQualityHeight(r.label, r.height)
+		rank := dramaCodecRank(r.codec, hevcNative)
 		if target <= 0 {
-			if best < 0 || h > bestHeight || (h == bestHeight && r.bitrate > list[best].bitrate) {
-				best, bestHeight = i, h
+			if best < 0 || h > bestHeight ||
+				(h == bestHeight && (rank < bestRank || (rank == bestRank && r.bitrate > list[best].bitrate))) {
+				best, bestHeight, bestRank = i, h, rank
 			}
 			continue
 		}
@@ -1099,21 +1168,36 @@ func pickPlayableDramaResolution(list []dramaResolution, quality string) int {
 			distance = -distance
 		}
 		if best < 0 || distance < bestDistance ||
-			(distance == bestDistance && (h > bestHeight || (h == bestHeight && r.bitrate > list[best].bitrate))) {
-			best, bestHeight, bestDistance = i, h, distance
+			(distance == bestDistance && (rank < bestRank ||
+				(rank == bestRank && (h > bestHeight ||
+					(h == bestHeight && dramaBitrateOrder(r.bitrate) < dramaBitrateOrder(list[best].bitrate)))))) {
+			best, bestHeight, bestDistance, bestRank = i, h, distance, rank
 		}
 	}
 	return best
 }
 
+func dramaPickBetterSameLabel(a, b dramaResolution, hevcNative bool) bool {
+	ra, rb := dramaCodecRank(a.codec, hevcNative), dramaCodecRank(b.codec, hevcNative)
+	if ra != rb {
+		return ra < rb
+	}
+	// 同编码优先级：码率低的负担小；未知码率排在有码率之后。
+	return dramaBitrateOrder(a.bitrate) < dramaBitrateOrder(b.bitrate)
+}
+
 func dramaPlayableVariant(u dramaURL, quality string) (dramaURL, error) {
+	return dramaPlayableVariantWithPref(u, quality, true)
+}
+
+func dramaPlayableVariantWithPref(u dramaURL, quality string, hevcNative bool) (dramaURL, error) {
 	if u.direct || len(u.resolutions) == 0 {
 		if u.direct || isDramaPlayableSourceCodec(u.codec) {
 			return u, nil
 		}
 		return dramaURL{}, fmt.Errorf("这一集只提供 %s 编码，无法生成可播放的成品", u.codec)
 	}
-	idx := pickPlayableDramaResolution(u.resolutions, quality)
+	idx := pickPlayableDramaResolutionPref(u.resolutions, quality, hevcNative)
 	if idx < 0 {
 		return dramaURL{}, fmt.Errorf("这一集没有可识别的清晰度编码，暂时无法播放")
 	}
@@ -1171,6 +1255,49 @@ func DramaVariantID(videoID, quality string) string {
 	return videoID + "_" + b.String()
 }
 
+// DramaVariantCodecID 在档位后缀后追加编码族，仅用于同一 label 对应多种编码的歧义场景，
+// 避免 H.264 / HEVC / VVC 成品落盘到同一个文件互相覆盖。
+func DramaVariantCodecID(videoID, quality, codec string) string {
+	base := DramaVariantID(videoID, quality)
+	family := dramaCodecFamily(codec)
+	if family == "" || strings.TrimSpace(quality) == "" {
+		return base
+	}
+	return base + "_" + family
+}
+
+func dramaLabelHasMultipleCodecs(meta []dramaResolution, label string) bool {
+	want := strings.ToLower(strings.TrimSpace(label))
+	if want == "" {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, r := range meta {
+		if strings.ToLower(strings.TrimSpace(r.label)) != want {
+			continue
+		}
+		if fam := dramaCodecFamily(r.codec); fam != "" {
+			seen[fam] = true
+		}
+	}
+	return len(seen) > 1
+}
+
+func dramaVariantIDForLabel(meta []dramaResolution, videoID, quality, codec string) string {
+	if dramaLabelHasMultipleCodecs(meta, quality) {
+		return DramaVariantCodecID(videoID, quality, codec)
+	}
+	return DramaVariantID(videoID, quality)
+}
+
+// DramaArtifactID 返回最终成品（及流式缓存转正）应使用的缓存键：
+// 普通档位沿用 videoID[_label]；仅当同一 label 存在 H.264/HEVC/VVC 多种候选时
+// 追加 `_<codec>`，保证不同请求选到不同编码时不会误用对方的成品。
+func DramaArtifactID(videoID, quality, codec string) string {
+	videoID = strings.TrimSpace(videoID)
+	return dramaVariantIDForLabel(readDramaQualityMeta(videoID), videoID, quality, codec)
+}
+
 // dramaCachedVariantKeys 返回按优先级排列的本地成品缓存键，顺序本身可单测。
 //
 //   - 明确档位：先找该档独立成品；只有本地默认回退档（720p，或没有 720p 时
@@ -1178,6 +1305,10 @@ func DramaVariantID(videoID, quality string) string {
 //   - 自动/空档位：先按分辨率从高到低找独立成品，最后兼容无后缀成品。
 //     断网时前端不带 q，也能播已经缓存的最高档。
 func dramaCachedVariantKeys(videoID, quality string) []string {
+	return dramaCachedVariantKeysPref(videoID, quality, true)
+}
+
+func dramaCachedVariantKeysPref(videoID, quality string, hevcNative bool) []string {
 	videoID = strings.TrimSpace(videoID)
 	if !dramavid.ValidID(videoID) {
 		return nil
@@ -1188,8 +1319,8 @@ func dramaCachedVariantKeys(videoID, quality string) []string {
 		fallbackLabel = strings.ToLower(strings.TrimSpace(meta[idx].label))
 	}
 	want := strings.ToLower(strings.TrimSpace(quality))
-	keys := make([]string, 0, len(meta)+2)
-	seen := make(map[string]bool, len(meta)+2)
+	keys := make([]string, 0, len(meta)+3)
+	seen := make(map[string]bool, len(meta)+3)
 	add := func(key string) {
 		if key == "" || seen[key] || !dramavid.ValidID(key) {
 			return
@@ -1197,16 +1328,54 @@ func dramaCachedVariantKeys(videoID, quality string) []string {
 		seen[key] = true
 		keys = append(keys, key)
 	}
+	addLabel := func(label, codec string) {
+		label = strings.TrimSpace(label)
+		if label == "" {
+			return
+		}
+		if dramaLabelHasMultipleCodecs(meta, label) {
+			add(DramaVariantCodecID(videoID, label, codec))
+			return
+		}
+		add(DramaVariantID(videoID, label))
+	}
+	addOtherCodecs := func(label string) {
+		if !dramaLabelHasMultipleCodecs(meta, label) {
+			return
+		}
+		order := make([]int, 0, len(meta))
+		for i, r := range meta {
+			if strings.ToLower(strings.TrimSpace(r.label)) == strings.ToLower(strings.TrimSpace(label)) {
+				order = append(order, i)
+			}
+		}
+		sort.SliceStable(order, func(i, j int) bool {
+			a, b := meta[order[i]], meta[order[j]]
+			ra, rb := dramaCodecRank(a.codec, hevcNative), dramaCodecRank(b.codec, hevcNative)
+			if ra != rb {
+				return ra < rb
+			}
+			return dramaBitrateOrder(a.bitrate) < dramaBitrateOrder(b.bitrate)
+		})
+		for _, idx := range order {
+			add(DramaVariantCodecID(videoID, label, meta[idx].codec))
+		}
+		// 兼容旧版本落盘的同名无编码后缀成品。
+		add(DramaVariantID(videoID, label))
+	}
 
 	if want != "" {
 		actual := want
-		if idx := pickPlayableDramaResolution(meta, want); idx >= 0 {
+		actualCodec := ""
+		if idx := pickPlayableDramaResolutionPref(meta, want, hevcNative); idx >= 0 {
 			actual = strings.ToLower(strings.TrimSpace(meta[idx].label))
+			actualCodec = meta[idx].codec
 		}
-		add(DramaVariantID(videoID, actual))
+		addLabel(actual, actualCodec)
 		if actual != want {
-			add(DramaVariantID(videoID, want))
+			addLabel(want, "")
 		}
+		addOtherCodecs(actual)
 		if (fallbackLabel != "" && actual == fallbackLabel) || (fallbackLabel == "" && actual == "720p") {
 			add(videoID)
 		}
@@ -1226,13 +1395,22 @@ func dramaCachedVariantKeys(videoID, quality string) []string {
 		if a.height != b.height {
 			return a.height > b.height
 		}
+		ra, rb := dramaCodecRank(a.codec, hevcNative), dramaCodecRank(b.codec, hevcNative)
+		if ra != rb {
+			return ra < rb
+		}
 		if a.bitrate != b.bitrate {
 			return a.bitrate > b.bitrate
 		}
 		return a.label < b.label
 	})
 	for _, idx := range order {
-		add(DramaVariantID(videoID, meta[idx].label))
+		addLabel(meta[idx].label, meta[idx].codec)
+	}
+	for _, r := range meta {
+		if dramaLabelHasMultipleCodecs(meta, r.label) {
+			add(DramaVariantID(videoID, r.label))
+		}
 	}
 	add(videoID)
 	return keys
@@ -1248,11 +1426,15 @@ var (
 )
 
 func CachedDramaVariantPath(dir, videoID, quality string) (string, bool) {
+	return CachedDramaVariantPathWithPref(dir, videoID, quality, true)
+}
+
+func CachedDramaVariantPathWithPref(dir, videoID, quality string, hevcNative bool) (string, bool) {
 	videoID = strings.TrimSpace(videoID)
 	if !dramavid.ValidID(videoID) {
 		return "", false
 	}
-	for _, key := range dramaCachedVariantKeys(videoID, quality) {
+	for _, key := range dramaCachedVariantKeysPref(videoID, quality, hevcNative) {
 		if path, ok := dramaLocalPath(dir, key); ok {
 			return path, true
 		}
@@ -1264,11 +1446,15 @@ func CachedDramaVariantPath(dir, videoID, quality string) (string, bool) {
 }
 
 func CachedDramaH264Path(dir, videoID, quality string) (string, bool) {
+	return CachedDramaH264PathWithPref(dir, videoID, quality, true)
+}
+
+func CachedDramaH264PathWithPref(dir, videoID, quality string, hevcNative bool) (string, bool) {
 	videoID = strings.TrimSpace(videoID)
 	if !dramavid.ValidID(videoID) {
 		return "", false
 	}
-	for _, key := range dramaCachedVariantKeys(videoID, quality) {
+	for _, key := range dramaCachedVariantKeysPref(videoID, quality, hevcNative) {
 		if path, ok := dramaLocalPath(dir, key+".h264"); ok {
 			return path, true
 		}
@@ -1742,6 +1928,10 @@ func cachedDramaModel(cacheKey string, now time.Time) (dramaURL, bool) {
 }
 
 func dramaURLForQuality(u dramaURL, quality string) (dramaURL, bool) {
+	return dramaURLForQualityPref(u, quality, true)
+}
+
+func dramaURLForQualityPref(u dramaURL, quality string, hevcNative bool) (dramaURL, bool) {
 	want := strings.ToLower(strings.TrimSpace(quality))
 	if u.direct {
 		// 官网单路回退没有真实档位信息，只能用于「自动」；明确选 480p/720p
@@ -1758,7 +1948,7 @@ func dramaURLForQuality(u dramaURL, quality string) (dramaURL, bool) {
 		}
 		return dramaURL{}, false
 	}
-	pick := selectDramaResolution(u.resolutions, quality)
+	pick := pickPlayableDramaResolutionPref(u.resolutions, quality, hevcNative)
 	if pick < 0 || pick >= len(u.resolutions) {
 		return dramaURL{}, false
 	}
@@ -1947,6 +2137,11 @@ type DramaSource struct {
 
 // GetDramaSource 取某一集的原始片源信息。
 func GetDramaSource(api *appapi.AppApi, videoID, quality, cookie string) (DramaSource, error) {
+	return GetDramaSourceWithPref(api, videoID, quality, cookie, true)
+}
+
+// GetDramaSourceWithPref 取片源并按客户端是否原生支持 HEVC 选择同档位最优编码。
+func GetDramaSourceWithPref(api *appapi.AppApi, videoID, quality, cookie string, hevcNative bool) (DramaSource, error) {
 	videoID = strings.TrimSpace(videoID)
 	if videoID == "" {
 		return DramaSource{}, fmt.Errorf("video_id 不能为空")
@@ -1961,7 +2156,7 @@ func GetDramaSource(api *appapi.AppApi, videoID, quality, cookie string) (DramaS
 	if err != nil {
 		return DramaSource{}, err
 	}
-	play, err = dramaPlayableVariant(play, quality)
+	play, err = dramaPlayableVariantWithPref(play, quality, hevcNative)
 	if err != nil {
 		return DramaSource{}, err
 	}

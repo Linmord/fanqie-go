@@ -174,7 +174,7 @@ func buildVideoDirIndex(dir string) map[string]string {
 			return nil
 		}
 		if entry.IsDir() {
-			if entry.Name() == "_qualities" {
+			if entry.Name() == "_qualities" || entry.Name() == "_stream_cache" {
 				return filepath.SkipDir
 			}
 			return nil

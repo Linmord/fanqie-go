@@ -299,7 +299,7 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"addVideoToCloudShelf", "removeVideoFromCloudShelf", "updateVideoCloudProgress",
 		"commentEmojis", "audioPlayInfo", "audioTimepoints", "bookDetail",
 		"history", "rankBoards", "rankBoard",
-		"dramaProbe", "dramaProbeBatch", "dramaResolutions",
+		"dramaProbe", "dramaProbeBatch", "dramaSeasons", "dramaResolutions",
 		"deviceRegistration", "renewDevice", "setDeviceIdentity", "updateDeviceProfile",
 		"offlineList", "offlineStatus", "offlineDownload", "offlineCancel", "offlineRemove",
 		"checkUpdate",
