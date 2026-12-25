@@ -1332,6 +1332,22 @@ func (s *Service) DramaProbeBatch(seriesIDs []string) (any, error) {
 	return infos, nil
 }
 
+// DramaSeasons 取一部短剧所属合集的多季列表（含无原著短剧）。
+func (s *Service) DramaSeasons(seriesID string) (any, error) {
+	sid := strings.TrimSpace(seriesID)
+	if sid == "" {
+		return nil, errors.New("series_id 不能为空")
+	}
+	if !dramavid.ValidID(sid) {
+		return nil, errors.New("series_id 格式不正确")
+	}
+	v, err := webapi.GetDramaSeasons(s.api, sid, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("获取短剧季列表失败: %w", err)
+	}
+	return v, nil
+}
+
 // DramaReplyFeed 取某条短剧评论下的回复（楼中楼）。
 // comment_source 必须是 504（NovelItemReply），4 或 501 直接参数错误。
 func (s *Service) DramaReplyFeed(commentID, groupID string, count int, cursor string) (any, error) {

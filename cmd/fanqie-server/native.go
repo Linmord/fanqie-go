@@ -322,6 +322,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			pickS(p, "quality"),
 		)
 	}
+	// dramaSeasons(seriesId) → 短剧所属合集的多季列表（不依赖原著）。
+	m["dramaSeasons"] = func(p map[string]any) (any, error) {
+		return svc.DramaSeasons(pickS(p, "seriesId", "series_id"))
+	}
 	m["dramaResolutions"] = func(p map[string]any) (any, error) {
 		return svc.DramaResolutions(pickS(p, "videoId", "video_id"))
 	}
