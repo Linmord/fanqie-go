@@ -1251,14 +1251,58 @@ func dramaPlayableVariant(u dramaURL, quality string) (dramaURL, error) {
 	return dramaPlayableVariantWithPref(u, quality, true)
 }
 
+func pickExplicitDramaResolution(list []dramaResolution, want string, hevcNative bool) int {
+	want = strings.ToLower(strings.TrimSpace(want))
+	if want == "" {
+		return -1
+	}
+	best := -1
+	for i, r := range list {
+		if strings.ToLower(strings.TrimSpace(r.label)) != want || !isDramaPlayableSourceCodec(r.codec) {
+			continue
+		}
+		if best < 0 || dramaPickBetterSameLabel(r, list[best], hevcNative) {
+			best = i
+		}
+	}
+	return best
+}
+
 func dramaPlayableVariantWithPref(u dramaURL, quality string, hevcNative bool) (dramaURL, error) {
+	want := strings.ToLower(strings.TrimSpace(quality))
+	if want != "" {
+		// 显式档位只接受 App 多清晰度源里标签完全一致且可播放的那一路；
+		// 官网公开回退/直连/无档位/标签不符一律失败，绝不降级冒充。
+		if u.direct {
+			return dramaURL{}, permanentDramaError(fmt.Sprintf("片源不提供指定清晰度 %s（官网公开回退只有自动画质）", strings.TrimSpace(quality)), nil)
+		}
+		if len(u.resolutions) == 0 {
+			return dramaURL{}, permanentDramaError(fmt.Sprintf("片源不提供指定清晰度 %s", strings.TrimSpace(quality)), nil)
+		}
+		idx := pickExplicitDramaResolution(u.resolutions, want, hevcNative)
+		if idx < 0 {
+			return dramaURL{}, permanentDramaError(fmt.Sprintf("片源不提供指定清晰度 %s", strings.TrimSpace(quality)), nil)
+		}
+		chosen := u.resolutions[idx]
+		out := u
+		out.url = chosen.url
+		out.backup = chosen.backup
+		out.width = chosen.width
+		out.height = chosen.height
+		out.codec = chosen.codec
+		out.spadeA = chosen.spadeA
+		out.kid = chosen.kid
+		out.size = chosen.size
+		out.quality = chosen.label
+		return out, nil
+	}
 	if u.direct || len(u.resolutions) == 0 {
 		if u.direct || isDramaPlayableSourceCodec(u.codec) {
 			return u, nil
 		}
 		return dramaURL{}, fmt.Errorf("这一集只提供 %s 编码，无法生成可播放的成品", u.codec)
 	}
-	idx := pickPlayableDramaResolutionPref(u.resolutions, quality, hevcNative)
+	idx := pickPlayableDramaResolutionPref(u.resolutions, "", hevcNative)
 	if idx < 0 {
 		return dramaURL{}, fmt.Errorf("这一集没有可识别的清晰度编码，暂时无法播放")
 	}
@@ -1490,15 +1534,33 @@ func CachedDramaVariantPath(dir, videoID, quality string) (string, bool) {
 	return CachedDramaVariantPathWithPref(dir, videoID, quality, true)
 }
 
+// validateCachedDramaQuality 在显式数字档位下校验磁盘成品的真实视频高度；
+// 脏缓存改名隔离出活动路径，交给正常流程重新下载/转码。
+func validateCachedDramaQuality(path, quality string) bool {
+	if dramavid.QualityHeight(quality) <= 0 {
+		return true
+	}
+	if err := dramavid.ValidateArtifactQuality(path, quality); err != nil {
+		_, _ = dramavid.QuarantineArtifact(path)
+		return false
+	}
+	return true
+}
+
 func CachedDramaVariantPathWithPref(dir, videoID, quality string, hevcNative bool) (string, bool) {
 	videoID = strings.TrimSpace(videoID)
 	if !dramavid.ValidID(videoID) {
 		return "", false
 	}
 	for _, key := range dramaCachedVariantKeysPref(videoID, quality, hevcNative) {
-		if path, ok := dramaLocalPath(dir, key); ok {
-			return path, true
+		path, ok := dramaLocalPath(dir, key)
+		if !ok {
+			continue
 		}
+		if !validateCachedDramaQuality(path, quality) {
+			continue
+		}
+		return path, true
 	}
 	if strings.TrimSpace(quality) != "" {
 		return "", false
@@ -1516,9 +1578,14 @@ func CachedDramaH264PathWithPref(dir, videoID, quality string, hevcNative bool) 
 		return "", false
 	}
 	for _, key := range dramaCachedVariantKeysPref(videoID, quality, hevcNative) {
-		if path, ok := dramaLocalPath(dir, key+".h264"); ok {
-			return path, true
+		path, ok := dramaLocalPath(dir, key+".h264")
+		if !ok {
+			continue
 		}
+		if !validateCachedDramaQuality(path, quality) {
+			continue
+		}
+		return path, true
 	}
 	if strings.TrimSpace(quality) != "" {
 		return "", false
@@ -1563,10 +1630,15 @@ func CachedDramaVariantPaths(dir string, videoIDs []string, quality string) map[
 			for id := range jobs {
 				found := ""
 				for _, key := range dramaCachedVariantKeys(id, quality) {
-					if path, ok := dramaLocalPath(dir, key); ok {
-						found = path
-						break
+					path, ok := dramaLocalPath(dir, key)
+					if !ok {
+						continue
 					}
+					if !validateCachedDramaQuality(path, quality) {
+						continue
+					}
+					found = path
+					break
 				}
 				if found == "" && strings.TrimSpace(quality) == "" {
 					if path, ok := dramaLocalPathVariant(dir, id); ok {
@@ -2003,13 +2075,17 @@ func dramaURLForQualityPref(u dramaURL, quality string, hevcNative bool) (dramaU
 		return dramaURL{}, false
 	}
 	if len(u.resolutions) == 0 {
-		have := strings.ToLower(strings.TrimSpace(u.quality))
-		if want == "" || want == have {
+		if want == "" {
 			return u, true
 		}
 		return dramaURL{}, false
 	}
-	pick := pickPlayableDramaResolutionPref(u.resolutions, quality, hevcNative)
+	var pick int
+	if want != "" {
+		pick = pickExplicitDramaResolution(u.resolutions, want, hevcNative)
+	} else {
+		pick = pickPlayableDramaResolutionPref(u.resolutions, "", hevcNative)
+	}
 	if pick < 0 || pick >= len(u.resolutions) {
 		return dramaURL{}, false
 	}
@@ -2201,6 +2277,9 @@ func GetDramaSource(api *appapi.AppApi, videoID, quality, cookie string) (DramaS
 	return GetDramaSourceWithPref(api, videoID, quality, cookie, true)
 }
 
+// dramaSourceLoader 是取播放模型的测试钩子；生产默认走 loadDramaModel。
+var dramaSourceLoader = loadDramaModel
+
 // GetDramaSourceWithPref 取片源并按客户端是否原生支持 HEVC 选择同档位最优编码。
 func GetDramaSourceWithPref(api *appapi.AppApi, videoID, quality, cookie string, hevcNative bool) (DramaSource, error) {
 	videoID = strings.TrimSpace(videoID)
@@ -2210,16 +2289,16 @@ func GetDramaSourceWithPref(api *appapi.AppApi, videoID, quality, cookie string,
 	if api == nil {
 		return DramaSource{}, fmt.Errorf("短剧需要 APP 通道，客户端未初始化")
 	}
-	play, err := loadDramaModel(api, videoID, quality, cookie)
-	if err != nil && strings.TrimSpace(quality) != "" {
-		play, err = loadDramaModel(api, videoID, "", cookie)
-	}
+	play, err := dramaSourceLoader(api, videoID, quality, cookie)
 	if err != nil {
 		return DramaSource{}, err
 	}
 	play, err = dramaPlayableVariantWithPref(play, quality, hevcNative)
 	if err != nil {
 		return DramaSource{}, err
+	}
+	if want := strings.TrimSpace(quality); want != "" && !strings.EqualFold(strings.TrimSpace(play.quality), want) {
+		return DramaSource{}, permanentDramaError(fmt.Sprintf("片源不提供指定清晰度 %s", want), nil)
 	}
 	return DramaSource{
 		VideoID:  videoID,

@@ -77,7 +77,7 @@ func newDramaRetryTestEnv(t *testing.T) *dramaRetryTestEnv {
 		env.urlsMu.Lock()
 		env.urls = append(env.urls, url)
 		env.urlsMu.Unlock()
-		return webapi.DramaSource{VideoID: videoID, Quality: "720p", URL: url, Direct: true}, nil
+		return webapi.DramaSource{VideoID: videoID, Quality: "720p", URL: url}, nil
 	}
 	env.s.dramaDownloadOnce = func(dir string, src dramavid.Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
 		n := env.downloadCalls.Add(1)

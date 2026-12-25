@@ -2014,10 +2014,11 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 			}
 			continue
 		}
-		actualQuality := strings.TrimSpace(src.Quality)
-		if actualQuality == "" {
-			actualQuality = quality
+		if err := validateDramaDownloadSource(quality, src); err != nil {
+			lastErr = err
+			break
 		}
+		actualQuality := strings.TrimSpace(src.Quality)
 		p, err := dramavid.PrepareWithProgressOnce(dramaCacheDir(), dramavid.Source{
 			VideoID:  webapi.DramaArtifactID(videoID, actualQuality, src.Codec),
 			SeriesID: offline.DramaSeriesID(videoID),
@@ -2026,6 +2027,7 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 			Codec:    src.Codec,
 			Duration: src.Duration,
 			Direct:   src.Direct,
+			Quality:  actualQuality,
 		}, log.Printf, report)
 		if err != nil {
 			lastErr = err
@@ -2074,6 +2076,26 @@ type dramaDownloadQueueItem struct {
 
 func normalizeDramaQuality(quality string) string {
 	return strings.ToLower(strings.TrimSpace(quality))
+}
+
+// validateDramaDownloadSource 守住显式档位：片源必须带与请求一致的清晰度标签，
+// 不能拿官网公开回退/无档位/其它档位的源冒充 1080p 落盘。自动档不校验。
+func validateDramaDownloadSource(requested string, src webapi.DramaSource) error {
+	req := normalizeDramaQuality(requested)
+	if req == "" {
+		return nil
+	}
+	if src.Direct {
+		return fmt.Errorf("片源清晰度与所选 %s 不一致（官网公开回退只有单路自动画质），已拒绝缓存", req)
+	}
+	actual := normalizeDramaQuality(src.Quality)
+	if actual == "" {
+		return fmt.Errorf("片源未提供清晰度标签，无法确认所选 %s，已拒绝缓存", req)
+	}
+	if actual != req {
+		return fmt.Errorf("片源清晰度与所选 %s 不一致（实际 %s），已拒绝缓存", req, actual)
+	}
+	return nil
 }
 
 func dramaDownloadKey(videoID, quality string) string {
@@ -2401,9 +2423,6 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 	s.dramaDownloadMu.Unlock()
 
 	srcFor := func(src webapi.DramaSource, actualQuality string) dramavid.Source {
-		if strings.TrimSpace(actualQuality) == "" {
-			actualQuality = quality
-		}
 		return dramavid.Source{
 			VideoID:  dramaVariantID(videoID, actualQuality),
 			SeriesID: offline.DramaSeriesID(videoID),
@@ -2412,6 +2431,7 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 			Codec:    src.Codec,
 			Duration: src.Duration,
 			Direct:   src.Direct,
+			Quality:  actualQuality,
 		}
 	}
 
@@ -2453,10 +2473,11 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 			}
 			continue
 		}
-		actualQuality := strings.TrimSpace(src.Quality)
-		if actualQuality == "" {
-			actualQuality = quality
+		if err := validateDramaDownloadSource(quality, src); err != nil {
+			lastErr = err
+			break
 		}
+		actualQuality := strings.TrimSpace(src.Quality)
 		s.dramaDownloadMu.Lock()
 		if cur, ok := s.dramaDownloads[key]; ok && cur.runID == runID && !cur.cancel {
 			cur.src = src
@@ -2564,9 +2585,6 @@ func (s *Service) transcodeDramaDownload(key string, runID uint64) {
 	st.etaSec = 0
 	src := st.src
 	videoID, quality := st.videoID, st.actualQuality
-	if strings.TrimSpace(quality) == "" {
-		quality = st.quality
-	}
 	downloaded := st.downloadedBytes
 	encPath := st.encPath
 	s.dramaDownloads[key] = st
@@ -2581,6 +2599,7 @@ func (s *Service) transcodeDramaDownload(key string, runID uint64) {
 		Codec:    src.Codec,
 		Duration: src.Duration,
 		Direct:   src.Direct,
+		Quality:  quality,
 	}
 	out, err := dramavid.TranscodeEncrypted(
 		dramaCacheDir(),
