@@ -44,6 +44,7 @@ import (
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/offline"
 	"fanqie-go/internal/service"
+	"fanqie-go/internal/webapi"
 )
 
 // serverVersion 版本号由构建时注入，源码里不留版本：
@@ -61,6 +62,8 @@ type gateway struct {
 	svc     *service.Service
 	methods map[string]methodFunc
 	flight  singleflight.Group
+	// remuxSource 仅用于测试注入 /drama-remux 的片源解析结果。
+	remuxSource func(videoID, quality string, hevcNative bool) (webapi.DramaSource, error)
 }
 
 func newGateway() *gateway {
@@ -284,6 +287,8 @@ func main() {
 	mux.HandleFunc("/drama-stream/", g.handleDramaStream())
 	mux.HandleFunc("/drama-source/", g.handleDramaSource())
 	mux.HandleFunc("/drama-cache/", g.handleDramaCacheUpload())
+	// 纯 Go 无损重封装成 fMP4（init + 按时间窗口切 segment），供 MSE 播放。
+	mux.HandleFunc("/drama-remux/", g.handleDramaRemux())
 	// 短剧准备进度：下载/处理成品的实时百分比
 	mux.HandleFunc("/drama-progress", g.handleDramaProgress())
 	// 离线封面：下载离线时顺手把封面落盘，断网时详情页 / 书架指到这里，

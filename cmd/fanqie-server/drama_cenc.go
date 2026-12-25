@@ -27,6 +27,7 @@ const (
 type dramaCencEntry struct {
 	url      string
 	total    int64
+	moov     []byte
 	plan     *dramavid.CENCPlan
 	key      []byte
 	loadedAt time.Time
@@ -84,6 +85,7 @@ func loadDramaCencEntry(ctx context.Context, videoID, quality string, src webapi
 	entry := dramaCencEntry{
 		url:      src.URL,
 		total:    info.Total,
+		moov:     append([]byte(nil), info.Moov...),
 		plan:     info.Plan,
 		key:      keyCopy,
 		loadedAt: time.Now(),
