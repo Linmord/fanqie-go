@@ -1,6 +1,6 @@
 # 番茄桌面 2.0.5 发布说明与审阅稿
 
-> 状态：`v2.0.5` 发布准备中
+> 状态：`v2.0.5` 已正式发布，发布记录与验收结果已归档
 > 更新日期：2026-12-25
 > 目标版本：`v2.0.5`
 > 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），本次与前端 `main` 上的文案逐字一致
@@ -52,6 +52,7 @@
 - 联调实测（前期整合 worker）：真实后端 + 无头 Edge 验证 `dramaSeasons` 返回 11 季、`/drama-remux` init/segment 与 ffmpeg 拼接解码正常、全剧单 video 连续播放跨集、1080p HEVC 走 WASM 流式转码兜底。
 - 三 bot 审核：安全检查（无阻断，2 项低危已修）、PR 评审复审通过（https://github.com/Linmord/fanqie-desktop/pull/14#issuecomment-8058978189）、发行说明复查无误（https://github.com/Linmord/fanqie-desktop/pull/14#issuecomment-8058883976）。
 - 已知限制：WebView2 真机上的全剧 PiP 跨集/关窗接回未由 CI 覆盖，仍需发版后手测；全剧模式暂不支持页内浮窗；《算死仙》合集实际返回 11 个可播季（官方标称 12 季，第 12 季下架）。
+- CI / Release：frontend `main` `aaf9d72`（升级 2.0.5）与 `d3decde`（version.json 同步）CI 均 success；fanqie-go `master` `e3adc01` / `bd7d839` CI success；发布工作流 [run 51743393586](https://github.com/Linmord/fanqie-go/actions/runs/51743393586) success；注解 tag `v2.0.5`（tag 对象 `fbcb59b`）指向 `bd7d839`。
 
 ## 5. 回滚
 
@@ -59,4 +60,10 @@
 
 ## 6. 实际发布信息
 
-- （待发布完成后回填）
+- 公开仓库 Release：https://github.com/Linmord/fanqie-desktop/releases/tag/v2.0.5
+- 网关仓库 Release：https://github.com/Linmord/fanqie-go/releases/tag/v2.0.5
+- 双仓均包含 11 个资产：4 个桌面端（Windows x64、macOS Apple Silicon、macOS Intel、Linux x64）、6 个服务端（Windows x64/arm64、macOS Apple Silicon/Intel、Linux x64/arm64）与 `SHA256SUMS.txt`。
+- 发布时间：网关仓 2026-12-25T07:00:53Z，公开仓 2026-12-25T07:00:55Z（北京时间 2026-12-25 15:00）。
+- 发布工作流：https://github.com/Linmord/fanqie-go/actions/runs/51743393586（success，12/12 job）。
+- 校验：两仓 `SHA256SUMS.txt` 逐字一致（sha256 `3c6b0576…`，1006 字节，10 条摘要），10 个二进制逐条与两仓 GitHub asset digest 一致（10/10）；两仓 Release 正文一致；`fanqie-desktop` `main` 已由工作流同步 `version.json` 到 `2.0.5`（提交 `d3decde`）。
+- 本机已用官方资产替换运行实例：`D:/AI work/_repos/fanqie-go/dist/fanqie-desktop-2.0.5-windows-amd64.exe`（sha256 `420e4481…`）启动，内置服务 `127.0.0.1:16372` `/healthz` 返回 `{"ok":true,"version":"2.0.5","methods":115}`。
