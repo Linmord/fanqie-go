@@ -94,6 +94,10 @@ type RemuxSegment struct {
 	VideoEndIndex   int
 	AudioStartIndex int
 	AudioEndIndex   int
+	// WindowStart/WindowEnd 是实际切出的片段在本集媒体时间轴上的起止秒（含关键帧对齐）。
+	// 前端按 WindowEnd 推进拉流游标，避免关键帧间隔大于请求窗口时被误判为集尾。
+	WindowStart float64
+	WindowEnd   float64
 }
 
 type mp4Box struct {
@@ -1296,8 +1300,17 @@ func (info *MP4Info) BuildSegment(ctx context.Context, start, dur, base float64,
 		i1 = len(video.Samples)
 	}
 	if i1 <= i0 {
-		out.Empty = true
-		return out, nil
+		// start+dur 落在下一个关键帧之前（关键帧间隔大于窗口，或 seek 落到 GOP 中间）：
+		// 取 i0 之后的第一个关键帧作为窗口尾，返回一个完整 GOP，不能误报 204 让前端以为本集结束。
+		for j := i0 + 1; j < len(video.Samples); j++ {
+			if video.Samples[j].IsKey {
+				i1 = j
+				break
+			}
+		}
+		if i1 <= i0 {
+			i1 = len(video.Samples)
+		}
 	}
 	windowStart := video.effPresentationSec(i0)
 	windowEnd := info.Duration
@@ -1310,6 +1323,8 @@ func (info *MP4Info) BuildSegment(ctx context.Context, start, dur, base float64,
 	if windowEnd <= windowStart {
 		windowEnd = windowStart + dur
 	}
+	out.WindowStart = windowStart
+	out.WindowEnd = windowEnd
 
 	videoSamples := video.Samples[i0:i1]
 	out.VideoStartIndex = i0
@@ -1524,8 +1539,10 @@ func (t *MP4Track) effPresentationSec(i int) float64 {
 }
 
 // nextKeyframeAtOrAfter 返回第一个 presentation 时间 >= sec 的关键帧下标；找不到返回 -1。
+// 容差 1.5ms：前端把秒数按毫秒四舍五入后再传回 start，关键帧时间 20.666667 会变成 20.667，
+// 没有容差会跳过这个关键帧，造成整段 GOP 缺失。
 func (t *MP4Track) nextKeyframeAtOrAfter(sec float64) int {
-	const eps = 1e-9
+	const eps = 0.0015
 	for i, s := range t.Samples {
 		if !s.IsKey {
 			continue

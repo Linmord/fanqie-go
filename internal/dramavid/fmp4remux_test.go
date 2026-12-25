@@ -1069,3 +1069,75 @@ func TestBuildInitNoAudioAndHEVCCodec(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSegmentSparseKeyframesAdvancesWindowEnd(t *testing.T) {
+	videoSizes := []uint32{101, 103, 107, 109, 113, 127}
+	video := testTrack{
+		id: 1, handler: "vide", timescale: 1000, duration: 24000,
+		widthRaw: 640 << 16, heightRaw: 360 << 16,
+		entry:     testAvcEntry(false),
+		durations: []uint32{4000, 4000, 4000, 4000, 4000, 4000},
+		cts:       make([]int64, 6),
+		keys:      []int{0, 3},
+		stsc:      [][2]uint32{{1, 6}},
+		sizes:     videoSizes,
+		hasElst:   true, elstSegDur: 24000, elstMediaTime: 0,
+	}
+	audioSizes := make([]uint32, 24)
+	for i := range audioSizes {
+		audioSizes[i] = 50
+	}
+	audio := testTrack{
+		id: 2, handler: "soun", timescale: 1000, duration: 24000,
+		entry:     testMp4aEntry(false),
+		durations: make([]uint32, 24),
+		cts:       make([]int64, 24),
+		keys:      nil,
+		stsc:      [][2]uint32{{1, 24}},
+		sizes:     audioSizes,
+		fixedSize: 50,
+		hasElst:   true, elstSegDur: 24000, elstMediaTime: 0,
+	}
+	for i := range audio.durations {
+		audio.durations[i] = 1000
+	}
+	data := buildTestMP4([]testTrack{video, audio}, 24000)
+	info, err := ParseMP4Bytes(data)
+	if err != nil {
+		t.Fatalf("ParseMP4Bytes: %v", err)
+	}
+	fetch := testFileFetcher(t, data)
+
+	// 关键帧在 0s 和 12s；请求 [0,4) 实际返回 0..12s 整个 GOP，并回传真实 WindowEnd。
+	first, err := info.BuildSegment(context.Background(), 0, 4, 0, 1, fetch)
+	if err != nil || first.Empty {
+		t.Fatalf("首段不应为空: err=%v empty=%v", err, first != nil && first.Empty)
+	}
+	if first.WindowStart != 0 || first.WindowEnd != 12 {
+		t.Fatalf("首段窗口 = [%v,%v)，想要 [0,12)", first.WindowStart, first.WindowEnd)
+	}
+	if first.VideoStartIndex != 0 || first.VideoEndIndex != 3 {
+		t.Fatalf("首段视频样本 = [%d,%d)，想要 [0,3)", first.VideoStartIndex, first.VideoEndIndex)
+	}
+
+	// 按 WindowEnd=12 继续请求：毫秒四舍五入带来的 12.0007 也要命中 12s 关键帧。
+	second, err := info.BuildSegment(context.Background(), 12.0007, 4, 0, 2, fetch)
+	if err != nil || second.Empty {
+		t.Fatalf("第二段不应为空: err=%v", err)
+	}
+	if second.VideoStartIndex != 3 || second.VideoEndIndex != 6 {
+		t.Fatalf("第二段视频样本 = [%d,%d)，想要 [3,6)", second.VideoStartIndex, second.VideoEndIndex)
+	}
+	if second.WindowStart != 12 || second.WindowEnd != 24 {
+		t.Fatalf("第二段窗口 = [%v,%v)，想要 [12,24)", second.WindowStart, second.WindowEnd)
+	}
+
+	// start 落在 GOP 中间（4s）时也要返回该 GOP，而不是空段导致前端误判集尾。
+	mid, err := info.BuildSegment(context.Background(), 4, 4, 0, 3, fetch)
+	if err != nil || mid.Empty {
+		t.Fatalf("GOP 中间起点不应为空: err=%v", err)
+	}
+	if mid.VideoStartIndex != 3 || mid.WindowStart != 12 || mid.WindowEnd != 24 {
+		t.Fatalf("中间起点窗口 = [%v,%v) 样本起 %d，想要 [12,24) 起 3", mid.WindowStart, mid.WindowEnd, mid.VideoStartIndex)
+	}
+}

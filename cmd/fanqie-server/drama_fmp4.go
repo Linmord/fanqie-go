@@ -408,6 +408,9 @@ func (g *gateway) serveDramaRemuxSegment(w http.ResponseWriter, r *http.Request,
 	writeDramaRemuxHeaders(w, sess.info)
 	w.Header().Set("X-Drama-Video-Timescale", strconv.FormatUint(uint64(seg.VideoTimescale), 10))
 	w.Header().Set("X-Drama-Audio-Timescale", strconv.FormatUint(uint64(seg.AudioTimescale), 10))
+	// 实际窗口按关键帧对齐后可能比请求的 dur 长；把真实起止秒回传，前端据此推进游标。
+	w.Header().Set("X-Drama-Segment-Start", strconv.FormatFloat(seg.WindowStart, 'f', 6, 64))
+	w.Header().Set("X-Drama-Segment-End", strconv.FormatFloat(seg.WindowEnd, 'f', 6, 64))
 	w.Header().Set("Content-Length", strconv.Itoa(len(seg.Data)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
