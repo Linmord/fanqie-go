@@ -1417,6 +1417,84 @@ func TestBuildSegmentCrossEpisodeAudioVideoStartAlignment(t *testing.T) {
 	}
 }
 
+func TestVideoSeamDurationAlignsCrossEpisodeVideoDecode(t *testing.T) {
+	makeEpisode := func(audioTailMillis uint32) ([]byte, *MP4Info) {
+		t.Helper()
+		videoSizes := []uint32{100, 101, 102, 103}
+		videoDurations := []uint32{1000, 1000, 1000, 1000}
+		video := testTrack{
+			id: 1, handler: "vide", timescale: 1000, duration: 4000,
+			widthRaw: 640 << 16, heightRaw: 360 << 16,
+			entry: testAvcEntry(false), durations: videoDurations,
+			cts: make([]int64, 4), keys: []int{0, 1, 2, 3},
+			stsc: [][2]uint32{{1, 4}}, sizes: videoSizes,
+			hasElst: true, elstSegDur: 4000,
+		}
+		audioSizes := []uint32{50, 50, 50, 50}
+		audioDurations := []uint32{1000, 1000, 1000, 1000 + audioTailMillis}
+		audio := testTrack{
+			id: 2, handler: "soun", timescale: 1000, duration: 4000 + audioTailMillis,
+			entry: testMp4aEntry(false), durations: audioDurations,
+			cts: make([]int64, 4), stsc: [][2]uint32{{1, 4}}, sizes: audioSizes, fixedSize: 50,
+			hasElst: true, elstSegDur: 4000 + audioTailMillis,
+		}
+		data := buildTestMP4([]testTrack{video, audio}, 4000+audioTailMillis)
+		info, err := ParseMP4Bytes(data)
+		if err != nil {
+			t.Fatalf("ParseMP4Bytes: %v", err)
+		}
+		return data, info
+	}
+
+	// 音频轨/MVHD 比视频解码结束晚 250ms，模拟真实分集（AAC priming/尾部音频）。
+	ep1Data, ep1 := makeEpisode(250)
+	ep2Data, ep2 := makeEpisode(0)
+	if math.Abs(ep1.Duration-4.25) > 1e-6 {
+		t.Fatalf("ep1.Duration=%v，想要 4.25", ep1.Duration)
+	}
+	seam := ep1.VideoSeamDuration()
+	if math.Abs(seam-4.0) > 1e-6 {
+		t.Fatalf("VideoSeamDuration=%v，想要 4.0（视频解码结束点）", seam)
+	}
+	tail, err := ep1.BuildSegment(context.Background(), 2, 2, 0, 1, testFileFetcher(t, ep1Data))
+	if err != nil || tail.Empty {
+		t.Fatalf("ep1 tail: err=%v seg=%+v", err, tail)
+	}
+	// 下一集按视频解码结束点 seam 作为 base，与按音频时长 4.25 相比应使 tfdt 连续。
+	first, err := ep2.BuildSegment(context.Background(), 0, 2, seam, 2, testFileFetcher(t, ep2Data))
+	if err != nil || first.Empty {
+		t.Fatalf("ep2 first: err=%v seg=%+v", err, first)
+	}
+	_, _, tailTrafs := parseTestFragment(t, tail.Data)
+	_, _, firstTrafs := parseTestFragment(t, first.Data)
+	var tailVideoEnd uint64
+	for _, tr := range tailTrafs {
+		if tr.TrackID != 1 {
+			continue
+		}
+		tailVideoEnd = tr.TFDT
+		for _, s := range tr.Samples {
+			tailVideoEnd += uint64(s.Duration)
+		}
+	}
+	var firstVideo *testTrafParsed
+	for i := range firstTrafs {
+		if firstTrafs[i].TrackID == 1 {
+			firstVideo = &firstTrafs[i]
+			break
+		}
+	}
+	if firstVideo == nil || len(firstVideo.Samples) == 0 {
+		t.Fatalf("ep2 首段缺少视频 traf")
+	}
+	if tailVideoEnd != 4000 || firstVideo.TFDT != tailVideoEnd {
+		t.Fatalf("跨集视频解码时间戳不连续：ep1末=%d ep2首=%d", tailVideoEnd, firstVideo.TFDT)
+	}
+	if !ep2.Video.Samples[first.VideoStartIndex].IsKey {
+		t.Fatalf("ep2 首视频样本不是关键帧")
+	}
+}
+
 func rangeInts(from, to int) []int {
 	out := make([]int, 0, to-from)
 	for i := from; i < to; i++ {
