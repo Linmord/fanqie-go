@@ -191,8 +191,24 @@ func mp4I64(b []byte, at int) (int64, error) {
 	return int64(v), err
 }
 
+// mp4CheckCountFits 在按 count 分配切片前校验盒子剩余字节是否装得下，
+// 防止畸形 stsc/stsz/stco 等 count=0xffffffff 导致先分配数十 GB 内存。
+func mp4CheckCountFits(b []byte, body, count int, entrySize int, start int) error {
+	if count < 0 || entrySize <= 0 || start < body || start > len(b) {
+		return errors.New("MP4 表 count 参数非法")
+	}
+	avail := len(b) - start
+	if count > avail/entrySize {
+		return errors.New("MP4 表 count 超出盒子剩余长度")
+	}
+	return nil
+}
+
 // ParseMP4Moov 解析一个完整的 moov 盒子（从 box 头开始，到盒子末尾结束）。
 func ParseMP4Moov(moov []byte) (*MP4Info, error) {
+	if len(moov) > 32<<20 {
+		return nil, errors.New("moov 盒子过大")
+	}
 	root, err := mp4ReadBoxAt(moov, 0, len(moov))
 	if err != nil {
 		return nil, err
@@ -622,6 +638,14 @@ func parseMP4Stbl(b []byte, stbl mp4Box, track *MP4Track) error {
 	if err != nil {
 		return err
 	}
+	if fixedSize == 0 {
+		if err := mp4CheckCountFits(b, stsz.body, int(count), 4, stsz.body+12); err != nil {
+			return err
+		}
+	} else if fixedSize > 1<<24 || count > 10000000 {
+		// 固定大小 stsz 无需逐个表项，但也限制极端伪造值防止 OOM
+		return errors.New("stsz count 异常")
+	}
 	sizes := make([]uint32, count)
 	for i := uint32(0); i < count; i++ {
 		if fixedSize != 0 {
@@ -638,6 +662,9 @@ func parseMP4Stbl(b []byte, stbl mp4Box, track *MP4Track) error {
 	if stts != nil {
 		entryCount, err := mp4U32(b, stts.body+4)
 		if err != nil {
+			return err
+		}
+		if err := mp4CheckCountFits(b, stts.body, int(entryCount), 8, stts.body+8); err != nil {
 			return err
 		}
 		for i := uint32(0); i < entryCount; i++ {
@@ -659,9 +686,15 @@ func parseMP4Stbl(b []byte, stbl mp4Box, track *MP4Track) error {
 	}
 	ctsOffsets := make([]int64, count)
 	if ctts != nil {
+		if ctts.body+4 > len(b) {
+			return errors.New("ctts 被截断")
+		}
 		ver := b[ctts.body]
 		entryCount, err := mp4U32(b, ctts.body+4)
 		if err != nil {
+			return err
+		}
+		if err := mp4CheckCountFits(b, ctts.body, int(entryCount), 8, ctts.body+8); err != nil {
 			return err
 		}
 		pos := ctts.body + 8
@@ -705,6 +738,9 @@ func parseMP4Stbl(b []byte, stbl mp4Box, track *MP4Track) error {
 		if err != nil {
 			return err
 		}
+		if err := mp4CheckCountFits(b, stss.body, int(entryCount), 4, stss.body+8); err != nil {
+			return err
+		}
 		for i := uint32(0); i < entryCount; i++ {
 			num, err := mp4U32(b, stss.body+8+int(i)*4)
 			if err != nil {
@@ -722,6 +758,9 @@ func parseMP4Stbl(b []byte, stbl mp4Box, track *MP4Track) error {
 		if err != nil {
 			return err
 		}
+		if err := mp4CheckCountFits(b, stco.body, int(n), 4, stco.body+8); err != nil {
+			return err
+		}
 		chunks = make([]uint64, n)
 		for i := uint32(0); i < n; i++ {
 			v, err := mp4U32(b, stco.body+8+int(i)*4)
@@ -733,6 +772,9 @@ func parseMP4Stbl(b []byte, stbl mp4Box, track *MP4Track) error {
 	} else if co64 != nil {
 		n, err := mp4U32(b, co64.body+4)
 		if err != nil {
+			return err
+		}
+		if err := mp4CheckCountFits(b, co64.body, int(n), 8, co64.body+8); err != nil {
 			return err
 		}
 		chunks = make([]uint64, n)
@@ -751,6 +793,9 @@ func parseMP4Stbl(b []byte, stbl mp4Box, track *MP4Track) error {
 	}
 	runCount, err := mp4U32(b, stsc.body+4)
 	if err != nil {
+		return err
+	}
+	if err := mp4CheckCountFits(b, stsc.body, int(runCount), 12, stsc.body+8); err != nil {
 		return err
 	}
 	type stscEntry struct {

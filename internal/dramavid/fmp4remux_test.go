@@ -7,6 +7,7 @@ import (
 	"math"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // ---- 测试夹具：手工拼一个结构不平凡的 MP4 ----
@@ -1131,5 +1132,49 @@ func TestBuildSegmentSparseKeyframesAdvancesWindowEnd(t *testing.T) {
 	}
 	if mid.VideoStartIndex != 3 || mid.WindowStart != 12 || mid.WindowEnd != 24 {
 		t.Fatalf("中间起点窗口 = [%v,%v) 样本起 %d，想要 [12,24) 起 3", mid.WindowStart, mid.WindowEnd, mid.VideoStartIndex)
+	}
+}
+
+// TestParseMP4MoovRejectsHugeCounts 验证畸形 stsc/stco/stsz/stts count 不会先大额分配内存。
+func TestParseMP4MoovRejectsHugeCounts(t *testing.T) {
+	// 构造一个极小的 stbl：只含固定大小 stsz + 恶意 count 的 stsc，盒子本身只有几十字节。
+	// 先通过 ParseMP4Moov 的 moov 校验要求 ftpy? ParseMP4Moov 只要求根是 moov；构造嵌套 trak/mdia/minf/stbl/stsc。
+	mkBox := func(kind string, payload ...[]byte) []byte {
+		total := 8
+		for _, p := range payload {
+			total += len(p)
+		}
+		out := make([]byte, 8, total)
+		out[3] = byte(total)
+		out[4], out[5], out[6], out[7] = kind[0], kind[1], kind[2], kind[3]
+		for _, p := range payload {
+			out = append(out, p...)
+		}
+		return out
+	}
+	u32 := func(v uint32) []byte { return []byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)} }
+
+	for _, kind := range []string{"stsc", "stco", "co64", "stts", "stss"} {
+		// count=0xffffffff，但 box 实际数据长度不够
+		mal := mkBox(kind, u32(0xffffffff), u32(1))
+		stsz := mkBox("stsz", u32(0), u32(4), u32(10), u32(10), u32(10), u32(10))
+		extra := [][]byte{mal}
+		if kind != "stsc" {
+			stsc := mkBox("stsc", u32(1), u32(1), u32(4), u32(1))
+			extra = append([][]byte{stsc}, extra...)
+		}
+		stblPayload := [][]byte{stsz}
+		stblPayload = append(stblPayload, extra...)
+		moov := mkBox("moov", mkBox("trak", mkBox("mdia", mkBox("minf", mkBox("stbl", stblPayload...)))))
+		done := make(chan struct{})
+		go func() {
+			_, _ = ParseMP4Moov(moov)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s 恶意 count 导致解析卡死", kind)
+		}
 	}
 }

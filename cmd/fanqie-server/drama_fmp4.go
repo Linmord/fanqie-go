@@ -363,6 +363,10 @@ func (g *gateway) serveDramaRemuxSegment(w http.ResponseWriter, r *http.Request,
 		}
 		dur = end - start
 	}
+	if start < 0 || dur <= 0 || dur > 120 {
+		http.Error(w, "start/dur 超出允许范围（dur 需在 0~120 秒）", http.StatusBadRequest)
+		return
+	}
 	base, err := parseDramaRemuxFloat(q.Get("base"), 0)
 	if err != nil {
 		http.Error(w, "base 参数不合法", http.StatusBadRequest)
