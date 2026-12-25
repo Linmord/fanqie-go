@@ -404,6 +404,16 @@ func Prepare(dir string, src Source, logf func(string, ...any)) (string, error) 
 
 // PrepareWithProgress is Prepare with download/transcode progress reporting.
 func PrepareWithProgress(dir string, src Source, logf func(string, ...any), progress ProgressFunc) (string, error) {
+	return prepareWithProgress(dir, src, logf, progress, false)
+}
+
+// PrepareWithProgressOnce 与 PrepareWithProgress 相同，但下载阶段只尝试一次，
+// 由上层统一做指数退避与重新取址。
+func PrepareWithProgressOnce(dir string, src Source, logf func(string, ...any), progress ProgressFunc) (string, error) {
+	return prepareWithProgress(dir, src, logf, progress, true)
+}
+
+func prepareWithProgress(dir string, src Source, logf func(string, ...any), progress ProgressFunc, once bool) (string, error) {
 	if !ValidID(src.VideoID) {
 		return "", errors.New("视频 id 不合法")
 	}
@@ -423,7 +433,7 @@ func PrepareWithProgress(dir string, src Source, logf func(string, ...any), prog
 	inflight[src.VideoID] = j
 	mu.Unlock()
 
-	j.path, j.err = buildWithProgress(dir, src, logf, progress)
+	j.path, j.err = buildWithProgressMode(dir, src, logf, progress, once)
 
 	mu.Lock()
 	delete(inflight, src.VideoID)
@@ -437,6 +447,10 @@ func build(dir string, src Source, logf func(string, ...any)) (string, error) {
 }
 
 func buildWithProgress(dir string, src Source, logf func(string, ...any), progress ProgressFunc) (string, error) {
+	return buildWithProgressMode(dir, src, logf, progress, false)
+}
+
+func buildWithProgressMode(dir string, src Source, logf func(string, ...any), progress ProgressFunc, once bool) (string, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -447,7 +461,13 @@ func buildWithProgress(dir string, src Source, logf func(string, ...any), progre
 	}
 	logf("短剧 %s：开始下载密文", src.VideoID)
 	report("downloading", 5)
-	enc, err := DownloadEncrypted(dir, src, logf, func(percent int, _, _ int64) {
+	download := DownloadEncrypted
+	if once {
+		download = func(dir string, src Source, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
+			return DownloadEncryptedRunOnce(dir, src, 0, logf, progress)
+		}
+	}
+	enc, err := download(dir, src, logf, func(percent int, _, _ int64) {
 		report("downloading", 5+percent*50/100)
 	})
 	if err != nil {
@@ -474,6 +494,16 @@ func DownloadEncrypted(dir string, src Source, logf func(string, ...any), progre
 // DownloadEncryptedRun 与 DownloadEncrypted 相同，但把这次下载的临时密文
 // 按 run 编号隔离，供可取消/可立即重试的队列使用。
 func DownloadEncryptedRun(dir string, src Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
+	return downloadEncryptedRun(dir, src, run, logf, progress, false)
+}
+
+// DownloadEncryptedRunOnce 只下载一次，不内建重试；由上层统一做指数退避、
+// 取消检查与重新取址，避免出现 3×3 嵌套重试和过期直链被反复使用。
+func DownloadEncryptedRunOnce(dir string, src Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
+	return downloadEncryptedRun(dir, src, run, logf, progress, true)
+}
+
+func downloadEncryptedRun(dir string, src Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64), once bool) (string, error) {
 	if !ValidID(src.VideoID) {
 		return "", errors.New("视频 id 不合法")
 	}
@@ -484,7 +514,7 @@ func DownloadEncryptedRun(dir string, src Source, run uint64, logf func(string, 
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return "", err
 	}
-	if err := downloadWithProgressBytes(src.URL, enc, func(loaded, total int64) {
+	cb := func(loaded, total int64) {
 		if progress == nil {
 			return
 		}
@@ -499,7 +529,14 @@ func DownloadEncryptedRun(dir string, src Source, run uint64, logf func(string, 
 			pct = 100
 		}
 		progress(pct, loaded, total)
-	}); err != nil {
+	}
+	var err error
+	if once {
+		err = downloadWithProgressBytesOnce(src.URL, enc, cb)
+	} else {
+		err = downloadWithProgressBytes(src.URL, enc, cb)
+	}
+	if err != nil {
 		os.Remove(enc)
 		return "", err
 	}
@@ -722,6 +759,19 @@ type retriableError struct{ err error }
 
 func (e retriableError) Error() string { return e.err.Error() }
 func (e retriableError) Unwrap() error { return e.err }
+
+// IsRetriableError 判断错误是否属于可重试的片源下载失败（CDN 抖动/403/429/5xx 等）。
+func IsRetriableError(err error) bool {
+	var retryable retriableError
+	return errors.As(err, &retryable)
+}
+
+func downloadWithProgressBytesOnce(url, path string, progress func(loaded, total int64)) error {
+	if strings.TrimSpace(url) == "" {
+		return errors.New("这一集没给片源地址")
+	}
+	return downloadOnceBytes(url, path, progress)
+}
 
 func downloadOnceBytes(url, path string, progress func(loaded, total int64)) error {
 	utlsErr := downloadWithUTLS(url, path, progress)

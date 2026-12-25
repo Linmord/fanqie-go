@@ -99,6 +99,10 @@ func (g *gateway) handleDramaStreamMode(rawOnly bool) http.HandlerFunc {
 			}
 			if serr != nil {
 				log.Printf("短剧 %s 取片源失败: %s", id, redactDramaErr(serr))
+				if webapi.IsTransientDramaError(serr) {
+					http.Error(w, "这一集暂时取不到片源（片方接口限流或网络超时），请稍后重试", http.StatusBadGateway)
+					return
+				}
 				if webapi.IsWebDramaUnavailable(serr) {
 					http.Error(w, "这一集暂不可播：官网公开片源没有开放这一集", http.StatusBadGateway)
 					return
