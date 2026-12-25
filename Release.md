@@ -1,77 +1,62 @@
-# 番茄桌面 2.0.4 发布说明与审阅稿
+# 番茄桌面 2.0.5 发布说明与审阅稿
 
-> 状态：`v2.0.4` 已正式发布，发布记录与验收结果已归档
-> 更新日期：2026-12-24
-> 已发布版本：`v2.0.4`
+> 状态：`v2.0.5` 发布准备中
+> 更新日期：2026-12-25
+> 目标版本：`v2.0.5`
 > 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），本次与前端 `main` 上的文案逐字一致
 
 ## 1. 基线与范围
 
 | 仓库 | 基线 | 本版范围 |
 | --- | --- | --- |
-| `Linmord/fanqie-desktop`（前端 / 公开仓库） | `v2.0.3` 发布基线 `836e50f`（`version.json` 同步 `8f25365`） | 发布提交 `5b1df20`（`release: 升级 2.0.4`）直接推送到 `main`：`package.json`、`package-lock.json`、`version.json` 与 `.github/release-notes.md` 更新到 `2.0.4`，无前端源码改动；`version.json` 由发布工作流同步为 `5528374` |
-| `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.3` 归档基线 `854b0d2` | PR #12（`fix-mygo-webview2-user`，head `de98650`，合并提交 `6b00afb`）与 PR #13（`feat-webview2-userdata-folder`，head `9fc1c1a`，合并提交 `94bed87`）已合入 `master`：固定桌面端 WebView2 用户数据目录、旧版 EBWebView 迁移与遗留目录清理、本地补丁版 `webview_go`；发布说明提交 `b9da5df`（即 `v2.0.4` tag 指向提交）及本归档提交 |
+| `Linmord/fanqie-desktop`（前端 / 公开仓库） | `v2.0.4` 发布基线 `5528374`（tag `v2.0.4` 对应 `5b1df20`） | PR #13（`feat/drama-p1-3-all`，合并提交 `ed1d82e`）与 PR #14（`feat/drama-explore-seasons`，head `2868704`，合并提交 `bd3c1cf`）已合入 `main`；发布提交 `aaf9d72`（`release: 升级 2.0.5`）直接推送 `main`：`package.json`、`package-lock.json`、`version.json`、`.github/release-notes.md` 更新到 `2.0.5` |
+| `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.4` 归档基线 `16f0daf` | PR #15（`feat/drama-p1-3-all`，head `7d24b47`，合并提交 `919d5b7`）已合入 `master`；发布说明提交 `e3adc01`（`release: 准备 2.0.5 发布说明`）及本归档提交 |
 
-本版改动集中在桌面端 WebView2 用户数据目录修复：`854b0d2..94bed87` 共 21 个文件 +28542 / −0（其中 PR #12 为 21 个文件 +28322，PR #13 为 2 个文件 +252 / −32）。两个仓库统一按 `v2.0.4` 重新构建与发布全部桌面端、服务端产物。
+本版将短剧播放器三阶段优化、合集多季（含无原著短剧）与播放器细节修复一起发布。
 
 ## 2. 核心变更
 
-### WebView2 用户数据目录固定
-- 桌面端（`cmd/fanqie-app`）、`cmd/fanqie-dev`、`cmd/fanqie-reader` 在创建任何窗口前调用 `webviewdata.Prepare()`，将 WebView2 用户数据目录统一固定为 `%LOCALAPPDATA%\fanqie-desktop\WebView2`，所有版本、所有窗口共用同一份登录态。
-- `cmd/fanqie-dev` / `cmd/fanqie-reader` 同时调用 `mygo.App.SetName("fanqie-desktop")`，避免 MyGO 再按 exe 文件名在 `%LOCALAPPDATA%` 下另建目录。
-- 修复每个新版本 exe 都会在 `%APPDATA%` 下按 exe 文件名生成一份新的 `EBWebView` 目录、升级后登录态丢失的问题。
-- 新增本地补丁版 `third_party/webview_go`（`go.mod` 使用 `replace` 指向它），支持通过 `WEBVIEW2_USER_DATA_FOLDER` 固定 WebView2 的 userDataFolder。
+### 播放器第一期：切集秒开与边下边播
+- 后端 `/drama-stream` 对 CENC 加密内容边下载边解密输出，普通直连源透传 Range；新增 2 GiB LRU 流式块缓存（默认 2 GiB，按块分片落盘、合并 in-flight 请求、播放完成后校验并转正为 `.mp4`）。
+- 编码选档：同一清晰度下优先 H.264 / 原生 HEVC，再退到需转码编码；流地址统一带 `hevc=0/1` 契约，混合编码档位使用独立缓存键；`/drama-source` 允许 VVC 流式 CENC Range。
+- `warmDrama` 改为轻预热（moov + 首块），覆盖后面最多 3 个已解锁剧集；`needUnlock` 取自目录字段 OR，仅自动选集与预热会跳过锁定集。
+- 前端普通切集原地复用同一 `<video>`（无重建、无 380ms 滑屏），保持倍速/音量/静音/画面比例；`playEpisode` 并行起播不等 `dramaPlay` 串行返回，并加请求序号防护防连点串集。
 
-### 旧版登录态迁移
-- 首次启动（固定目录为空或仅有空目录骨架）时扫描 `%APPDATA%` 下旧版目录：优先当前 exe 同名目录，其次在 `fanqie-desktop` / `fanqie-server` / `fanqie-app` / `fanqie-dev` / `fanqie-reader` 及其带后缀版本的白名单目录中，选择最近修改且含非空 `EBWebView` 的目录。
-- 同盘优先原子 `rename` 迁移；跨盘或 `rename` 失败时完整复制到固定目录外的临时目录，再原子改名到目标位置，避免半截 `EBWebView` 让下次启动误判已迁移。
-- 迁移失败时本次启动把 `WEBVIEW2_USER_DATA_FOLDER` 回退到旧目录，固定目录保持为空、不删除任何旧目录，下次启动继续重试迁移。
+### 播放器第二期：VVC / HEVC 流式 WASM 转码（fMP4 + MSE）
+- 在 `wasm/bvc2` 增加 C 层流式输入/输出 API，Worker 分片产出 fMP4（init + moof/mdat），前端 `MseStreamSession` 通过 MSE 边转边播，支持 Range 拉流、背压（>20s 暂停 / <8s 恢复）、分段 append 与配额回收、seek/重启（tfdt 偏移）；完整转完的流才上传 `/drama-cache`。
+- 无 MSE / 浏览器无法直接解码的平台保留整段转码 fallback（旧 `type:'transcode'` 兼容）。
 
-### 清理旧版本遗留目录
-- 仅在本次确实成功迁移过才清理旧目录；固定目录已有 profile 跳过迁移或迁移失败时一律不删除旧目录：只处理白名单 fanqie exe 目录，且要求目录内含 `EBWebView` 或为空壳；与固定目录路径重叠时跳过，不按通配符删除其它程序或用户数据。
+### 播放器第三期：全剧无缝连播
+- 新增 `DramaSeriesEngine`（单 `<video>` + 单条全剧时间轴 MSE）与后端纯 Go MP4 无损重封装：`/drama-remux` init + 分段接口，无需 ffmpeg 外部进程；稀疏关键帧按实际窗口回传并带 `X-Drama-Segment-Start/End` 与 `X-Drama-Episode-End`，越界返回 204，前端自动退避重试与游标只进不退。
+- 全剧模式支持总进度条、拖到任意集、集内进度切换、暂停/播放、倍速、画面比例、弹幕按当前集偏移/时长、切清晰度保持进度与播放态、跨集续播与关窗/重载恢复。
+- 全剧模式适配桌面自有画中画窗口：`pipSeriesMode=1` + `pipGlobalTime` 启动引擎连续跨集，`pipPlaying` 传递播放态，关窗按当前集/集内进度与播放态接回；PiP 隐藏原生 controls 并提供走 `seekGlobal` 的进度条/±15s，主窗与 PiP 切集/画质双向同步且后台不重复拉流。
+- 引擎层对外部 `<video>` 的非内部 `seeking` 做兜底转 `seekGlobal`；`DramaControls` 键盘方向键在全剧下走引擎。
 
-### 并行调试
-- 可通过 `FANQIE_WEBVIEW_DATA_DIR` 或 `WEBVIEW2_USER_DATA_FOLDER` 指定独立用户数据目录；固定 profile 没有单实例锁，同一时间只应运行一个 GUI 进程，或为并行调试分别指定独立目录。
+### 无原著短剧合集多季与细节修复
+- 后端新增 `dramaSeasons`：通过 `book_pack_fields/inner_feed_detail`（及 `series_detail_info`）读取 `album_series_ids` / `series_in_album_order` / `album_serial_count`，逐季 `VideoSeriesV2` 取标题与集数；单季失败不缓存 partial、不跳号、无随机兜底。
+- 前端选集面板季条、探索栏右侧「系列剧」与「切换剧」抽屉共用 `visibleSeriesGroups` 回退合集季列表；季号识别认 `title`/`label`、中文数字补 `百零〇两`，「第十一季」不再排成第一季；`relatedAlbumId` 缺失用 `res.albumId` 归并。
+- 全剧模式左上角「全剧连播」徽标改为随底部控制栏显隐；锁集弹窗去掉不可达的伪「去解锁」，改为官方 App 解锁说明与「接着播已解锁集」；`DramaMediaController` 外部 `<video>` 同步 `volumechange` 与 `loadedmetadata` 音量/倍速/画面比例。
+- 安全与稳定性：短剧 HTTP 路由加 token/同源/`Sec-Fetch-Site` 校验，502 错误脱敏，`/drama-remux` 的 `dur<=120` 与 moov/表 count 分配前校验，`StreamCache` finalize 防覆盖与代际防护，fMP4 splitter 64 MiB 上限，`tfdt` 负值钳制到 0。
 
 ## 3. 接口与兼容性
 
-- 无 HTTP 路由、WebSocket 方法、数据格式或账号数据结构变更；前端源码无改动。
-- 新增本地 `third_party/webview_go`（含 WebView2 / WebKit 头文件）并通过 `go.mod` `replace` 引用；无新增外部运行时依赖，无构建流程变更。
-- `package.json`、`package-lock.json`、`version.json` 与两仓发布说明统一更新到 `2.0.4`。
+- 前端流地址统一 `hevc=0/1`；新增 `/drama-remux` 分段接口，`/drama-stream`、`/drama-source`、`/drama-cache`、`/drama-progress` 沿用并需要本机 token 与同源/同站请求；WebSocket 新增 `dramaSeasons`。
+- 建议服务端与页面一起升级到 `2.0.5`；旧服务端配新页面仍可分集播放，但全剧连播、边转边播与合集多季切换不可用。
+- 流式块缓存默认上限 2 GiB（LRU，自动清理最久未看临时分片，不删已下载正式剧集）；无新增外部运行时依赖、不引入 ffmpeg。
 
 ## 4. 验证记录
 
-### 自动化校验（本机，合并前）
-- 前端：`npm ci` ✅ 227 个包安装完成
-- 前端：`npm run typecheck`（`tsc -p tsconfig.check.json`）✅ 0 错误
-- 前端：`npm test` ✅ **156 / 156** 通过
-- 前端：`npm run build`（Vite 6.4.6）✅ 构建成功，仅有既有的动态导入与 chunk 体积提示
-- 网关：`CGO_ENABLED=1 go test ./... -count=1` ✅ 通过（先构建未跟踪的 `cmd/fanqie-app/bin/fanqie-server.exe` 满足 `go:embed`；25 个包中 18 个含测试包全部 ok、7 个无测试文件，0 失败；`cmd/fanqie-app` 以 `CGO_ENABLED=1` 参与）
-- 网关：新增 `internal/webviewdata` 测试全部通过（含固定目录、迁移成功/失败回退、旧目录清理范围用例）
-
-### CI / Release
-- [x] 前端发布提交 `5b1df20` 直接推送到 `Linmord/fanqie-desktop:main`，CI [run 51504532997](https://github.com/Linmord/fanqie-desktop/actions/runs/51504532997) success
-- [x] 网关发布说明提交 `b9da5df` 推送到 `Linmord/fanqie-go:master`，CI [run 51504695061](https://github.com/Linmord/fanqie-go/actions/runs/51504695061) success
-- [x] 在 `fanqie-go` 基于更新后的 `master` 提交 `b9da5df` 创建并推送**注解** tag `v2.0.4`（tag 对象 `66b4f05`），触发发布工作流；tag 指向 `b9da5dfd6e6c85345c66c95d8ca9a5f2ea35afdd`
-- [x] 发布工作流成功（[run 51504719570](https://github.com/Linmord/fanqie-go/actions/runs/51504719570)）：12 个 job（准备草稿、6 个 Go 交叉编译、4 个桌面端打包、发布 Release）全部 success
-- [x] 校验两仓 Release 各 11 个资产均已正式发布（`draft=false`、`prerelease=false`）；两仓 `SHA256SUMS.txt` 逐字一致（1006 字节，10 条摘要），各 10 个二进制摘要与两仓 GitHub 资产 `sha256` digest 逐条比对完全一致（10/10，无差异），`SHA256SUMS.txt` 自身 digest 亦与下载文件实测 sha256 一致
-- [x] 前端公开仓库 `main` 已由发布工作流同步 `version.json`（`5528374`），内容为 `{"version":"2.0.4","notes":"2.0.4 修复桌面端每个新版本在 %APPDATA% 下新建 EBWebView 目录导致登录态丢失的问题：WebView2 用户数据现已固定到 %LOCALAPPDATA%\\fanqie-desktop\\WebView2，旧版登录态首次启动自动迁移并清理遗留旧目录。"}`；同步提交 CI [run 51505263295](https://github.com/Linmord/fanqie-desktop/actions/runs/51505263295) success
-- [x] 两仓发布说明文件 blob 哈希一致：`041743ef73bc1640dfeda311544033c095bdb710`（`fanqie-go` `.github/public-release-notes.md` 与 `fanqie-desktop` `.github/release-notes.md`，tag/main 版本一致）
-
-### 已知限制
-- 本版为 Windows 桌面端 WebView2 修复，macOS / Linux 桌面版由 CI 构建，未经真机手测；Linux 桌面版需要 GTK 3 / WebKitGTK 4.1 与 glibc 2.39+。
-- 旧版 EBWebView 迁移由单元测试覆盖，尚未在本机真实旧版目录上做手工升级实测。
-- 固定 profile 没有单实例锁；同时启动多个 GUI 进程可能争用同一 WebView2 profile，并行调试请用环境变量指向独立目录。
+- 前端：`npm run typecheck` 通过；`npm test` 209/209 通过；`npm run build:web` 成功（Vite 仅 chunk 体积提示）。
+- 网关：`go build ./internal/...` 及非 GUI cmd 通过；`go test -count=1 ./internal/...` 与非 GUI cmd 共 18 个含测试包全部 ok；CI 的 gofmt/go vet 已通过。
+- 本地实装：`2.0.4-local-221/222/223` 均构建并启动，`/healthz` 校验 version 与前端资源一致；`2.0.4-local-223` 用于验证探索栏季分组、全剧设置与桌面画中画改动。
+- 联调实测（前期整合 worker）：真实后端 + 无头 Edge 验证 `dramaSeasons` 返回 11 季、`/drama-remux` init/segment 与 ffmpeg 拼接解码正常、全剧单 video 连续播放跨集、1080p HEVC 走 WASM 流式转码兜底。
+- 三 bot 审核：安全检查（无阻断，2 项低危已修）、PR 评审复审通过（https://github.com/Linmord/fanqie-desktop/pull/14#issuecomment-8058978189）、发行说明复查无误（https://github.com/Linmord/fanqie-desktop/pull/14#issuecomment-8058883976）。
+- 已知限制：WebView2 真机上的全剧 PiP 跨集/关窗接回未由 CI 覆盖，仍需发版后手测；全剧模式暂不支持页内浮窗；《算死仙》合集实际返回 11 个可播季（官方标称 12 季，第 12 季下架）。
 
 ## 5. 回滚
 
-- 本版无数据格式与不可逆变更；回滚到 `v2.0.3` 可直接使用 `v2.0.3` 产物。注意旧版不读取固定目录 `%LOCALAPPDATA%\fanqie-desktop\WebView2`，若回滚后需要恢复登录态，需将其中 `EBWebView` 复制回旧版对应 `%APPDATA%\<exe 名>\EBWebView`。
+- 本版无不可逆数据格式变更；回滚可直接使用 `v2.0.4` 产物。流式缓存与 `/drama-remux` 缓存位于数据目录内，可安全删除重建。
 
 ## 6. 实际发布信息
 
-- 公开仓库 Release：https://github.com/Linmord/fanqie-desktop/releases/tag/v2.0.4
-- 网关仓库 Release：https://github.com/Linmord/fanqie-go/releases/tag/v2.0.4
-- 双仓均包含 11 个资产：4 个桌面端（Windows x64、macOS Apple Silicon、macOS Intel、Linux x64）、6 个服务端（Windows x64/arm64、macOS Apple Silicon/Intel、Linux x64/arm64）与 `SHA256SUMS.txt`。
-- 发布时间：网关仓 2026-12-24T04:00:29Z，公开仓 2026-12-24T04:00:30Z（北京时间 2026-12-24 12:00）。
-- 发布工作流：https://github.com/Linmord/fanqie-go/actions/runs/51504719570（success，12/12 job）
-- 本次未替换当前机器上正在运行的本地实例；2.0.4 产物可从上述 Release 下载。
+- （待发布完成后回填）
