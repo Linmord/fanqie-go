@@ -53,3 +53,7 @@ func boolToInt(on bool) int32 {
 }
 
 func installWindowMaximizeHook(webview.WebView) {}
+
+func toggleNativeFullscreen(w webview.WebView) bool {
+	return setNativeFullscreen(w, !nativeFullscreen(w))
+}

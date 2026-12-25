@@ -47,3 +47,7 @@ func nativeFullscreen(w webview.WebView) bool {
 }
 
 func installWindowMaximizeHook(webview.WebView) {}
+
+func toggleNativeFullscreen(w webview.WebView) bool {
+	return setNativeFullscreen(w, !nativeFullscreen(w))
+}

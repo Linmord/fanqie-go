@@ -15,10 +15,14 @@ import (
 const shellJS = `
 (function () {
   if (typeof window.__fanqieFullscreen !== 'function') return;
-  window.__FANQIE_SHELL__ = {
+  var shell = {
     fullscreen: function (on) { return window.__fanqieFullscreen(!!on); },
     isFullscreen: function () { return window.__fanqieIsFullscreen(); }
   };
+  if (typeof window.__fanqieToggleFullscreen === 'function') {
+    shell.toggle = function () { return window.__fanqieToggleFullscreen(); };
+  }
+  window.__FANQIE_SHELL__ = shell;
 })();
 `
 
@@ -36,6 +40,14 @@ func installShell(w webview.WebView) {
 		return nativeFullscreen(w), nil
 	}); err != nil {
 		log.Printf("绑定全屏状态失败：%v", err)
+		return
+	}
+	if err := w.Bind("__fanqieToggleFullscreen", func() (bool, error) {
+		next := toggleNativeFullscreen(w)
+		notifyFullscreen(w, next)
+		return next, nil
+	}); err != nil {
+		log.Printf("绑定全屏切换失败：%v", err)
 		return
 	}
 	w.Init(shellJS)
