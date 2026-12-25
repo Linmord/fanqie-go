@@ -460,6 +460,12 @@ func TestDramaRemuxInitAndSegment(t *testing.T) {
 	if got := segRec.Header().Get("X-Drama-Audio-Timescale"); got != strconv.Itoa(rtAudioTimescale) {
 		t.Fatalf("X-Drama-Audio-Timescale=%q", got)
 	}
+	if got := segRec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("segment Cache-Control=%q，想要 no-cache", got)
+	}
+	if got := segRec.Header().Get("X-Drama-Episode-End"); got != "" {
+		t.Fatalf("非尾段不应带 X-Drama-Episode-End，得到 %q", got)
+	}
 	segBody := segRec.Body.Bytes()
 	if got := segRec.Header().Get("Content-Length"); got != strconv.Itoa(len(segBody)) {
 		t.Fatalf("segment Content-Length=%q，body 实际 %d", got, len(segBody))
@@ -535,6 +541,33 @@ func TestDramaRemuxInitAndSegment(t *testing.T) {
 	}
 	if got := eofRec.Header().Get("X-Drama-Video-Timescale"); got != strconv.Itoa(rtVideoTimescale) {
 		t.Fatalf("204 响应缺少 X-Drama-Video-Timescale: %q", got)
+	}
+	if got := eofRec.Header().Get("X-Drama-Episode-End"); got != "1" {
+		t.Fatalf("204 响应必须带 X-Drama-Episode-End: 1，得到 %q", got)
+	}
+
+	// 3.5) 最后一个 GOP 内但未到片尾（start=3 < 4s）：必须 200 返回尾段并标集尾，不能 204。
+	tailReq := httptest.NewRequest(http.MethodGet, "/drama-remux/"+videoID+"/segment?q=720p&hevc=0&start=3&dur=2&base=0", nil)
+	tailRec := httptest.NewRecorder()
+	handler(tailRec, tailReq)
+	if tailRec.Code != http.StatusOK {
+		t.Fatalf("尾段应 200，实际 status=%d body=%s", tailRec.Code, tailRec.Body.String())
+	}
+	if got := tailRec.Header().Get("X-Drama-Episode-End"); got != "1" {
+		t.Fatalf("尾段应带 X-Drama-Episode-End: 1，得到 %q", got)
+	}
+	if got := tailRec.Header().Get("X-Drama-Segment-Start"); got != "2.000000" {
+		t.Fatalf("尾段 X-Drama-Segment-Start=%q，想要 2.000000（起点<=start 的最后关键帧）", got)
+	}
+	if got := tailRec.Header().Get("X-Drama-Segment-End"); got != "4.000000" {
+		t.Fatalf("尾段 X-Drama-Segment-End=%q，想要 4.000000", got)
+	}
+	_, tailTrafs := rtParseFragment(t, tailRec.Body.Bytes())
+	if len(tailTrafs) != 2 || tailTrafs[0].TrackID != 1 || tailTrafs[0].SampleCount != 60 {
+		t.Fatalf("尾段 fragment 异常: %+v", tailTrafs)
+	}
+	if tailTrafs[0].TFDT != 60*rtVideoDelta {
+		t.Fatalf("尾段首帧 tfdt=%d，想要 %d（关键帧 2s）", tailTrafs[0].TFDT, 60*rtVideoDelta)
 	}
 
 	// 5) end 参数兼容：start=0&end=2 等价于 dur=2。

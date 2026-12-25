@@ -24,6 +24,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -62,6 +63,8 @@ type gateway struct {
 	svc     *service.Service
 	methods map[string]methodFunc
 	flight  singleflight.Group
+	// token 是启动令牌，用于短剧 HTTP 接口的 token 变体鉴权。
+	token string
 	// remuxSource 仅用于测试注入 /drama-remux 的片源解析结果。
 	remuxSource func(videoID, quality string, hevcNative bool) (webapi.DramaSource, error)
 }
@@ -260,6 +263,7 @@ func main() {
 	}
 
 	g := newGateway()
+	g.token = tk
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -592,9 +596,69 @@ func (g *gateway) handleWS(token string) http.HandlerFunc {
 	}
 }
 
+const fanqieTokenHeader = "X-Fanqie-Token"
+
 func requestTokenValid(r *http.Request, token string) bool {
-	got := r.URL.Query().Get("token")
-	return token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
+	if token == "" {
+		return false
+	}
+	got := strings.TrimSpace(r.URL.Query().Get("token"))
+	if got == "" {
+		got = strings.TrimSpace(r.Header.Get(fanqieTokenHeader))
+	}
+	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
+}
+
+func sameOriginHost(origin, host string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return strings.EqualFold(u.Host, strings.TrimSpace(host))
+}
+
+// dramaHTTPAllowed 是短剧媒体/缓存 HTTP 接口的两层防护（token + 同源浏览请求）。
+// 鉴权矩阵：
+//   - Origin 跨源（host 与 r.Host 不一致）→ 拒（403）
+//   - Sec-Fetch-Site: cross-site → 拒（403），即使带了 token 也拒
+//   - 带有效 token（?token= 或 X-Fanqie-Token）→ 放
+//   - 同源 Origin（host == r.Host）→ 放（同源 fetch/XHR）
+//   - 无 Origin 且 Sec-Fetch-Site 为空 / same-origin / none → 放
+//     （浏览器 <video>/顶层导航与本地 curl/工具兼容）
+//   - 无 Origin 且 Sec-Fetch-Site: same-site（如本机其他端口页面）→ 无 token 拒
+func (g *gateway) dramaHTTPAllowed(r *http.Request) bool {
+	site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if site == "cross-site" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" && !sameOriginHost(origin, r.Host) {
+		return false
+	}
+	if g.token != "" && requestTokenValid(r, g.token) {
+		return true
+	}
+	if origin != "" {
+		return true // 同源 Origin
+	}
+	switch site {
+	case "", "same-origin", "none":
+		return true
+	default:
+		return false
+	}
+}
+
+// denyDramaCrossSite 校验当前请求是否允许访问短剧媒体/进度接口；不允许时已写入 403。
+func (g *gateway) denyDramaCrossSite(w http.ResponseWriter, r *http.Request) bool {
+	if g.dramaHTTPAllowed(r) {
+		return false
+	}
+	http.Error(w, "跨站请求被拒绝", http.StatusForbidden)
+	return true
 }
 
 func (g *gateway) dispatch(ctx context.Context, raw []byte, send func(any) error) {

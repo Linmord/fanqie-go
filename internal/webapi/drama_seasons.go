@@ -62,7 +62,10 @@ func GetDramaSeasons(api *appapi.AppApi, seriesID, cookie string) (map[string]an
 		if err != nil {
 			return nil, err
 		}
-		storeDramaSeasons(seriesID, out)
+		// 部分季拉取失败/缺失时不写 5 分钟缓存，避免长时间展示缺季列表。
+		if partial, _ := out["partial"].(bool); !partial {
+			storeDramaSeasons(seriesID, out)
+		}
 		return out, nil
 	})
 	if err != nil {
@@ -109,14 +112,8 @@ func buildDramaSeasons(fetcher dramaSeasonsFetcher, seriesID, cookie string) (ma
 	if err != nil {
 		return nil, fmt.Errorf("查询短剧合集失败: %w", err)
 	}
+	// 严格按请求的 seriesID 取，不在 map 里随机挑一个兜底（Go map 遍历序不稳定）。
 	info, ok := pack[seriesID]
-	if !ok {
-		for _, candidate := range pack {
-			info = candidate
-			ok = true
-			break
-		}
-	}
 	if !ok {
 		return nil, fmt.Errorf("短剧合集接口没有返回 %s 的信息", seriesID)
 	}
@@ -155,12 +152,15 @@ func buildDramaSeasons(fetcher dramaSeasonsFetcher, seriesID, cookie string) (ma
 		}
 	}
 
+	failedIDs := make([]string, 0)
 	out := map[string]any{
 		"albumId":          albumID,
 		"albumSerialCount": info.AlbumSerialCount,
 		"currentOrder":     currentOrder,
 		"seriesIds":        []string{},
 		"seasons":          []any{},
+		"partial":          false,
+		"failedSeasonIds":  failedIDs,
 	}
 	if len(ids) == 0 {
 		return out, nil
@@ -170,16 +170,28 @@ func buildDramaSeasons(fetcher dramaSeasonsFetcher, seriesID, cookie string) (ma
 	results := fetcher.VideoSeriesV2Batch(ids, cookie, dramaSeasonsBatch)
 	seasons := make([]any, 0, len(ids))
 	finalIDs := make([]string, 0, len(ids))
-	for order, id := range ids {
+	lastSeasonOrder := 0
+	for _, id := range ids {
 		result, ok := results[id]
 		if !ok || result.Err != nil || strings.TrimSpace(result.Raw) == "" {
+			failedIDs = append(failedIDs, id)
 			continue
 		}
 		detail, err := parseDramaDetail(id, result.Raw)
 		if err != nil {
+			failedIDs = append(failedIDs, id)
 			continue
 		}
+		// 按成功收集后的顺序连续编号；当前季若服务端给出 series_in_album_order，优先用真实季号。
+		order := len(seasons)
 		seasonOrder := order + 1
+		if id == seriesID && info.SeriesInAlbumOrder > 0 {
+			seasonOrder = info.SeriesInAlbumOrder
+		}
+		if seasonOrder <= lastSeasonOrder {
+			seasonOrder = lastSeasonOrder + 1
+		}
+		lastSeasonOrder = seasonOrder
 		rawInfo := detail.info
 		title := fcutil.StrOf(at(rawInfo, "series_title"))
 		cover := firstNonEmpty(fcutil.StrOf(at(rawInfo, "series_cover")), fcutil.StrOf(at(rawInfo, "cover")))
@@ -219,6 +231,8 @@ func buildDramaSeasons(fetcher dramaSeasonsFetcher, seriesID, cookie string) (ma
 	out["albumId"] = albumID
 	out["seasons"] = seasons
 	out["seriesIds"] = finalIDs
+	out["failedSeasonIds"] = failedIDs
+	out["partial"] = len(failedIDs) > 0
 	return out, nil
 }
 

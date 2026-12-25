@@ -29,6 +29,7 @@ type testTrack struct {
 	hasElst       bool
 	elstSegDur    uint32
 	elstMediaTime int64
+	elstDwellDur  uint32 // >0 时 elst 首位插一条 media_time=-1 的 dwell
 }
 
 func testFtyp() []byte {
@@ -252,10 +253,18 @@ func testTkhd(tr testTrack, moovDurMs uint32) []byte {
 		remuxMatrix, remuxU32(tr.widthRaw), remuxU32(tr.heightRaw))
 }
 
-func testEdts(elstSegDur uint32, mediaTime int64) []byte {
-	elst := remuxFullBox("elst", 0, 0,
-		remuxU32(1), remuxU32(elstSegDur), remuxU32(uint32(int32(mediaTime))),
-		remuxU16(1), remuxU16(0))
+func testEdts(elstSegDur uint32, mediaTime int64, dwellDur uint32) []byte {
+	var elst []byte
+	if dwellDur > 0 {
+		elst = remuxFullBox("elst", 0, 0,
+			remuxU32(2),
+			remuxU32(dwellDur), remuxU32(^uint32(0)), remuxU16(1), remuxU16(0),
+			remuxU32(elstSegDur), remuxU32(uint32(int32(mediaTime))), remuxU16(1), remuxU16(0))
+	} else {
+		elst = remuxFullBox("elst", 0, 0,
+			remuxU32(1), remuxU32(elstSegDur), remuxU32(uint32(int32(mediaTime))),
+			remuxU16(1), remuxU16(0))
+	}
 	return remuxBox("edts", elst)
 }
 
@@ -290,7 +299,7 @@ func buildTestTrack(tr testTrack, moovDurMs uint32, sampleOffsets, chunkOffsets 
 	mdia := remuxBox("mdia", mdhd, hdlr, minf)
 	tkhd := testTkhd(tr, moovDurMs)
 	if tr.hasElst {
-		return remuxBox("trak", tkhd, testEdts(tr.elstSegDur, tr.elstMediaTime), mdia)
+		return remuxBox("trak", tkhd, testEdts(tr.elstSegDur, tr.elstMediaTime, tr.elstDwellDur), mdia)
 	}
 	return remuxBox("trak", tkhd, mdia)
 }
@@ -902,14 +911,26 @@ func TestBuildSegmentWindowsCoverAllSamples(t *testing.T) {
 		}
 	}
 
-	// 尾段：start 落在最后一个关键帧之后。
-	for _, start := range []float64{12, 14, 20} {
+	// 片尾前最后一段：start=12 虽已过最后一个关键帧，但还没到片尾（14s），
+	// 必须返回 200 尾段并标记 EpisodeEnd，不能误报 204。
+	tail, err := info.BuildSegment(context.Background(), 12, 4, 0, 99, fetch)
+	if err != nil {
+		t.Fatalf("start=12 BuildSegment: %v", err)
+	}
+	if tail.Empty || !tail.EpisodeEnd {
+		t.Fatalf("start=12 应返回非空尾段且 EpisodeEnd=true: %+v", tail)
+	}
+	if tail.VideoStartIndex != 8 || tail.VideoEndIndex != 12 || tail.WindowStart != 8 || tail.WindowEnd != 14 {
+		t.Fatalf("start=12 尾段范围错误: 样本=[%d,%d) 窗口=[%v,%v)", tail.VideoStartIndex, tail.VideoEndIndex, tail.WindowStart, tail.WindowEnd)
+	}
+	// 真正到达或超过本集片尾才返回空段（204 语义）。
+	for _, start := range []float64{14, 20} {
 		seg, err := info.BuildSegment(context.Background(), start, 4, 0, 99, fetch)
 		if err != nil {
 			t.Fatalf("start=%v BuildSegment: %v", start, err)
 		}
-		if !seg.Empty {
-			t.Fatalf("start=%v 应返回空段（204），实际有 %d 字节", start, len(seg.Data))
+		if !seg.Empty || !seg.EpisodeEnd {
+			t.Fatalf("start=%v 应返回空段且 EpisodeEnd=true，实际 empty=%v episodeEnd=%v len=%d", start, seg.Empty, seg.EpisodeEnd, len(seg.Data))
 		}
 	}
 
@@ -1021,6 +1042,102 @@ func TestBuildSegmentElstAndBFrames(t *testing.T) {
 	// 上面 -100 的 ctts 已经验证 trun v1 的有符号写回。
 }
 
+func TestBuildInitElstDwellAndEdtsAlignment(t *testing.T) {
+	video := testTrack{
+		id: 1, handler: "vide", timescale: 1000, duration: 2000,
+		widthRaw: 640 << 16, heightRaw: 360 << 16,
+		entry:     testAvcEntry(false),
+		durations: []uint32{500, 500, 500, 500},
+		cts:       []int64{100, 200, 0, 100},
+		keys:      []int{0, 2},
+		stsc:      [][2]uint32{{1, 2}},
+		sizes:     []uint32{10, 10, 10, 10},
+		hasElst:   true, elstDwellDur: 300, elstSegDur: 2000, elstMediaTime: 100,
+	}
+	audio := testTrack{
+		id: 2, handler: "soun", timescale: 1000, duration: 500,
+		entry:     testMp4aEntry(false),
+		durations: []uint32{100, 100, 100, 100, 100},
+		cts:       []int64{0, 0, 0, 0, 0},
+		keys:      nil,
+		stsc:      [][2]uint32{{1, 5}},
+		sizes:     []uint32{20, 20, 20, 20, 20},
+		hasElst:   true, elstDwellDur: 200, elstSegDur: 500, elstMediaTime: 100,
+	}
+	data := buildTestMP4([]testTrack{video, audio}, 2000)
+	info, err := ParseMP4Bytes(data)
+	if err != nil {
+		t.Fatalf("ParseMP4Bytes: %v", err)
+	}
+	// elst 首条是 media_time=-1 的 dwell，必须跳过取第一个有效 edit。
+	if info.Video.EditMediaTime != 100 || info.Audio.EditMediaTime != 100 {
+		t.Fatalf("EditMediaTime video=%d audio=%d，想要 100/100（跳过 dwell）", info.Video.EditMediaTime, info.Audio.EditMediaTime)
+	}
+	if math.Abs(info.Video.EditDuration-2.0) > 1e-9 || math.Abs(info.Audio.EditDuration-0.5) > 1e-9 {
+		t.Fatalf("EditDuration video=%v audio=%v，想要 2.0/0.5（取有效 edit 的 segment_duration）", info.Video.EditDuration, info.Audio.EditDuration)
+	}
+
+	initData, err := info.BuildInit()
+	if err != nil {
+		t.Fatalf("BuildInit: %v", err)
+	}
+	testWalkBoxes(t, initData, 0, len(initData))
+	moov := testDescend(t, initData, 0, len(initData), "moov")
+	// 两条 trak 各自显式带 edts/elst：单条 media_time=0、rate=1.0，segment_duration 覆盖输出时长。
+	traks := 0
+	for at := moov.body; at < moov.end; {
+		sz := int(binary.BigEndian.Uint32(initData[at : at+4]))
+		if string(initData[at+4:at+8]) == "trak" {
+			traks++
+			edts := testDescend(t, initData, at+8, at+sz, "edts")
+			elst, ok := testFindBox(t, initData, edts.body, edts.end, "elst")
+			if !ok {
+				t.Fatalf("trak %d 缺少 elst", traks)
+			}
+			body := elst.body
+			if ver := initData[body]; ver != 0 {
+				t.Fatalf("trak %d elst version=%d，想要 0", traks, ver)
+			}
+			count := binary.BigEndian.Uint32(initData[body+4 : body+8])
+			if count != 1 {
+				t.Fatalf("trak %d elst entry_count=%d，想要 1", traks, count)
+			}
+			segDur := binary.BigEndian.Uint32(initData[body+8 : body+12])
+			mediaTime := int32(binary.BigEndian.Uint32(initData[body+12 : body+16]))
+			rateInt := binary.BigEndian.Uint16(initData[body+16 : body+18])
+			rateFrac := binary.BigEndian.Uint16(initData[body+18 : body+20])
+			if mediaTime != 0 || rateInt != 1 || rateFrac != 0 {
+				t.Fatalf("trak %d elst media_time=%d rate=%d/%d，想要 0 / 1/0", traks, mediaTime, rateInt, rateFrac)
+			}
+			if traks == 1 && segDur != 2000 {
+				t.Fatalf("视频 elst segment_duration=%d，想要 2000", segDur)
+			}
+			if traks == 2 && segDur != 400 {
+				t.Fatalf("音频 elst segment_duration=%d，想要 400", segDur)
+			}
+		}
+		at += sz
+	}
+	if traks != 2 {
+		t.Fatalf("init 应含 2 条 trak，实际 %d", traks)
+	}
+
+	// segment 时间轴与 init 声明一致：首样本 presentation = base + effPresentationSec。
+	fetch := testFileFetcher(t, data)
+	seg, err := info.BuildSegment(context.Background(), 0, 1, 0, 1, fetch)
+	if err != nil {
+		t.Fatalf("BuildSegment: %v", err)
+	}
+	_, _, trafs := parseTestFragment(t, seg.Data)
+	vt := trafs[0]
+	if firstPres := int64(vt.TFDT) + int64(vt.Samples[0].CTS); firstPres != 0 {
+		t.Fatalf("首视频样本 presentation ticks=%d，想要 0（与 init elst media_time=0 起点一致）", firstPres)
+	}
+	if at := trafs[1]; at.TFDT != 0 || at.Samples[0].CTS != 0 {
+		t.Fatalf("首音频样本 tfdt=%d cts=%d，想要 0/0", at.TFDT, at.Samples[0].CTS)
+	}
+}
+
 func TestBuildInitNoAudioAndHEVCCodec(t *testing.T) {
 	for _, encrypted := range []bool{false, true} {
 		t.Run("encrypted="+strconv.FormatBool(encrypted), func(t *testing.T) {
@@ -1064,75 +1181,146 @@ func TestBuildInitNoAudioAndHEVCCodec(t *testing.T) {
 }
 
 func TestBuildSegmentSparseKeyframesAdvancesWindowEnd(t *testing.T) {
-	videoSizes := []uint32{101, 103, 107, 109, 113, 127}
+	// 30 秒片源，关键帧只在 0s / 12s / 24s（稀疏 GOP）。
+	const totalSamples = 30
+	videoSizes := make([]uint32, totalSamples)
+	videoDurations := make([]uint32, totalSamples)
+	videoCTS := make([]int64, totalSamples)
+	for i := range videoSizes {
+		videoSizes[i] = uint32(100 + i)
+		videoDurations[i] = 1000
+	}
 	video := testTrack{
-		id: 1, handler: "vide", timescale: 1000, duration: 24000,
+		id: 1, handler: "vide", timescale: 1000, duration: 30000,
 		widthRaw: 640 << 16, heightRaw: 360 << 16,
 		entry:     testAvcEntry(false),
-		durations: []uint32{4000, 4000, 4000, 4000, 4000, 4000},
-		cts:       make([]int64, 6),
-		keys:      []int{0, 3},
-		stsc:      [][2]uint32{{1, 6}},
+		durations: videoDurations,
+		cts:       videoCTS,
+		keys:      []int{0, 12, 24},
+		stsc:      [][2]uint32{{1, totalSamples}},
 		sizes:     videoSizes,
-		hasElst:   true, elstSegDur: 24000, elstMediaTime: 0,
+		hasElst:   true, elstSegDur: 30000, elstMediaTime: 0,
 	}
-	audioSizes := make([]uint32, 24)
+	audioSizes := make([]uint32, totalSamples)
+	audioDurations := make([]uint32, totalSamples)
+	audioCTS := make([]int64, totalSamples)
 	for i := range audioSizes {
 		audioSizes[i] = 50
+		audioDurations[i] = 1000
 	}
 	audio := testTrack{
-		id: 2, handler: "soun", timescale: 1000, duration: 24000,
+		id: 2, handler: "soun", timescale: 1000, duration: 30000,
 		entry:     testMp4aEntry(false),
-		durations: make([]uint32, 24),
-		cts:       make([]int64, 24),
+		durations: audioDurations,
+		cts:       audioCTS,
 		keys:      nil,
-		stsc:      [][2]uint32{{1, 24}},
+		stsc:      [][2]uint32{{1, totalSamples}},
 		sizes:     audioSizes,
 		fixedSize: 50,
-		hasElst:   true, elstSegDur: 24000, elstMediaTime: 0,
+		hasElst:   true, elstSegDur: 30000, elstMediaTime: 0,
 	}
-	for i := range audio.durations {
-		audio.durations[i] = 1000
-	}
-	data := buildTestMP4([]testTrack{video, audio}, 24000)
+	data := buildTestMP4([]testTrack{video, audio}, 30000)
 	info, err := ParseMP4Bytes(data)
 	if err != nil {
 		t.Fatalf("ParseMP4Bytes: %v", err)
 	}
 	fetch := testFileFetcher(t, data)
 
-	// 关键帧在 0s 和 12s；请求 [0,4) 实际返回 0..12s 整个 GOP，并回传真实 WindowEnd。
-	first, err := info.BuildSegment(context.Background(), 0, 4, 0, 1, fetch)
-	if err != nil || first.Empty {
-		t.Fatalf("首段不应为空: err=%v empty=%v", err, first != nil && first.Empty)
-	}
-	if first.WindowStart != 0 || first.WindowEnd != 12 {
-		t.Fatalf("首段窗口 = [%v,%v)，想要 [0,12)", first.WindowStart, first.WindowEnd)
-	}
-	if first.VideoStartIndex != 0 || first.VideoEndIndex != 3 {
-		t.Fatalf("首段视频样本 = [%d,%d)，想要 [0,3)", first.VideoStartIndex, first.VideoEndIndex)
-	}
-
-	// 按 WindowEnd=12 继续请求：毫秒四舍五入带来的 12.0007 也要命中 12s 关键帧。
-	second, err := info.BuildSegment(context.Background(), 12.0007, 4, 0, 2, fetch)
-	if err != nil || second.Empty {
-		t.Fatalf("第二段不应为空: err=%v", err)
-	}
-	if second.VideoStartIndex != 3 || second.VideoEndIndex != 6 {
-		t.Fatalf("第二段视频样本 = [%d,%d)，想要 [3,6)", second.VideoStartIndex, second.VideoEndIndex)
-	}
-	if second.WindowStart != 12 || second.WindowEnd != 24 {
-		t.Fatalf("第二段窗口 = [%v,%v)，想要 [12,24)", second.WindowStart, second.WindowEnd)
-	}
-
-	// start 落在 GOP 中间（4s）时也要返回该 GOP，而不是空段导致前端误判集尾。
-	mid, err := info.BuildSegment(context.Background(), 4, 4, 0, 3, fetch)
+	// 1) seek 落在第一个 GOP 内部（start=4）：窗口从“不超过 start 的最后一个关键帧”0s 开始，
+	//    到下一个关键帧 12s 结束；覆盖 4~12s 不跳片，也不能误报 EpisodeEnd。
+	mid, err := info.BuildSegment(context.Background(), 4, 4, 0, 1, fetch)
 	if err != nil || mid.Empty {
 		t.Fatalf("GOP 中间起点不应为空: err=%v", err)
 	}
-	if mid.VideoStartIndex != 3 || mid.WindowStart != 12 || mid.WindowEnd != 24 {
-		t.Fatalf("中间起点窗口 = [%v,%v) 样本起 %d，想要 [12,24) 起 3", mid.WindowStart, mid.WindowEnd, mid.VideoStartIndex)
+	if mid.WindowStart > 4 || mid.WindowEnd <= 4 || mid.WindowEnd < 12-1e-6 {
+		t.Fatalf("start=4 窗口 = [%v,%v)，应覆盖 4~12s", mid.WindowStart, mid.WindowEnd)
 	}
+	if mid.VideoStartIndex != 0 || mid.VideoEndIndex != 12 {
+		t.Fatalf("start=4 视频样本 = [%d,%d)，想要 [0,12)", mid.VideoStartIndex, mid.VideoEndIndex)
+	}
+	if mid.WindowStart != 0 || mid.WindowEnd != 12 || mid.EpisodeEnd {
+		t.Fatalf("start=4 窗口/集尾 = [%v,%v)/%v，想要 [0,12)/false", mid.WindowStart, mid.WindowEnd, mid.EpisodeEnd)
+	}
+
+	// 2) 按 WindowEnd 连续推进：12 → 24 → 30，样本拼接后必须不重不漏覆盖全集。
+	first, err := info.BuildSegment(context.Background(), 0, 4, 0, 2, fetch)
+	if err != nil || first.Empty || first.WindowStart != 0 || first.WindowEnd != 12 || first.EpisodeEnd {
+		t.Fatalf("首段异常: err=%v seg=%+v", err, first)
+	}
+	if first.VideoStartIndex != 0 || first.VideoEndIndex != 12 {
+		t.Fatalf("首段视频样本 = [%d,%d)，想要 [0,12)", first.VideoStartIndex, first.VideoEndIndex)
+	}
+	second, err := info.BuildSegment(context.Background(), 12.0007, 4, 0, 3, fetch)
+	if err != nil || second.Empty || second.EpisodeEnd {
+		t.Fatalf("第二段异常: err=%v seg=%+v", err, second)
+	}
+	if second.VideoStartIndex != 12 || second.VideoEndIndex != 24 || second.WindowStart != 12 || second.WindowEnd != 24 {
+		t.Fatalf("第二段样本/窗口错误: 样本=[%d,%d) 窗口=[%v,%v)", second.VideoStartIndex, second.VideoEndIndex, second.WindowStart, second.WindowEnd)
+	}
+	third, err := info.BuildSegment(context.Background(), 24, 4, 0, 4, fetch)
+	if err != nil || third.Empty {
+		t.Fatalf("第三段不应为空: err=%v", err)
+	}
+	if third.VideoStartIndex != 24 || third.VideoEndIndex != totalSamples || third.WindowStart != 24 || third.WindowEnd != 30 || !third.EpisodeEnd {
+		t.Fatalf("第三段应为片尾 [24,30) 且 EpisodeEnd=true: %+v", third)
+	}
+	if got := append(append(append([]int(nil), rangeInts(first.VideoStartIndex, first.VideoEndIndex)...), rangeInts(second.VideoStartIndex, second.VideoEndIndex)...), rangeInts(third.VideoStartIndex, third.VideoEndIndex)...); len(got) != totalSamples {
+		t.Fatalf("连续三段收集到 %d 个样本，想要 %d: %v", len(got), totalSamples, got)
+	} else {
+		for i, idx := range got {
+			if idx != i {
+				t.Fatalf("样本拼接不连续：第 %d 个是 %d", i, idx)
+			}
+		}
+	}
+
+	// 3) start=25（最后一个 GOP 内、且 start+dur 越过片尾）：必须返回 200 尾段直到片尾，
+	//    不能再返回 Empty/204 让前端丢掉最后 5 秒。
+	tail, err := info.BuildSegment(context.Background(), 25, 4, 0, 5, fetch)
+	if err != nil {
+		t.Fatalf("start=25 BuildSegment: %v", err)
+	}
+	if tail.Empty || len(tail.Data) == 0 {
+		t.Fatalf("start=25 不应为空段（应为 200 尾段）")
+	}
+	if tail.VideoStartIndex != 24 || tail.VideoEndIndex != totalSamples || tail.WindowStart != 24 || tail.WindowEnd != 30 || !tail.EpisodeEnd {
+		t.Fatalf("start=25 尾段错误: %+v", tail)
+	}
+	_, _, tailTrafs := parseTestFragment(t, tail.Data)
+	if tailTrafs[0].TFDT != 24000 || len(tailTrafs[0].Samples) != totalSamples-24 {
+		t.Fatalf("start=25 视频 traf 错误: tfdt=%d samples=%d", tailTrafs[0].TFDT, len(tailTrafs[0].Samples))
+	}
+	// 尾段第一帧的 presentation = base + WindowStart 且与 tfdt/cts 自洽。
+	if got, want := float64(tailTrafs[0].TFDT)/1000, tail.WindowStart; math.Abs(got-want) > 1e-6 {
+		t.Fatalf("start=25 首帧 presentation=%v，想要 WindowStart=%v", got, want)
+	}
+
+	// 4) start=30（>= duration）：才允许返回空段（HTTP 204 语义）并标记 EpisodeEnd。
+	eof, err := info.BuildSegment(context.Background(), 30, 4, 0, 6, fetch)
+	if err != nil {
+		t.Fatalf("start=30 BuildSegment: %v", err)
+	}
+	if !eof.Empty || !eof.EpisodeEnd {
+		t.Fatalf("start=30 应返回 Empty 且 EpisodeEnd=true，实际 %+v", eof)
+	}
+
+	// 5) base 偏移：从更早的关键帧起始时，首帧全剧时间 = base + WindowStart。
+	withBase, err := info.BuildSegment(context.Background(), 4, 4, 10, 7, fetch)
+	if err != nil || withBase.Empty {
+		t.Fatalf("base BuildSegment: %v", err)
+	}
+	_, _, baseTrafs := parseTestFragment(t, withBase.Data)
+	if baseTrafs[0].TFDT != 10000 {
+		t.Fatalf("base=10 从关键帧 0 起始 tfdt=%d，想要 10000（= base + WindowStart=%v）", baseTrafs[0].TFDT, withBase.WindowStart)
+	}
+}
+
+func rangeInts(from, to int) []int {
+	out := make([]int, 0, to-from)
+	for i := from; i < to; i++ {
+		out = append(out, i)
+	}
+	return out
 }
 
 // TestParseMP4MoovRejectsHugeCounts 验证畸形 stsc/stco/stsz/stts count 不会先大额分配内存。

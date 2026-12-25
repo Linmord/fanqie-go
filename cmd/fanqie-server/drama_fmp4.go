@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,22 @@ import (
 )
 
 var dramaRemuxSeq atomic.Uint32
+
+var dramaURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// redactDramaErr 抹掉错误文本里 URL 的 query/fragment（常带签名、token），
+// 只保留 scheme://host/path 再写服务端日志，避免把带签名地址落盘或进日志。
+func redactDramaErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return dramaURLPattern.ReplaceAllStringFunc(err.Error(), func(raw string) string {
+		if i := strings.IndexAny(raw, "?#"); i >= 0 {
+			return raw[:i]
+		}
+		return raw
+	})
+}
 
 type dramaRemuxSession struct {
 	info    *dramavid.MP4Info
@@ -36,6 +53,9 @@ type dramaRemuxSession struct {
 // 远端明文源（HTTP Range）。重封装逻辑全部在 internal/dramavid/fmp4remux.go。
 func (g *gateway) handleDramaRemux() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if g.denyDramaCrossSite(w, r) {
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "只支持 GET/HEAD", http.StatusMethodNotAllowed)
@@ -301,16 +321,17 @@ func writeDramaRemuxHeaders(w http.ResponseWriter, info *dramavid.MP4Info) {
 	w.Header().Set("X-Drama-Mime", info.Mime)
 	w.Header().Set("X-Drama-Codec", dramaCodecHeader(info.Video.Codec))
 	w.Header().Set("X-Drama-Duration", strconv.FormatFloat(info.Duration, 'f', 6, 64))
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	// 窗口按 start/dur 动态切成，不能用长缓存，避免跨窗口/跨 ctx 误用。
+	w.Header().Set("Cache-Control", "no-cache")
 }
 
 func (g *gateway) serveDramaRemuxInit(w http.ResponseWriter, r *http.Request, videoID, quality string, hevcNative bool) {
 	sess, err := g.openDramaRemuxSession(r.Context(), videoID, quality, hevcNative)
 	if err != nil {
 		if !isCanceled(r.Context(), err) {
-			log.Printf("短剧 %s remux 初始化解析失败: %v", videoID, err)
+			log.Printf("短剧 %s remux 初始化解析失败: %s", videoID, redactDramaErr(err))
 		}
-		http.Error(w, "短剧重封装初始化失败："+err.Error(), http.StatusBadGateway)
+		http.Error(w, "短剧重封装初始化失败，请稍后重试", http.StatusBadGateway)
 		return
 	}
 	if sess.close != nil {
@@ -318,8 +339,8 @@ func (g *gateway) serveDramaRemuxInit(w http.ResponseWriter, r *http.Request, vi
 	}
 	data, err := sess.info.BuildInit()
 	if err != nil {
-		log.Printf("短剧 %s remux init 构建失败: %v", videoID, err)
-		http.Error(w, "短剧重封装初始化失败："+err.Error(), http.StatusBadGateway)
+		log.Printf("短剧 %s remux init 构建失败: %s", videoID, redactDramaErr(err))
+		http.Error(w, "短剧重封装初始化失败，请稍后重试", http.StatusBadGateway)
 		return
 	}
 	writeDramaRemuxHeaders(w, sess.info)
@@ -380,9 +401,9 @@ func (g *gateway) serveDramaRemuxSegment(w http.ResponseWriter, r *http.Request,
 	sess, err := g.openDramaRemuxSession(r.Context(), videoID, quality, hevcNative)
 	if err != nil {
 		if !isCanceled(r.Context(), err) {
-			log.Printf("短剧 %s remux 分段解析失败: %v", videoID, err)
+			log.Printf("短剧 %s remux 分段解析失败: %s", videoID, redactDramaErr(err))
 		}
-		http.Error(w, "短剧重封装取流失败："+err.Error(), http.StatusBadGateway)
+		http.Error(w, "短剧重封装取流失败，请稍后重试", http.StatusBadGateway)
 		return
 	}
 	if sess.close != nil {
@@ -397,15 +418,17 @@ func (g *gateway) serveDramaRemuxSegment(w http.ResponseWriter, r *http.Request,
 	}
 	if err != nil {
 		if !isCanceled(r.Context(), err) {
-			log.Printf("短剧 %s remux 分段失败: %v", videoID, err)
+			log.Printf("短剧 %s remux 分段失败: %s", videoID, redactDramaErr(err))
 		}
-		http.Error(w, "短剧重封装分段失败："+err.Error(), http.StatusBadGateway)
+		http.Error(w, "短剧重封装分段失败，请稍后重试", http.StatusBadGateway)
 		return
 	}
 	if seg.Empty {
 		writeDramaRemuxHeaders(w, sess.info)
 		w.Header().Set("X-Drama-Video-Timescale", strconv.FormatUint(uint64(seg.VideoTimescale), 10))
 		w.Header().Set("X-Drama-Audio-Timescale", strconv.FormatUint(uint64(seg.AudioTimescale), 10))
+		// 204 仅用于请求已到片尾（或本集没有可出样本）：明确告知前端这是集尾。
+		w.Header().Set("X-Drama-Episode-End", "1")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -415,6 +438,9 @@ func (g *gateway) serveDramaRemuxSegment(w http.ResponseWriter, r *http.Request,
 	// 实际窗口按关键帧对齐后可能比请求的 dur 长；把真实起止秒回传，前端据此推进游标。
 	w.Header().Set("X-Drama-Segment-Start", strconv.FormatFloat(seg.WindowStart, 'f', 6, 64))
 	w.Header().Set("X-Drama-Segment-End", strconv.FormatFloat(seg.WindowEnd, 'f', 6, 64))
+	if seg.EpisodeEnd {
+		w.Header().Set("X-Drama-Episode-End", "1")
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(seg.Data)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {

@@ -155,15 +155,19 @@ func TestBuildDramaSeasonsOrderDedupAndLabels(t *testing.T) {
 		if s["relatedAlbumId"] != "7664482223499775000" {
 			t.Errorf("seasons[%d].relatedAlbumId = %v", i, s["relatedAlbumId"])
 		}
+		// 中间季失败后成功季仍按连续顺序编号，不跳号。
 		wantOrder := i
 		wantSeasonOrder := i + 1
-		if i >= 4 {
-			wantOrder = i + 1
-			wantSeasonOrder = i + 2
-		}
 		if s["order"] != wantOrder || s["seasonOrder"] != wantSeasonOrder {
 			t.Errorf("seasons[%d] order/seasonOrder = %v/%v，想要 %d/%d", i, s["order"], s["seasonOrder"], wantOrder, wantSeasonOrder)
 		}
+	}
+	if partial, _ := out["partial"].(bool); !partial {
+		t.Errorf("缺第 5 季时 partial 应为 true，得到 %v", out["partial"])
+	}
+	failed, _ := out["failedSeasonIds"].([]string)
+	if len(failed) != 1 || failed[0] != ids[4] {
+		t.Errorf("failedSeasonIds = %v，想要 [%s]", failed, ids[4])
 	}
 }
 
@@ -274,6 +278,119 @@ func TestGetDramaSeasonsCacheAndInjection(t *testing.T) {
 	}
 	if _, err := GetDramaSeasons(nil, id, ""); err == nil {
 		t.Error("nil api 应当报错")
+	}
+}
+
+func TestBuildDramaSeasonsPartialSecondSeasonContinuous(t *testing.T) {
+	s1, s2, s3 := "7662740074785672216", "7672298640458681406", "7672728459017210904"
+	fetcher := &fakeSeasonsFetcher{
+		pack: map[string]appapi.BookPackAlbumInfo{
+			s1: {
+				SeriesID: s1, AlbumID: "al", AlbumSerialCount: 3,
+				AlbumSeriesIDs: []string{s1, s2, s3}, SeriesInAlbumOrder: 1,
+			},
+		},
+		raw: map[string]string{
+			s1: dramaDetailRaw("某剧第一季", 5, s1),
+			s3: dramaDetailRaw("某剧", 7, s3), // 标题自身无季号，标签应回退为连续编号
+		},
+		rawErr: map[string]error{s2: errors.New("season 2 upstream failed")},
+	}
+	out, err := buildDramaSeasons(fetcher, s1, "")
+	if err != nil {
+		t.Fatalf("组装失败: %v", err)
+	}
+	seasons := out["seasons"].([]any)
+	ids := out["seriesIds"].([]string)
+	if len(seasons) != 2 || len(ids) != 2 || ids[0] != s1 || ids[1] != s3 {
+		t.Fatalf("第 2 季失败后应严格保留 [s1,s3]，不能跳号或随机顶替: ids=%v", ids)
+	}
+	first := seasons[0].(map[string]any)
+	third := seasons[1].(map[string]any)
+	if first["seasonOrder"] != 1 || first["order"] != 0 || first["label"] != "第一季" {
+		t.Errorf("s1 order/seasonOrder/label 错误: %v", first)
+	}
+	if third["seasonOrder"] != 2 || third["order"] != 1 || third["label"] != "第二季" {
+		t.Errorf("s3 应按成功顺序连续编号为第 2 季，得到 %v", third)
+	}
+	if partial, _ := out["partial"].(bool); !partial {
+		t.Errorf("partial 应为 true，得到 %v", out["partial"])
+	}
+	failed, _ := out["failedSeasonIds"].([]string)
+	if len(failed) != 1 || failed[0] != s2 {
+		t.Errorf("failedSeasonIds = %v，想要 [%s]", failed, s2)
+	}
+	for _, rawSeason := range seasons {
+		s := rawSeason.(map[string]any)
+		if s["seriesId"] == s2 {
+			t.Errorf("失败的 s2 不应出现在季列表里（更不能被随机季顶替）: %v", s)
+		}
+	}
+}
+
+func TestBuildDramaSeasonsMissingPackDoesNotPickRandom(t *testing.T) {
+	requested := "7662740074785672216"
+	other := "7672298640458681406"
+	fetcher := &fakeSeasonsFetcher{
+		pack: map[string]appapi.BookPackAlbumInfo{
+			other: {SeriesID: other, AlbumID: "1", AlbumSerialCount: 1, AlbumSeriesIDs: []string{other}},
+		},
+		raw: map[string]string{other: dramaDetailRaw("其他季", 1, other)},
+	}
+	if _, err := buildDramaSeasons(fetcher, requested, ""); err == nil {
+		t.Fatal("pack 未返回请求的 series_id 时应报错，不能从 map 随机挑一个兜底")
+	}
+}
+
+func TestGetDramaSeasonsPartialDoesNotCache(t *testing.T) {
+	clearDramaSeasonsCache()
+	t.Cleanup(clearDramaSeasonsCache)
+	s1, s2, s3 := "7662740074785672216", "7672298640458681406", "7672728459017210904"
+	fake := &fakeSeasonsFetcher{
+		pack: map[string]appapi.BookPackAlbumInfo{
+			s1: {SeriesID: s1, AlbumID: "al", AlbumSerialCount: 3, AlbumSeriesIDs: []string{s1, s2, s3}, SeriesInAlbumOrder: 1},
+		},
+		raw: map[string]string{
+			s1: dramaDetailRaw("某剧第一季", 5, s1),
+			s2: dramaDetailRaw("某剧第二季", 6, s2),
+			s3: dramaDetailRaw("某剧第三季", 7, s3),
+		},
+		rawErr: map[string]error{s2: errors.New("season 2 upstream failed")},
+	}
+	old := newDramaSeasonsFetcher
+	newDramaSeasonsFetcher = func(*appapi.AppApi) dramaSeasonsFetcher { return fake }
+	t.Cleanup(func() { newDramaSeasonsFetcher = old })
+
+	for i := 0; i < 2; i++ {
+		out, err := GetDramaSeasons(&appapi.AppApi{}, s1, "")
+		if err != nil {
+			t.Fatalf("第 %d 次 GetDramaSeasons: %v", i+1, err)
+		}
+		if partial, _ := out["partial"].(bool); !partial {
+			t.Fatalf("第 %d 次结果应 partial=true: %v", i+1, out)
+		}
+		if len(out["seasons"].([]any)) != 2 {
+			t.Fatalf("第 %d 次结果应有 2 季: %v", i+1, out["seriesIds"])
+		}
+	}
+	if got := atomic.LoadInt32(&fake.calls); got != 2 {
+		t.Fatalf("部分失败结果不应写入 5 分钟缓存，两次请求应分别拉取，实际 pack 调用 %d 次", got)
+	}
+
+	// 上游恢复后应能立即拉到完整 3 季并正常缓存。
+	fake.rawErr = nil
+	out, err := GetDramaSeasons(&appapi.AppApi{}, s1, "")
+	if err != nil {
+		t.Fatalf("恢复后 GetDramaSeasons: %v", err)
+	}
+	if partial, _ := out["partial"].(bool); partial || len(out["seasons"].([]any)) != 3 {
+		t.Fatalf("上游恢复后应返回完整 3 季且 partial=false: partial=%v ids=%v", out["partial"], out["seriesIds"])
+	}
+	if _, err := GetDramaSeasons(&appapi.AppApi{}, s1, ""); err != nil {
+		t.Fatalf("完整结果二次读取: %v", err)
+	}
+	if got := atomic.LoadInt32(&fake.calls); got != 3 {
+		t.Fatalf("完整结果应命中 5 分钟缓存（pack 调用应停在 3 次），实际 %d 次", got)
 	}
 }
 

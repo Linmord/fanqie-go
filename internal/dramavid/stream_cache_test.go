@@ -219,6 +219,138 @@ func TestStreamCacheLRUEvictsLeastRecentlyUsedKey(t *testing.T) {
 	c.Flush()
 }
 
+func TestStreamCacheStateFinalPathImmutableAndIsolated(t *testing.T) {
+	root := t.TempDir()
+	c := NewStreamCache(StreamCacheOptions{Dir: filepath.Join(root, "_stream_cache"), BlockSize: 16, MaxBytes: 1 << 20})
+	c.mu.Lock()
+	stA := c.stateLocked("same-key", 128, filepath.Join(root, "a.mp4"))
+	stB := c.stateLocked("same-key", 128, filepath.Join(root, "b.mp4"))
+	stA2 := c.stateLocked("same-key", 128, filepath.Join(root, "a.mp4"))
+	c.mu.Unlock()
+	if stA != stA2 {
+		t.Fatalf("相同 key/finalPath/total 应复用同一个 state")
+	}
+	if stA == stB {
+		t.Fatalf("不同 finalPath 不应共用 state（旧实现会覆盖 finalPath 导致串写）")
+	}
+	if stA.finalPath != filepath.Join(root, "a.mp4") || stB.finalPath != filepath.Join(root, "b.mp4") {
+		t.Fatalf("finalPath 被意外改写: A=%q B=%q", stA.finalPath, stB.finalPath)
+	}
+	if stA.dir == stB.dir {
+		t.Fatalf("不同 finalPath 的 state 应使用不同分片目录: %q", stA.dir)
+	}
+}
+
+func TestStreamCacheConcurrentDifferentFinalPathIsolated(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "_stream_cache")
+	c := NewStreamCache(StreamCacheOptions{Dir: dir, BlockSize: 16, MaxBytes: 1 << 20})
+	payloadA := streamTestMP4()
+	payloadB := append([]byte(nil), payloadA...)
+	payloadB[len(payloadB)-1] ^= 0x5A
+	finalA := filepath.Join(root, "_items", "vid", "a.mp4")
+	finalB := filepath.Join(root, "_items", "vid", "b.mp4")
+	total := int64(len(payloadA))
+	count := (total + 15) / 16
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	fetchFor := func(payload []byte) BlockFetcher {
+		var once sync.Once
+		return func(ctx context.Context, start, end int64) ([]byte, error) {
+			once.Do(func() {
+				started <- struct{}{}
+				<-release
+			})
+			return append([]byte(nil), payload[start:end+1]...), nil
+		}
+	}
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	run := func(i int, final string, payload []byte) {
+		defer wg.Done()
+		fetch := fetchFor(payload)
+		for idx := int64(0); idx < count; idx++ {
+			if _, err := c.ReadBlock(context.Background(), "vid-1|720p|h264", idx, total, final, fetch); err != nil {
+				errs[i] = err
+				return
+			}
+		}
+	}
+	wg.Add(2)
+	go run(0, finalA, payloadA)
+	go run(1, finalB, payloadB)
+	<-started
+	<-started
+	close(release)
+	wg.Wait()
+	c.Flush()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("并发请求 %d 失败: %v", i, err)
+		}
+	}
+	gotA, err := os.ReadFile(finalA)
+	if err != nil {
+		t.Fatalf("finalA 未生成: %v", err)
+	}
+	if !bytes.Equal(gotA, payloadA) {
+		t.Fatalf("finalA 内容被串写: got=%d want=%d", len(gotA), len(payloadA))
+	}
+	gotB, err := os.ReadFile(finalB)
+	if err != nil {
+		t.Fatalf("finalB 未生成: %v", err)
+	}
+	if !bytes.Equal(gotB, payloadB) {
+		t.Fatalf("finalB 内容被串写: got=%d want=%d", len(gotB), len(payloadB))
+	}
+	if !validMP4File(finalA) || !validMP4File(finalB) {
+		t.Fatalf("两个成品都应通过 MP4 校验")
+	}
+	if entries, err := os.ReadDir(dir); err == nil && len(entries) != 0 {
+		t.Fatalf("转正后流式缓存目录应清空，仍有 %d 项", len(entries))
+	}
+}
+
+func TestStreamCacheFlightWaitHonorsContextCancel(t *testing.T) {
+	root := t.TempDir()
+	c := NewStreamCache(StreamCacheOptions{Dir: filepath.Join(root, "_stream_cache"), BlockSize: 16, MaxBytes: 1 << 20})
+	payload := streamTestMP4()
+	total := int64(len(payload))
+	finalPath := filepath.Join(root, "out.mp4")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := c.ReadBlock(context.Background(), "cancel-key", 0, total, finalPath, func(ctx context.Context, start, end int64) ([]byte, error) {
+			close(started)
+			<-release
+			return append([]byte(nil), payload[start:end+1]...), nil
+		})
+		leaderDone <- err
+	}()
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	_, err := c.ReadBlock(ctx, "cancel-key", 0, total, finalPath, func(ctx context.Context, start, end int64) ([]byte, error) {
+		t.Error("等待中的请求不应再发 fetch")
+		return nil, errors.New("unexpected fetch")
+	})
+	elapsed := time.Since(begin)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("等待 flight 应随 ctx 取消返回，得到 err=%v", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("ctx 取消后等待过久: %v", elapsed)
+	}
+	close(release)
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader 请求失败: %v", err)
+	}
+	c.Flush()
+}
+
 func TestMoovCachePrefetchIdempotentAndConcurrent(t *testing.T) {
 	payload := streamTestMP4()
 	var requests int32

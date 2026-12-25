@@ -98,6 +98,8 @@ type RemuxSegment struct {
 	// 前端按 WindowEnd 推进拉流游标，避免关键帧间隔大于请求窗口时被误判为集尾。
 	WindowStart float64
 	WindowEnd   float64
+	// EpisodeEnd 为 true 表示本片段已包含该集最后一个视频样本（或请求已到片尾）。
+	EpisodeEnd bool
 }
 
 type mp4Box struct {
@@ -465,37 +467,52 @@ func parseMP4Track(b []byte, trak mp4Box, mvhdTimescale uint32) (*MP4Track, erro
 			}
 			if count > 0 {
 				track.elstPresent = true
-				entry := elst.body + 8
+				entrySize := 12
 				if ver == 1 {
-					segDur, err := mp4U64(b, entry)
-					if err != nil {
-						return nil, err
+					entrySize = 20
+				}
+				// elst 可能以 media_time == -1 的空编辑（dwell/empty edit）开头，
+				// 这类条目不改变媒体时间起点；跳过它们，取第一个 media_time >= 0 的有效 edit。
+				for i := uint32(0); i < count; i++ {
+					entry := elst.body + 8 + int(i)*entrySize
+					if entry+entrySize > elst.end {
+						break
 					}
-					mtime, err := mp4I64(b, entry+8)
-					if err != nil {
-						return nil, err
+					var segDur int64
+					var mtime int64
+					if ver == 1 {
+						dur, derr := mp4U64(b, entry)
+						if derr != nil {
+							return nil, derr
+						}
+						mt, merr := mp4I64(b, entry+8)
+						if merr != nil {
+							return nil, merr
+						}
+						if dur <= math.MaxInt64 {
+							segDur = int64(dur)
+						}
+						mtime = mt
+					} else {
+						dur, derr := mp4U32(b, entry)
+						if derr != nil {
+							return nil, derr
+						}
+						mt, merr := mp4I32(b, entry+4)
+						if merr != nil {
+							return nil, merr
+						}
+						segDur = int64(dur)
+						mtime = int64(mt)
 					}
+					if mtime < 0 {
+						continue
+					}
+					track.EditMediaTime = mtime
 					if mvhdTimescale > 0 && segDur > 0 {
 						track.EditDuration = float64(segDur) / float64(mvhdTimescale)
 					}
-					if mtime >= 0 {
-						track.EditMediaTime = mtime
-					}
-				} else {
-					segDur, err := mp4U32(b, entry)
-					if err != nil {
-						return nil, err
-					}
-					mtime, err := mp4I32(b, entry+4)
-					if err != nil {
-						return nil, err
-					}
-					if mvhdTimescale > 0 && segDur > 0 {
-						track.EditDuration = float64(segDur) / float64(mvhdTimescale)
-					}
-					if mtime >= 0 {
-						track.EditMediaTime = int64(mtime)
-					}
+					break
 				}
 			}
 		}
@@ -1288,17 +1305,47 @@ func buildInitTrak(t *MP4Track, movieDurationMs uint32) ([]byte, error) {
 	minfKids = append(minfKids, dinf, stbl)
 	minf := remuxBox("minf", minfKids...)
 	mdia := remuxBox("mdia", mdhd, hdlr, minf)
-	return remuxBox("trak", tkhd, mdia), nil
+
+	// 输出片段的 presentation 时间已通过 tfdt/ctsShift 扣掉原始 elst.media_time，
+	// 这里显式写一条 media_time=0 的 edit，声明 init 与 segment 的起始时间轴一致。
+	// segment_duration 取本轨输出时间轴（已扣 elst.media_time）的实际时长，
+	// 优先按样本结束时机计算，避免媒体时长与首帧偏移不一致时截掉尾帧。
+	editSegDurMs := uint32(0)
+	if t.Timescale > 0 {
+		maxEnd := 0.0
+		for _, s := range t.Samples {
+			end := float64(s.DTS+s.CTS+int64(s.Duration)-t.EditMediaTime) / float64(t.Timescale)
+			if end > maxEnd {
+				maxEnd = end
+			}
+		}
+		if maxEnd <= 0 && t.Duration > 0 {
+			maxEnd = float64(t.Duration) / float64(t.Timescale)
+		}
+		if maxEnd > 0 {
+			editSegDurMs = uint32(math.Round(maxEnd * 1000))
+		}
+	}
+	if editSegDurMs == 0 {
+		editSegDurMs = movieDurationMs
+	}
+	elst := remuxFullBox("elst", 0, 0,
+		remuxU32(1),
+		remuxU32(editSegDurMs), remuxU32(0), remuxU16(1), remuxU16(0))
+	edts := remuxBox("edts", elst)
+	return remuxBox("trak", tkhd, edts, mdia), nil
 }
 
 // BuildSegment 按窗口 [start, start+dur) 切出 fMP4 fragment。
 //
 // 切片不变量（保证前端顺序请求 start=0,4,8... 时无缝拼接、不重不漏、每段首样本都是关键帧）：
 //
-//	nextKeyframeAtOrAfter(t) = 第一个关键帧，其相对媒体起点的 presentation 时间
-//	                           (sample.DTS + sample.CTS - elst.media_time) / timescale >= t；
-//	视频样本范围 = [nextKeyframeAtOrAfter(start), nextKeyframeAtOrAfter(start+dur))
-//	              （找不到后一个关键帧时取到 EOF；连前一个都找不到返回空 → 204）
+//	prevKeyframeAtOrBefore(t) = 最后一个关键帧，其 presentation 时间 <= t + 0.05；
+//	nextKeyframeAtOrAfter(t)  = 第一个关键帧，其 presentation 时间 >= t；
+//	视频样本范围 = [prevKeyframeAtOrBefore(start), nextKeyframeAtOrAfter(start+dur))
+//	              （找不到后一个关键帧时取到 EOF；起点找不到时回退 next/0）
+//	仅当 start >= Duration 或本集无样本时返回 Empty（204）；只要请求还没到片尾，
+//	即使最后一个 GOP 不足 dur 也返回 200 完整 GOP 到片尾并标记 EpisodeEnd。
 //
 // 使用关键帧的 presentation 时间而不是裸 decode 时间，是因为 libx264 带 B 帧时
 // ffmpeg 会写 elst.media_time = 首帧 ctts（如 2 帧），此时关键帧的 decode 时间比
@@ -1333,12 +1380,22 @@ func (info *MP4Info) BuildSegment(ctx context.Context, start, dur, base float64,
 	}
 	if info.Duration > 0 && start >= info.Duration-eps {
 		out.Empty = true
+		out.EpisodeEnd = true
 		return out, nil
 	}
-	i0 := video.nextKeyframeAtOrAfter(start)
-	if i0 < 0 {
+	if len(video.Samples) == 0 {
 		out.Empty = true
+		out.EpisodeEnd = true
 		return out, nil
+	}
+	// 窗口起点取「不超过 start 的最后一个关键帧」：seek 落在 GOP 中间时也会带上
+	// 该 GOP 的关键帧和完整参考帧，配合 tfdt/cts 放到正确时间轴，不跳片。
+	i0 := video.prevKeyframeAtOrBefore(start)
+	if i0 < 0 {
+		i0 = video.nextKeyframeAtOrAfter(start)
+	}
+	if i0 < 0 || i0 >= len(video.Samples) {
+		i0 = 0
 	}
 	i1 := video.nextKeyframeAtOrAfter(start + dur)
 	if i1 < 0 {
@@ -1347,14 +1404,12 @@ func (info *MP4Info) BuildSegment(ctx context.Context, start, dur, base float64,
 	if i1 <= i0 {
 		// start+dur 落在下一个关键帧之前（关键帧间隔大于窗口，或 seek 落到 GOP 中间）：
 		// 取 i0 之后的第一个关键帧作为窗口尾，返回一个完整 GOP，不能误报 204 让前端以为本集结束。
+		i1 = len(video.Samples)
 		for j := i0 + 1; j < len(video.Samples); j++ {
 			if video.Samples[j].IsKey {
 				i1 = j
 				break
 			}
-		}
-		if i1 <= i0 {
-			i1 = len(video.Samples)
 		}
 	}
 	windowStart := video.effPresentationSec(i0)
@@ -1370,6 +1425,7 @@ func (info *MP4Info) BuildSegment(ctx context.Context, start, dur, base float64,
 	}
 	out.WindowStart = windowStart
 	out.WindowEnd = windowEnd
+	out.EpisodeEnd = i1 >= len(video.Samples)
 
 	videoSamples := video.Samples[i0:i1]
 	out.VideoStartIndex = i0
@@ -1380,15 +1436,20 @@ func (info *MP4Info) BuildSegment(ctx context.Context, start, dur, base float64,
 	a0, a1 := -1, -1
 	if info.Audio != nil {
 		at := info.Audio
-		for idx, s := range at.Samples {
+		// 音频样本按时间单调递增：先二分定位起点，再在越过窗口尾时立刻 break。
+		startIdx := sort.Search(len(at.Samples), func(i int) bool {
+			return at.effPresentationSec(i) >= windowStart-eps
+		})
+		for idx := startIdx; idx < len(at.Samples); idx++ {
 			t := at.effPresentationSec(idx)
-			if t >= windowStart-eps && t < windowEnd-eps {
-				if a0 < 0 {
-					a0 = idx
-				}
-				a1 = idx + 1
-				audioSamples = append(audioSamples, s)
+			if t >= windowEnd-eps {
+				break
 			}
+			if a0 < 0 {
+				a0 = idx
+			}
+			a1 = idx + 1
+			audioSamples = append(audioSamples, at.Samples[idx])
 		}
 		if a0 >= 0 {
 			out.AudioStartIndex = a0
@@ -1597,4 +1658,20 @@ func (t *MP4Track) nextKeyframeAtOrAfter(sec float64) int {
 		}
 	}
 	return -1
+}
+
+// prevKeyframeAtOrBefore 返回 presentation 时间 <= sec+0.05 的最后一个关键帧下标；找不到返回 -1。
+// 50ms 容差吸收前端秒数按毫秒四舍五入带来的浮点抖动，确保刚好落在关键帧上的 start 不被跳过。
+func (t *MP4Track) prevKeyframeAtOrBefore(sec float64) int {
+	const tol = 0.05
+	best := -1
+	for i, s := range t.Samples {
+		if !s.IsKey {
+			continue
+		}
+		if t.effPresentationSec(i) <= sec+tol {
+			best = i
+		}
+	}
+	return best
 }

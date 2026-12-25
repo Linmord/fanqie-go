@@ -46,9 +46,11 @@ type streamBlockFlight struct {
 
 type streamKeyState struct {
 	key               string
+	mapKey            string // 内部状态键：调用方 key + finalPath + total
+	gen               uint64 // 状态代数；用于 finalize / 淘汰时校验目录归属
 	dir               string
 	total             int64
-	finalPath         string
+	finalPath         string // 首次创建时固化，之后只读
 	present           map[int64]int64
 	bytes             int64
 	lastAccess        time.Time
@@ -73,6 +75,7 @@ type StreamCache struct {
 	keys    map[string]*streamKeyState
 	flights map[string]*streamBlockFlight
 	writeWG sync.WaitGroup
+	genSeq  uint64
 }
 
 // NewStreamCache 创建流式 block cache（目录延迟到首次写入时创建）。
@@ -133,8 +136,12 @@ func (c *StreamCache) Flush() {
 	c.writeWG.Wait()
 }
 
-func (c *StreamCache) keyDir(key string) string {
-	sum := sha256.Sum256([]byte(key))
+func streamStateKey(key, finalPath string, total int64) string {
+	return key + "\x00" + finalPath + "\x00" + strconv.FormatInt(total, 10)
+}
+
+func (c *StreamCache) keyDir(stateKey string) string {
+	sum := sha256.Sum256([]byte(stateKey))
 	return filepath.Join(c.dir, hex.EncodeToString(sum[:16]))
 }
 
@@ -162,30 +169,25 @@ func (c *StreamCache) blockPath(st *streamKeyState, index int64) string {
 }
 
 func (c *StreamCache) stateLocked(key string, total int64, finalPath string) *streamKeyState {
-	st, ok := c.keys[key]
-	if !ok {
-		st = &streamKeyState{
-			key:     key,
-			dir:     c.keyDir(key),
-			present: make(map[int64]int64),
-		}
-		c.keys[key] = st
+	mapKey := streamStateKey(key, finalPath, total)
+	if st, ok := c.keys[mapKey]; ok {
+		// 同一内部键（key + finalPath + total）永远对应同一 state，finalPath 创建后只读。
+		st.lastAccess = c.now()
+		return st
 	}
-	changed := false
-	if st.total != total {
-		st.total = total
-		st.present = make(map[int64]int64)
-		st.bytes = 0
-		changed = true
+	// finalPath/total 不同即换独立状态与独立目录，避免不同来源字节混写到同一目录/成品。
+	c.genSeq++
+	st := &streamKeyState{
+		key:       key,
+		mapKey:    mapKey,
+		gen:       c.genSeq,
+		dir:       c.keyDir(mapKey),
+		total:     total,
+		finalPath: finalPath,
+		present:   make(map[int64]int64),
 	}
-	if finalPath != "" && st.finalPath != finalPath {
-		st.finalPath = finalPath
-		changed = true
-	}
-	if changed {
-		st.completeAttempted = false
-		c.scanBlocksLocked(st)
-	}
+	c.keys[mapKey] = st
+	c.scanBlocksLocked(st)
 	st.lastAccess = c.now()
 	return st
 }
@@ -273,7 +275,8 @@ func (c *StreamCache) ReadBlock(ctx context.Context, key string, index, total in
 	start := index * c.blockSize
 	need := c.blockLen(index, total)
 	end := start + need - 1
-	flightKey := key + "|" + strconv.FormatInt(index, 10)
+	stateKey := streamStateKey(key, finalPath, total)
+	flightKey := stateKey + "|" + strconv.FormatInt(index, 10)
 
 	for {
 		c.mu.Lock()
@@ -293,7 +296,7 @@ func (c *StreamCache) ReadBlock(ctx context.Context, key string, index, total in
 					c.writeWG.Add(1)
 					go func() {
 						defer c.writeWG.Done()
-						c.finalizeKey(key, st)
+						c.finalizeKey(st.mapKey, st)
 					}()
 				}
 				return data, nil
@@ -312,7 +315,14 @@ func (c *StreamCache) ReadBlock(ctx context.Context, key string, index, total in
 		}
 		if fl, ok := c.flights[flightKey]; ok {
 			c.mu.Unlock()
-			<-fl.ready
+			select {
+			case <-fl.ready:
+			case <-ctx.Done():
+				c.mu.Lock()
+				st.active--
+				c.mu.Unlock()
+				return nil, ctx.Err()
+			}
 			c.mu.Lock()
 			st.active--
 			c.mu.Unlock()
@@ -365,7 +375,7 @@ func (c *StreamCache) writeBlock(key string, index, total int64, st *streamKeySt
 	}
 
 	c.mu.Lock()
-	if writeErr == nil && c.keys[key] == st && st.total == total {
+	if writeErr == nil && c.keys[st.mapKey] == st && st.total == total {
 		if old, had := st.present[index]; had {
 			st.bytes -= old
 		}
@@ -384,7 +394,7 @@ func (c *StreamCache) writeBlock(key string, index, total int64, st *streamKeySt
 	c.mu.Unlock()
 
 	if trigger {
-		c.finalizeKey(key, st)
+		c.finalizeKey(st.mapKey, st)
 	}
 	c.maybeEvict()
 }
@@ -421,16 +431,63 @@ func (c *StreamCache) persistBlock(dir, target string, index int64, data []byte)
 	return nil
 }
 
+// detachDirLocked 把即将删除的 state 目录改名成独立 trash 名，避免旧代数清理误删
+// 同路径新一代 state 刚写入的分片目录。调用方必须已持锁且已摘除 state。
+func (c *StreamCache) detachDirLocked(dir string, gen uint64) string {
+	if dir == "" {
+		return ""
+	}
+	trash := filepath.Join(c.dir, fmt.Sprintf(".trash-%d-%d", gen, time.Now().UnixNano()))
+	if err := os.Rename(dir, trash); err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		return ""
+	}
+	return trash
+}
+
+// verifyBlocksForFinalize 在 rename 前复核：state 仍是当前代数、各 block 在册且
+// 磁盘文件大小与 total 完全匹配。
+func (c *StreamCache) verifyBlocksForFinalize(mapKey string, st *streamKeyState, gen uint64, total int64, dir string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if st == nil || c.keys[mapKey] != st || st.gen != gen || st.total != total || st.dir != dir {
+		return false
+	}
+	if !c.allBlocksPresentLocked(st) {
+		return false
+	}
+	count := c.blockCount(total)
+	var sum int64
+	for i := int64(0); i < count; i++ {
+		want := c.blockLen(i, total)
+		if size, ok := st.present[i]; !ok || size != want {
+			return false
+		}
+		info, err := os.Stat(c.blockPath(st, i))
+		if err != nil || info.Size() != want {
+			return false
+		}
+		sum += want
+	}
+	return sum == total
+}
+
 // finalizeKey 把同一 key 的全部分块拼成正式 .mp4：校验通过后原子 rename 到 finalPath，
 // 并清理临时分片；任何一步失败都保留分片，播放不受影响。
-func (c *StreamCache) finalizeKey(key string, st *streamKeyState) {
+func (c *StreamCache) finalizeKey(mapKey string, st *streamKeyState) {
 	var finalPath string
 	var total int64
 	var dir string
+	var gen uint64
 	c.mu.Lock()
-	finalPath = st.finalPath
-	total = st.total
-	dir = st.dir
+	if c.keys[mapKey] == st && st.gen > 0 {
+		finalPath = st.finalPath
+		total = st.total
+		dir = st.dir
+		gen = st.gen
+	}
 	c.mu.Unlock()
 
 	defer func() {
@@ -446,7 +503,7 @@ func (c *StreamCache) finalizeKey(key string, st *streamKeyState) {
 	fail := func(err error) {
 		c.logf("短剧流式缓存转正失败（保留分片）：%v", err)
 	}
-	if finalPath == "" || total <= 0 {
+	if finalPath == "" || total <= 0 || dir == "" || gen == 0 {
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
@@ -505,18 +562,27 @@ func (c *StreamCache) finalizeKey(key string, st *streamKeyState) {
 		fail(errors.New("拼装结果不是完整 MP4（ftyp/moov/mdat 或 box 长度不符）"))
 		return
 	}
+	// 转正前再次确认分片完整性与 flight 代数：旧代数绝不能覆盖/转正新一代结果。
+	if !c.verifyBlocksForFinalize(mapKey, st, gen, total, dir) {
+		fail(errors.New("转正前分片完整性或代数校验失败"))
+		return
+	}
 	_ = os.Remove(finalPath)
 	if err := os.Rename(tmpName, finalPath); err != nil {
 		fail(err)
 		return
 	}
 	ok = true
-	_ = os.RemoveAll(dir)
+	var trash string
 	c.mu.Lock()
-	if c.keys[key] == st {
-		delete(c.keys, key)
+	if c.keys[mapKey] == st && st.gen == gen && st.finalPath == finalPath {
+		delete(c.keys, mapKey)
+		trash = c.detachDirLocked(dir, gen)
 	}
 	c.mu.Unlock()
+	if trash != "" {
+		_ = os.RemoveAll(trash)
+	}
 	InvalidateDirCache(filepath.Dir(c.dir))
 	c.logf("短剧流式缓存转正完成：%s（%d 字节）", filepath.Base(finalPath), total)
 }
@@ -589,14 +655,17 @@ func (c *StreamCache) maybeEvict() {
 
 	for _, st := range toEvict {
 		c.mu.Lock()
-		if c.keys[st.key] != st || st.active > 0 || st.finalizing {
+		if c.keys[st.mapKey] != st || st.active > 0 || st.finalizing {
 			c.mu.Unlock()
 			continue
 		}
-		delete(c.keys, st.key)
+		delete(c.keys, st.mapKey)
+		trash := c.detachDirLocked(st.dir, st.gen)
 		c.mu.Unlock()
-		if err := os.RemoveAll(st.dir); err != nil {
-			c.logf("短剧流式缓存清理失败：%v", err)
+		if trash != "" {
+			if err := os.RemoveAll(trash); err != nil {
+				c.logf("短剧流式缓存清理失败：%v", err)
+			}
 		}
 	}
 }
