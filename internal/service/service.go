@@ -70,6 +70,7 @@ type Service struct {
 	dramaWarmHookMu     sync.RWMutex
 	dramaWarmHook       func(videoID, quality string, src webapi.DramaSource)
 	dramaSourceFetch    func(videoID, quality string, hevcNative bool) (webapi.DramaSource, error)
+	dramaDownloadOnce   func(dir string, src dramavid.Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error)
 	dramaEnrichMu       sync.Mutex
 	dramaEnrichTried    map[string]bool
 	dramaEnrichPending  int
@@ -1838,10 +1839,7 @@ func (s *Service) DramaSource(videoID, quality string) (webapi.DramaSource, erro
 
 // DramaSourceWithPref 按客户端 HEVC 能力选同档位编码。
 func (s *Service) DramaSourceWithPref(videoID, quality string, hevcNative bool) (webapi.DramaSource, error) {
-	if s.dramaSourceFetch != nil {
-		return s.dramaSourceFetch(videoID, quality, hevcNative)
-	}
-	return webapi.GetDramaSourceWithPref(s.api, videoID, quality, account.GetCookieHeader(), hevcNative)
+	return s.fetchDramaSourceWithPref(videoID, quality, hevcNative)
 }
 
 type dramaPrepState struct {
@@ -1986,43 +1984,60 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 		report("done", 100)
 		return p, nil
 	}
-	const maxAttempts = 3
+	maxAttempts := dramaRetryMaxAttempts
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
 	var lastErr error
+	attempts := 0
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attempts = attempt
 		if attempt > 1 {
 			if p, ok := s.CachedDramaVideoQuality(videoID, quality); ok {
 				report("done", 100)
 				return p, nil
 			}
-			log.Printf("短剧 %s：第 %d 次尝试失败（%v），重新取播放地址后重试", videoID, attempt-1, lastErr)
+			delay := dramaRetryDelay(attempt-1, lastErr)
+			log.Printf("短剧 %s：第 %d 次尝试失败（%v），%.1fs 后重新取播放地址重试", videoID, attempt-1, lastErr, delay.Seconds())
 			report("downloading", 1)
-			time.Sleep(time.Duration(attempt-1) * 1500 * time.Millisecond)
+			if !s.sleepDramaRetry("", 0, delay) {
+				report("error", 0)
+				return "", fmt.Errorf("短剧 %s 准备片源已取消", videoID)
+			}
+			webapi.ForgetDramaModel(videoID)
 		}
-		src, err := webapi.GetDramaSourceWithPref(s.api, videoID, quality, account.GetCookieHeader(), true)
+		src, err := s.fetchDramaSourceWithPref(videoID, quality, true)
 		if err != nil {
 			lastErr = fmt.Errorf("取播放地址失败: %w", err)
+			if !isTransientDramaFailure(err) {
+				break
+			}
 			continue
 		}
 		actualQuality := strings.TrimSpace(src.Quality)
 		if actualQuality == "" {
 			actualQuality = quality
 		}
-		p, err := dramavid.PrepareWithProgress(dramaCacheDir(), dramavid.Source{
+		p, err := dramavid.PrepareWithProgressOnce(dramaCacheDir(), dramavid.Source{
 			VideoID:  webapi.DramaArtifactID(videoID, actualQuality, src.Codec),
 			SeriesID: offline.DramaSeriesID(videoID),
 			URL:      src.URL,
 			SpadeA:   src.SpadeA,
 			Codec:    src.Codec,
 			Duration: src.Duration,
+			Direct:   src.Direct,
 		}, log.Printf, report)
 		if err != nil {
 			lastErr = err
+			if !isTransientDramaFailure(err) {
+				break
+			}
 			continue
 		}
 		return p, nil
 	}
 	report("error", 0)
-	return "", fmt.Errorf("短剧 %s 共尝试 %d 次仍失败: %w", videoID, maxAttempts, lastErr)
+	return "", fmt.Errorf("短剧 %s 准备片源失败: %w", videoID, describeDramaPrepareError(lastErr, attempts))
 }
 
 type dramaDownloadState struct {
@@ -2400,25 +2415,42 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 		}
 	}
 
+	maxAttempts := dramaRetryMaxAttempts
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
 	var (
-		encPath string
-		src     webapi.DramaSource
-		lastErr error
+		encPath  string
+		src      webapi.DramaSource
+		lastErr  error
+		attempts int
 	)
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attempts = attempt
 		if !s.dramaRunActive(key, runID) {
+			if encPath != "" {
+				_ = os.Remove(encPath)
+			}
 			return
 		}
 		if attempt > 1 {
-			time.Sleep(time.Duration(attempt-1) * 1500 * time.Millisecond)
-			if !s.dramaRunActive(key, runID) {
+			delay := dramaRetryDelay(attempt-1, lastErr)
+			log.Printf("短剧 %s 第 %d 次尝试失败（%v），%.1fs 后重新取址重试", videoID, attempt-1, lastErr, delay.Seconds())
+			// 重试等待期间保持 downloading 非最终状态，不提前 markDramaDownloadError。
+			s.updateDramaDownload(key, runID, "downloading", "downloading", 1, 0, 0)
+			if !s.sleepDramaRetry(key, runID, delay) {
 				return
 			}
+			// 每次重试都重新取址，避免复用已经过期/被限流的直链。
+			webapi.ForgetDramaModel(videoID)
 		}
 		var err error
-		src, err = webapi.GetDramaSource(s.api, videoID, quality, account.GetCookieHeader())
+		src, err = s.fetchDramaSourceWithPref(videoID, quality, true)
 		if err != nil {
 			lastErr = fmt.Errorf("取播放地址失败: %w", err)
+			if !isTransientDramaFailure(err) {
+				break
+			}
 			continue
 		}
 		actualQuality := strings.TrimSpace(src.Quality)
@@ -2433,7 +2465,7 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 			s.dramaDownloads[key] = cur
 		}
 		s.dramaDownloadMu.Unlock()
-		encPath, err = dramavid.DownloadEncryptedRun(
+		encPath, err = s.downloadDramaOnce(
 			dramaCacheDir(),
 			srcFor(src, actualQuality),
 			runID,
@@ -2450,12 +2482,12 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 		if encPath != "" {
 			_ = os.Remove(encPath)
 		}
-		if attempt < 3 {
-			webapi.ForgetDramaModel(videoID)
+		if !isTransientDramaFailure(err) {
+			break
 		}
 	}
 	if lastErr != nil {
-		s.markDramaDownloadError(key, runID, lastErr)
+		s.markDramaDownloadError(key, runID, describeDramaDownloadError(lastErr, attempts))
 		return
 	}
 	if !s.dramaRunActive(key, runID) {

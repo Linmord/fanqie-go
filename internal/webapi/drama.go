@@ -11,7 +11,9 @@ package webapi
 // 实测只带 UA 就能 200 / Range 206，前端 <video src> 直接播，不用经网关中转。
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -392,8 +394,11 @@ func GetDramaPlay(api *appapi.AppApi, seriesID, videoID, cookie string) (any, er
 			}
 		}
 		if err != nil {
+			if IsTransientDramaError(err) {
+				return nil, fmt.Errorf("这一集暂时取不到片源（片方接口限流或网络超时，请稍后重试）: %w", err)
+			}
 			if isWebDramaUnavailable(err) {
-				return nil, fmt.Errorf("这一集暂不可播：官网公开片源没有开放这一集")
+				return nil, fmt.Errorf("这一集暂不可播：官网公开片源没有开放这一集，App 通道也无法取到片源: %w", err)
 			}
 			return nil, err
 		}
@@ -826,80 +831,132 @@ func dramaStreamURL(videoID, quality string) string {
 	return "/drama-stream/" + videoID + "?q=" + url.QueryEscape(quality)
 }
 
+// dramaPlayAPI 抽象 App 播放接口，方便单测注入假的 v5 / 旧接口错误。
+// *appapi.AppApi 在运行时满足这个接口。
+type dramaPlayAPI interface {
+	VideoPlay(videoID, cookie string) (string, error)
+	VideoPlayOnce(videoID, cookie string) (string, error)
+	VideoPlayV5(videoID string) (string, error)
+}
+
 // fetchDramaURL 取一集的播放地址：先走官网网页播放器的公开回退通道（明文 H.264 + Range，
 // 可直接透明代理秒开）。官网明确不放开这一集时把 typed 错误交给调用方——GetDramaPlay 会
-// 先用官网详情页的 vid_list 建映射再重试；其余网络类失败保留旧的 App 接口兜底。
+// 先用官网详情页的 vid_list 建映射再重试；官网失败后始终再走 App 兜底，
+// 两边都失败时保留两份原因，不再让官网 403 把 App 的限流/超时错误盖掉。
 func fetchDramaURL(api *appapi.AppApi, videoID, quality, cookie string) (dramaURL, error) {
+	return fetchDramaURLContext(context.Background(), api, videoID, quality, cookie)
+}
+
+func fetchDramaURLContext(ctx context.Context, api dramaPlayAPI, videoID, quality, cookie string) (dramaURL, error) {
 	explicitQuality := strings.TrimSpace(quality) != ""
 	// 明确选了档位时先走 App 多清晰度通道：官网回退只有单路明文源，
 	// 拿它冒充 480p/720p/1080p 会让菜单和实际画质对不上。
 	if explicitQuality {
-		u, err := fetchDramaAppMultiURL(api, videoID, quality, cookie)
+		u, err := fetchDramaAppMultiURLContext(ctx, api, videoID, quality, cookie)
 		if err != nil {
 			return dramaURL{}, err
 		}
 		return u, nil
 	}
 	// ① 官网公开回退（明文 H.264，秒开；游客只开放前几集）
-	web, webErr := fetchDramaWebDirect(videoID)
+	web, webErr := fetchDramaWebDirectContext(ctx, videoID)
 	if webErr == nil {
 		return web, nil
 	}
-	if !explicitQuality && !isWebDramaUnavailable(webErr) {
-		log.Printf("短剧 %s 官网公开回退失败: %v，改走 App 多清晰度通道", videoID, webErr)
+	log.Printf("短剧 %s 官网公开回退失败: %v，改走 App 多清晰度通道", videoID, webErr)
+	// ② App 多清晰度通道：官网被限流/游客未开放时仍可能成功。
+	app, appErr := fetchDramaAppMultiURLContext(ctx, api, videoID, quality, cookie)
+	if appErr == nil {
+		return app, nil
 	}
-	var appErr error
-	if u, err := fetchDramaAppMultiURL(api, videoID, quality, cookie); err == nil {
-		return u, nil
-	} else {
-		appErr = err
-	}
-	if isWebDramaUnavailable(webErr) {
-		return dramaURL{}, webErr
-	}
-	if appErr != nil {
-		return dramaURL{}, appErr
-	}
-	return dramaURL{}, webErr
+	return dramaURL{}, mergeDramaErrors("官网公开通道与 App 通道均取址失败", webErr, appErr)
 }
 
-// fetchDramaWebDirect 只取官网单路明文回退；先试已映射的 v1_ 视频 id，再试原 id。
-func fetchDramaWebDirect(videoID string) (dramaURL, error) {
+// fetchDramaWebDirectContext 只取官网单路明文回退；先试已映射的 v1_ 视频 id，再试原 id。
+func fetchDramaWebDirectContext(ctx context.Context, videoID string) (dramaURL, error) {
 	if mapped := lookupWebVid(videoID); mapped != "" {
-		if web, err := fetchDramaWebURL(mapped); err == nil {
+		web, err := fetchDramaWebURLContext(ctx, mapped)
+		if err == nil {
 			return web, nil
 		}
+		web, err2 := fetchDramaWebURLContext(ctx, videoID)
+		if err2 == nil {
+			return web, nil
+		}
+		return dramaURL{}, mergeDramaErrors("官网公开取址失败（映射 id 与原 id 均失败）", err, err2)
 	}
-	return fetchDramaWebURL(videoID)
+	return fetchDramaWebURLContext(ctx, videoID)
+}
+
+// callDramaAPIWithGate 在全局取址闸门内调用 App 接口，并把普通错误归类。
+func callDramaAPIWithGate(ctx context.Context, subject string, fn func() (string, error)) (string, error) {
+	release, err := dramaFetchGate.acquire(ctx)
+	if err != nil {
+		return "", classifyDramaTransportError(subject, err)
+	}
+	defer release()
+	raw, err := fn()
+	if err != nil {
+		msg := err.Error()
+		if errors.Is(err, context.Canceled) {
+			return "", permanentDramaError(msg, err)
+		}
+		if IsTransientDramaError(err) {
+			return "", transientDramaError(msg, err)
+		}
+		return "", permanentDramaError(msg, err)
+	}
+	return raw, nil
 }
 
 // fetchDramaAppMultiURL 优先走番茄 App v5 签名 video_tab GET 门（任意集可用，
 // CENC/HEVC 走本地解密转码），失败再用旧 App 接口兜底。
 func fetchDramaAppMultiURL(api *appapi.AppApi, videoID, quality, cookie string) (dramaURL, error) {
-	if raw, verr := api.VideoPlayV5(videoID); verr == nil {
+	return fetchDramaAppMultiURLContext(context.Background(), api, videoID, quality, cookie)
+}
+
+func fetchDramaAppMultiURLContext(ctx context.Context, api dramaPlayAPI, videoID, quality, cookie string) (dramaURL, error) {
+	raw, verr := callDramaAPIWithGate(ctx, "App v5 取流", func() (string, error) {
+		return api.VideoPlayV5(videoID)
+	})
+	var v5Err error
+	if verr == nil {
 		if u, perr := parseDramaPlayResponse(raw, videoID, quality); perr == nil {
 			return u, nil
 		} else {
-			log.Printf("短剧 %s v5 取流响应解析失败: %v", videoID, perr)
+			v5Err = fmt.Errorf("v5 取流响应解析失败: %w", perr)
+			log.Printf("短剧 %s %v", videoID, v5Err)
 		}
 	} else {
-		log.Printf("短剧 %s v5 取流失败: %v", videoID, verr)
+		v5Err = fmt.Errorf("v5 取流失败: %w", verr)
+		log.Printf("短剧 %s %v", videoID, v5Err)
 	}
-	u, aerr := fetchDramaAppURL(api, videoID, quality, cookie, false)
+	if ctx.Err() != nil {
+		return dramaURL{}, v5Err
+	}
+	u, aerr := fetchDramaAppURLContext(ctx, api, videoID, quality, cookie, false)
 	if aerr == nil {
 		return u, nil
 	}
-	return dramaURL{}, aerr
+	return dramaURL{}, mergeDramaErrors("App 通道取址失败（v5 与旧接口均失败）", v5Err, aerr)
 }
 
 // fetchDramaAppURL 走 App 的旧播放信息接口。
 func fetchDramaAppURL(api *appapi.AppApi, videoID, quality, cookie string, once bool) (dramaURL, error) {
+	return fetchDramaAppURLContext(context.Background(), api, videoID, quality, cookie, once)
+}
+
+func fetchDramaAppURLContext(ctx context.Context, api dramaPlayAPI, videoID, quality, cookie string, once bool) (dramaURL, error) {
 	var raw string
 	var err error
 	if once {
-		raw, err = api.VideoPlayOnce(videoID, cookie)
+		raw, err = callDramaAPIWithGate(ctx, "App 旧接口取流", func() (string, error) {
+			return api.VideoPlayOnce(videoID, cookie)
+		})
 	} else {
-		raw, err = api.VideoPlay(videoID, cookie)
+		raw, err = callDramaAPIWithGate(ctx, "App 旧接口取流", func() (string, error) {
+			return api.VideoPlay(videoID, cookie)
+		})
 	}
 	if err != nil {
 		return dramaURL{}, err
@@ -913,10 +970,11 @@ func parseDramaPlayResponse(raw, videoID, quality string) (dramaURL, error) {
 	var out dramaURL
 	v, err := decodeStrict([]byte(raw))
 	if err != nil {
-		return out, err
+		return out, transientDramaError(fmt.Sprintf("播放地址响应解析失败: %v", err), err)
 	}
 	if code := fcutil.Num(at(v, "code")); code != 0 {
-		return out, fmt.Errorf("播放信息接口返回 code=%d %s", int(code), fcutil.StrOf(at(v, "message")))
+		msg := fmt.Sprintf("播放信息接口返回 code=%d %s", int(code), fcutil.StrOf(at(v, "message")))
+		return out, classifyDramaMessageError(msg, nil)
 	}
 	data := at(v, "data")
 	model := at(data, "video_model")
@@ -925,13 +983,16 @@ func parseDramaPlayResponse(raw, videoID, quality string) (dramaURL, error) {
 			model = vm
 		}
 	}
+	if model == nil {
+		return out, permanentDramaError("这一集没有播放地址", nil)
+	}
 	if s, ok := model.(string); ok {
 		if strings.TrimSpace(s) == "" {
-			return out, fmt.Errorf("这一集没有播放地址")
+			return out, permanentDramaError("这一集没有播放地址", nil)
 		}
 		inner, err := decodeStrict([]byte(s))
 		if err != nil {
-			return out, fmt.Errorf("播放地址解析失败: %w", err)
+			return out, transientDramaError(fmt.Sprintf("播放地址解析失败: %v", err), err)
 		}
 		model = inner
 	}
@@ -967,12 +1028,12 @@ func parseDramaPlayResponse(raw, videoID, quality string) (dramaURL, error) {
 		})
 	}
 	if len(out.resolutions) == 0 {
-		return out, fmt.Errorf("这一集没给主链（可能要解锁）")
+		return out, permanentDramaError("这一集没给主链（可能要解锁）", nil)
 	}
 	writeDramaQualityMeta(videoID, out.resolutions)
 	pick := selectDramaResolution(out.resolutions, quality)
 	if pick < 0 {
-		return out, fmt.Errorf("这一集不提供 %s 清晰度", strings.TrimSpace(quality))
+		return out, permanentDramaError(fmt.Sprintf("这一集不提供 %s 清晰度", strings.TrimSpace(quality)), nil)
 	}
 	chosen := out.resolutions[pick]
 	out.url = chosen.url
