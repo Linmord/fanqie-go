@@ -1,0 +1,30 @@
+//go:build windows
+
+package main
+
+import "testing"
+
+func TestBorderlessWindowStyleClearsFrameAndStates(t *testing.T) {
+	// 正常带框窗口样式
+	normal := uintptr(0x14CF0000)
+	got := borderlessWindowStyle(normal)
+	want := uintptr(0x14000000) // 保留 WS_VISIBLE | WS_CLIPSIBLINGS
+	if got != want {
+		t.Fatalf("borderlessWindowStyle(0x%X) = 0x%X, want 0x%X", normal, got, want)
+	}
+
+	// 已最大化窗口：保存的样式含 WS_MAXIMIZE(0x01000000)，进入全屏时必须一并清掉
+	maximized := uintptr(0x15CF0000)
+	if got := borderlessWindowStyle(maximized); got&fqWSMaximize != 0 {
+		t.Fatalf("borderlessWindowStyle kept WS_MAXIMIZE: 0x%X", got)
+	}
+	if got := borderlessWindowStyle(maximized); got != want {
+		t.Fatalf("borderlessWindowStyle(maximized) = 0x%X, want 0x%X", got, want)
+	}
+
+	// 最小化状态位也应清掉，并保留可见位
+	minimized := uintptr(0x34CF0000)
+	if got := borderlessWindowStyle(minimized); got != want {
+		t.Fatalf("borderlessWindowStyle(minimized) = 0x%X, want 0x%X", got, want)
+	}
+}
