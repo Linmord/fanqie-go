@@ -1,6 +1,6 @@
 # 番茄桌面 2.0.7 发布说明与审阅稿
 
-> 状态：`v2.0.7` 补丁正式版（发布后归档实测信息）
+> 状态：`v2.0.7` 已正式发布，发布记录与验收结果已归档
 > 更新日期：2026-12-27
 > 目标版本：`v2.0.7`
 > 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），两仓文案逐字节一致
@@ -40,7 +40,16 @@
 
 ## 6. 实际发布信息
 
-- 发布后补充：双仓 Release URL、11 资产与 SHA256SUMS 校验、run 号、version.json 同步提交、tag 指向。
+- 公开仓库 Release：https://github.com/Linmord/fanqie-desktop-enhanced/releases/tag/v2.0.7
+- 网关仓库 Release：https://github.com/Linmord/fanqie-go/releases/tag/v2.0.7
+- 双仓均包含 11 个资产：4 个桌面端（Windows x64、macOS Apple Silicon、macOS Intel、Linux x64）、6 个服务端（Windows x64/arm64、macOS Apple Silicon/Intel、Linux x64/arm64）与 `SHA256SUMS.txt`。
+- 发布时间：gateway 仓 2026-12-26T23:25:45Z、公开仓 2026-12-26T23:25:46Z；均为非草稿、Latest。
+- tag：`v2.0.7` 指向前端升级提交前的 `3a304bf`（`fanqie-go` master，tag 对象 `49193853486388d7a3d6733ab0a31e72cc9f545b`）；前端 `main` 发布提交 `8d248d0`（随后 CI 自动同步 `version.json` 到 2.0.7）。
+- 全平台发布工作流：[run 52024080391](https://github.com/Linmord/fanqie-go/actions/runs/52024080391) 成功：12 个 job 全部 success（准备草稿、6 平台编译/上传、发布 Release、同步 version.json）。
+- 校验：两仓 `SHA256SUMS.txt` 逐字节一致（sha256 `4178bc21070e3e351979aaf29d8d2f38450a82d33a9216a6cf71c4bd75baa6e3`，1006 字节，10 条摘要）；10 个二进制逐条与两仓 GitHub asset digest 一致（10/10）；两仓 Release 正文一致，与 `.github/public-release-notes.md` 一致。
+- 官方资产抽验：`fanqie-server-2.0.7-windows-amd64.exe`（sha256 `eea84dcf90f4...`，与 SHA256SUMS 一致）在隔离目录启动，`/healthz` 返回 `{"ok":true,"version":"2.0.7","methods":116}`。
+- 验证依据：`go test -count=1 ./internal/chapters ./internal/appapi ./cmd/fanqie-server` 全绿；本地 `2.0.6-local-239` 用旧缓存副本实测第 2 章 98 处、第 1 章 38 处 `&#34;` 全部解码为直引号（0 残留）；公开 CI run 52022867441 绿。
+- 非阻断提示：本次未走三 bot PR 审核流程（补丁发布，仅版本/说明更新 + 已实测的缓存修复）；Node.js 20 弃用告警为 Actions 既有提示。
 
 ---
 
