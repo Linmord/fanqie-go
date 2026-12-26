@@ -776,9 +776,52 @@ func downloadWithProgressBytesOnce(url, path string, progress func(loaded, total
 	return downloadOnceBytes(url, path, progress)
 }
 
+// downloadErrorHTTPStatus 从下载错误文案里提取 HTTP 状态码（uTLS 的
+// “源站返回 HTTP N” 与 Go 的 “下载片源失败: HTTP N” 都适用）。
+func downloadErrorHTTPStatus(msg string) (int, bool) {
+	idx := strings.Index(msg, "HTTP ")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := msg[idx+len("HTTP "):]
+	code, n := 0, 0
+	for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
+		code = code*10 + int(rest[n]-'0')
+		n++
+	}
+	if n == 0 {
+		return 0, false
+	}
+	return code, true
+}
+
+// isPermanentDownloadError 判断单路下载失败是否已经得到确定的永久结论：
+// 坏 URL/协议/重定向、非 403/429 的 4xx，以及“已拿到 200 但内容不是合法 MP4”
+// （错误 Content-Type、缺 ftyp、文件过小、坏 head）。这类错误不应再退避重试。
+func isPermanentDownloadError(err error) bool {
+	if err == nil || IsRetriableError(err) {
+		return false
+	}
+	msg := err.Error()
+	for _, marker := range []string{
+		"下载地址不合法", "下载地址协议不对", "重定向地址无效", "重定向次数过多",
+		"这一集没给片源地址",
+		"下载到的不是视频（Content-Type",
+		"下载到的不是 mp4",
+		"下载到的片源只有",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	if code, ok := downloadErrorHTTPStatus(msg); ok {
+		return !(code == http.StatusForbidden || code == http.StatusTooManyRequests || code >= 500)
+	}
+	return false
+}
+
 // isTransientDownloadError 判断下载单路失败是否值得重试：只有 403/429/5xx、
-// 超时/网络传输/TLS/响应读取异常这类无法确定或瞬时的失败才重试；坏 URL、
-// 非法协议、非 403/429 的 4xx 等永久错误直接失败。
+// 超时/网络传输/TLS/响应读取异常这类无法确定或瞬时的失败才重试；永久错误直接失败。
 func isTransientDownloadError(err error) bool {
 	if err == nil {
 		return false
@@ -786,27 +829,31 @@ func isTransientDownloadError(err error) bool {
 	if IsRetriableError(err) {
 		return true
 	}
-	msg := err.Error()
-	for _, permanent := range []string{
-		"下载地址不合法", "下载地址协议不对", "重定向地址无效", "重定向次数过多",
-	} {
-		if strings.Contains(msg, permanent) {
-			return false
-		}
-	}
-	if idx := strings.Index(msg, "HTTP "); idx >= 0 {
-		rest := msg[idx+len("HTTP "):]
-		code, n := 0, 0
-		for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
-			code = code*10 + int(rest[n]-'0')
-			n++
-		}
-		if n > 0 {
-			return code == http.StatusForbidden || code == http.StatusTooManyRequests || code >= 500
-		}
+	if isPermanentDownloadError(err) {
+		return false
 	}
 	// 其余错误（连接/TLS/传输中断等）无法判定为永久错误，按可重试处理。
 	return true
+}
+
+// combineDownloadErrors 合并 uTLS 与 Go 两路下载失败：任意一路给出永久结论
+// （如 404/错误 Content-Type/坏 MP4）立即失败；只有两路都不永久且至少一路是
+// 瞬态/可重试时才交给上层退避重试。
+func combineDownloadErrors(utlsErr, httpErr error) error {
+	// 用 %v 拼合两路错误，避免把其中一路的 retriableError 包进永久错误里被
+	// errors.As 重新识别为可重试；是否重试由下面的分类结果决定。
+	combined := fmt.Errorf("下载片源失败（uTLS: %v；Go: %v）", utlsErr, httpErr)
+	// http:// 地址下 uTLS 分支只会报“协议不对”，这不是片源内容的永久结论，
+	// 由 HTTP 分支的结果决定；其余任意一路给出永久结论都立即失败。
+	utlsPermanent := isPermanentDownloadError(utlsErr) && !strings.Contains(utlsErr.Error(), "下载地址协议不对")
+	httpPermanent := isPermanentDownloadError(httpErr)
+	if utlsPermanent || httpPermanent {
+		return combined
+	}
+	if IsRetriableError(httpErr) || isTransientDownloadError(utlsErr) || isTransientDownloadError(httpErr) {
+		return retriableError{combined}
+	}
+	return combined
 }
 
 func downloadOnceBytes(url, path string, progress func(loaded, total int64)) error {
@@ -818,18 +865,15 @@ func downloadOnceBytes(url, path string, progress func(loaded, total int64)) err
 	if httpErr == nil {
 		return nil
 	}
-	combined := fmt.Errorf("下载片源失败（uTLS: %v；Go: %w）", utlsErr, httpErr)
-	// 只有至少一路是瞬态/可重试错误才交给上层继续退避重试；
-	// 400/404/错误 Content-Type/坏 URL 等永久错误立即失败。
-	if IsRetriableError(httpErr) || isTransientDownloadError(utlsErr) {
-		return retriableError{combined}
-	}
-	return combined
+	return combineDownloadErrors(utlsErr, httpErr)
 }
+
+// fetchDramaSourceToFile 便于单测注入 uTLS 下载结果（模拟 HTTPS 200 返回 HTML/坏 MP4）。
+var fetchDramaSourceToFile = audiofetch.FetchToFile
 
 func downloadWithUTLS(url, path string, progress func(loaded, total int64)) error {
 	var loaded, total int64
-	err := audiofetch.FetchToFile(url, path, func(done, total int64) {
+	err := fetchDramaSourceToFile(url, path, func(done, total int64) {
 		loaded = done
 		if progress != nil {
 			progress(done, total)
@@ -839,10 +883,10 @@ func downloadWithUTLS(url, path string, progress func(loaded, total int64)) erro
 		return err
 	}
 	if loaded < 128*1024 {
-		return retriableError{fmt.Errorf("下载到的片源只有 %d 字节，判为失败", loaded)}
+		return fmt.Errorf("下载到的片源只有 %d 字节，判为失败", loaded)
 	}
 	if err := checkMP4Head(path); err != nil {
-		return retriableError{err}
+		return err
 	}
 	if progress != nil && total <= 0 {
 		progress(loaded, loaded)
@@ -899,10 +943,10 @@ func downloadWithHTTP(url, path string, progress func(loaded, total int64)) erro
 		return cerr
 	}
 	if n < 128*1024 {
-		return retriableError{fmt.Errorf("下载到的片源只有 %d 字节，判为失败", n)}
+		return fmt.Errorf("下载到的片源只有 %d 字节，判为失败", n)
 	}
 	if err := checkMP4Head(path); err != nil {
-		return retriableError{err}
+		return err
 	}
 	if progress != nil {
 		progress(n, total)
