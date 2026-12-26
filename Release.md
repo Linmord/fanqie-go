@@ -9,7 +9,7 @@
 
 | 仓库 | 基线 | 本版范围 |
 | --- | --- | --- |
-| `Linmord/fanqie-desktop`（前端 / 公开仓库） | `v2.0.5` 发布基线 `aaf9d72` | PR #15（`feat/v2.0.6-player-improvements`，合并提交 `6caeae6`）与 PR #16（`fix/drama-buffer-stall`，head `20aeb34`，合并提交 `61af1d2`）已合入 `main`；发布 PR #17（`release/v2.0.6`，head `e26d3dd`，合并提交 `3dde9ee`）合入 `main`；工作流同步 `version.json` 提交 `0b5a8d4` |
+| `Linmord/fanqie-desktop-enhanced`（前端 / 公开仓库，原 `Linmord/fanqie-desktop` 迁移） | `v2.0.5` 发布基线 `aaf9d72` | PR #15（`feat/v2.0.6-player-improvements`，合并提交 `6caeae6`）与 PR #16（`fix/drama-buffer-stall`，head `20aeb34`，合并提交 `61af1d2`）已合入 `main`；发布 PR #17（`release/v2.0.6`，head `e26d3dd`，合并提交 `3dde9ee`）合入 `main`；工作流同步 `version.json` 提交 `0b5a8d4` |
 | `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.5` 归档基线 `bd7d839` | PR #16（`feat/v2.0.6-player-improvements`，head `15c7d1a`，合并提交 `9a2967e`）已合入 `master`；发布 PR #17（`release/v2.0.6`，head `0c278b8`，合并提交 `8ebea83`）合入 `master`；本归档提交更新本文件 |
 
 本版在 2.0.5 基础上新增播放方向与 VVC 转码资源设置、离线全剧、下一集后台预载与「已预载」标识、桌面窄窗/矮窗响应式优化，并修复 1080P 下载画质被 360P 冒充、全屏退出、鼠标进出卡顿、全剧跨集接缝和下载源重试等问题。
@@ -58,7 +58,7 @@
 
 ## 6. 实际发布信息
 
-- 公开仓库 Release：https://github.com/Linmord/fanqie-desktop/releases/tag/v2.0.6
+- 公开仓库 Release：https://github.com/Linmord/fanqie-desktop-enhanced/releases/tag/v2.0.6
 - 网关仓库 Release：https://github.com/Linmord/fanqie-go/releases/tag/v2.0.6
 - 双仓均包含 11 个资产：4 个桌面端（Windows x64、macOS Apple Silicon、macOS Intel、Linux x64）、6 个服务端（Windows x64/arm64、macOS Apple Silicon/Intel、Linux x64/arm64）与 `SHA256SUMS.txt`。
 - 发布时间：网关仓 2026-12-26T07:13:01Z，公开仓 2026-12-26T07:13:02Z（北京时间 2026-12-26 15:13）。

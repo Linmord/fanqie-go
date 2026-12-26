@@ -16,11 +16,11 @@ import (
 
 const (
 	// 公开发布的地方：用户下载入口，也是检查更新的数据源
-	releaseRepo = "Linmord/fanqie-desktop"
-	releasePage = "https://github.com/Linmord/fanqie-desktop/releases/latest"
+	releaseRepo = "Linmord/fanqie-desktop-enhanced"
+	releasePage = "https://github.com/Linmord/fanqie-desktop-enhanced/releases/latest"
 
-	versionJSONURL = "https://raw.githubusercontent.com/Linmord/fanqie-desktop/main/version.json"
-	releaseAPIURL  = "https://api.github.com/repos/Linmord/fanqie-desktop/releases/latest"
+	versionJSONURL = "https://raw.githubusercontent.com/Linmord/fanqie-desktop-enhanced/main/version.json"
+	releaseAPIURL  = "https://api.github.com/repos/Linmord/fanqie-desktop-enhanced/releases/latest"
 
 	updateTimeout = 8 * time.Second
 )

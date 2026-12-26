@@ -5,7 +5,7 @@
 
 ## 下载
 
-[Releases](https://github.com/Linmord/fanqie-desktop/releases) 里每个平台一个文件，前端已经内嵌在里面，双击就能跑：
+[Releases](https://github.com/Linmord/fanqie-desktop-enhanced/releases) 里每个平台一个文件，前端已经内嵌在里面，双击就能跑：
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
@@ -20,7 +20,7 @@
 
 > macOS / Linux 拿到文件后需要 `chmod +x`。用到的开关：`-addr` 换端口、`-open=false` 不自动开浏览器、`-token` 固定 WS 令牌。
 
-本仓库是私有源码库：对外只发布二进制，下载与更新说明见 [fanqie-desktop 的 Releases](https://github.com/Linmord/fanqie-desktop/releases)。
+本仓库是私有源码库：对外只发布二进制，下载与更新说明见 [fanqie-desktop-enhanced 的 Releases](https://github.com/Linmord/fanqie-desktop-enhanced/releases)。
 
 ## 桌面版（单文件 fanqie-desktop.exe）
 
@@ -420,7 +420,7 @@ GET https://fanqienovel.com/reading/bookapi/read_history/list/v:version/?aid=196
 - 图片落盘是「按内容寻址」的第 `.img` 文件，**不是**原样转发上游字节：判断一张图是否可用不能只看文件在不在，要读头几个字节认图片魔数，老版本落过一批密文，被当成可用的话整本书都是空白。
 
 图片落盘在 `<data-dir>/offline/images/<md5>.img`，由 `/comic-img/<md5>` 与 `/offline-img/<md5>` 提供给界面。
-前端那一半（判定、三种翻页、跨章连读、自动阅读）见 [fanqie-desktop/docs/comic.md](https://github.com/Linmord/fanqie-desktop/blob/main/docs/comic.md)。
+前端那一半（判定、三种翻页、跨章连读、自动阅读）见 [fanqie-desktop-enhanced/docs/comic.md](https://github.com/Linmord/fanqie-desktop-enhanced/blob/main/docs/comic.md)。
 
 ## 已知限制
 

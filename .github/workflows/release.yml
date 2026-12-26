@@ -20,7 +20,7 @@ permissions:
 
 env:
   NODE_VERSION: "22"
-  FRONTEND_REPO: "Linmord/fanqie-desktop"
+  FRONTEND_REPO: "Linmord/fanqie-desktop-enhanced"
   FRONTEND_REF: "main"
 
 jobs:
