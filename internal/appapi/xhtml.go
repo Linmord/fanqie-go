@@ -59,16 +59,96 @@ var (
 	reBlk   = regexp.MustCompile(`(?is)<blk(?:\s[^>]*)?>(.*?)</blk>`)
 )
 
+// decodeHTMLEntity 解码单个实体（不含首尾的 & 与 ;）。
+// 支持现有命名实体与十进制/十六进制数字实体；非法或超界码点返回 ok=false，
+// 由调用方原样保留，避免误删正文。
+func decodeHTMLEntity(entity string) (string, bool) {
+	switch entity {
+	case "amp":
+		return "&", true
+	case "lt":
+		return "<", true
+	case "gt":
+		return ">", true
+	case "quot":
+		return "\"", true
+	case "apos":
+		return "'", true
+	case "nbsp":
+		return " ", true
+	}
+	if len(entity) < 2 || entity[0] != '#' {
+		return "", false
+	}
+	digits := entity[1:]
+	base := 10
+	if digits[0] == 'x' || digits[0] == 'X' {
+		base = 16
+		digits = digits[1:]
+	}
+	if digits == "" {
+		return "", false
+	}
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if base == 10 {
+			if c < '0' || c > '9' {
+				return "", false
+			}
+		} else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return "", false
+		}
+	}
+	cp, err := strconv.ParseUint(digits, base, 32)
+	if err != nil || cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+		return "", false
+	}
+	return string(rune(cp)), true
+}
+
+// decodeHTMLEntities 单遍解码 HTML 实体：已解出的 & 不会再次参与解码，
+// 因此 "&amp;#34;" 得到字面量 "&#34;" 而不是二次展开成引号。
+func decodeHTMLEntities(s string) string {
+	if !strings.Contains(s, "&") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '&' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		// 实体体最长约 10 字节（&#x10FFFF;），在有限窗口内找分号，
+		// 避免为不含分号的普通 & 扫描整段正文。
+		semi := -1
+		for j := i + 1; j < len(s) && j-i <= 16; j++ {
+			if s[j] == ';' {
+				semi = j
+				break
+			}
+			if s[j] == '&' || s[j] == '<' {
+				break
+			}
+		}
+		if semi > i+1 {
+			if decoded, ok := decodeHTMLEntity(s[i+1 : semi]); ok {
+				b.WriteString(decoded)
+				i = semi + 1
+				continue
+			}
+		}
+		b.WriteByte('&')
+		i++
+	}
+	return b.String()
+}
+
 // cleanFragment 去标签、解实体、去零宽字符、压空白（顺序与 Rust 一致）
 func cleanFragment(fragment string) string {
 	text := reTag.ReplaceAllString(fragment, "")
-	text = strings.ReplaceAll(text, "&amp;", "&")
-	text = strings.ReplaceAll(text, "&lt;", "<")
-	text = strings.ReplaceAll(text, "&gt;", ">")
-	text = strings.ReplaceAll(text, "&quot;", "\"")
-	text = strings.ReplaceAll(text, "&#39;", "'")
-	text = strings.ReplaceAll(text, "&#x27;", "'")
-	text = strings.ReplaceAll(text, "&nbsp;", " ")
+	text = decodeHTMLEntities(text)
 	text = strings.ReplaceAll(text, "\u200b", "")
 	text = strings.ReplaceAll(text, "\ufeff", "")
 	text = strings.ReplaceAll(text, "\u3000", " ")
