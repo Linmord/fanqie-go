@@ -1,6 +1,6 @@
 # 番茄桌面 2.0.6 发布说明与审阅稿
 
-> 状态：审阅稿（待三 bot 审核与正式发布）
+> 状态：`v2.0.6` 已正式发布，发布记录与验收结果已归档
 > 更新日期：2026-12-26
 > 目标版本：`v2.0.6`
 > 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），本次两仓 `release/v2.0.6` 分支文案逐字节一致，合并后生效
@@ -9,8 +9,8 @@
 
 | 仓库 | 基线 | 本版范围 |
 | --- | --- | --- |
-| `Linmord/fanqie-desktop`（前端 / 公开仓库） | `v2.0.5` 发布基线 `aaf9d72` | PR #15（`feat/v2.0.6-player-improvements`，合并提交 `6caeae6`）与 PR #16（`fix/drama-buffer-stall`，head `20aeb34`，合并提交 `61af1d2`）已合入 `main`；版本与说明提交更新 `package.json`、`package-lock.json`、`version.json`、`.github/release-notes.md` 到 `2.0.6` |
-| `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.5` 归档基线 `bd7d839` | PR #16（`feat/v2.0.6-player-improvements`，head `15c7d1a`，合并提交 `9a2967e`）已合入 `master`；发布说明提交更新 `.github/public-release-notes.md`，本文件同步更新 |
+| `Linmord/fanqie-desktop`（前端 / 公开仓库） | `v2.0.5` 发布基线 `aaf9d72` | PR #15（`feat/v2.0.6-player-improvements`，合并提交 `6caeae6`）与 PR #16（`fix/drama-buffer-stall`，head `20aeb34`，合并提交 `61af1d2`）已合入 `main`；发布 PR #17（`release/v2.0.6`，head `e26d3dd`，合并提交 `3dde9ee`）合入 `main`；工作流同步 `version.json` 提交 `0b5a8d4` |
+| `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.5` 归档基线 `bd7d839` | PR #16（`feat/v2.0.6-player-improvements`，head `15c7d1a`，合并提交 `9a2967e`）已合入 `master`；发布 PR #17（`release/v2.0.6`，head `0c278b8`，合并提交 `8ebea83`）合入 `master`；本归档提交更新本文件 |
 
 本版在 2.0.5 基础上新增播放方向与 VVC 转码资源设置、离线全剧、下一集后台预载与「已预载」标识、桌面窄窗/矮窗响应式优化，并修复 1080P 下载画质被 360P 冒充、全屏退出、鼠标进出卡顿、全剧跨集接缝和下载源重试等问题。
 
@@ -48,7 +48,7 @@
 - 网关：`go test -count=1 ./internal/dramavid ./internal/webapi ./internal/service ./cmd/fanqie-server` 通过，`go vet ./internal/... ./cmd/fanqie-server/...` 通过；`CGO_ENABLED=1 CC=gcc go test -count=1 ./cmd/fanqie-app` 通过。
 - 本地构建：依次构建并启动 `2.0.5-local-232` 至 `local-237`（healthz 校验版本），其中 local-235 用于预载/重渲染修复实测，local-237 为最终 PR #16 head 内容（owner 尚未单独确认 local-236/237 真机结果）。
 - 自动化与真机测量：无头 Edge 切集两连切 45ms/8ms，注入首次预热失败后 2s 重试 47ms，均无加载遮罩/spinner 且切换时零新请求；基线遮罩 552ms 出现、2151ms 消失。主人确认 local-235 的鼠标进出/连续切集/播中卡顿修复；后续 947ebf5/20aeb34 的预建接管与徽标由 headless 与自动化测试验证。
-- 三 bot 审核：待安全检查、PR 评审、发行说明在发布 PR 下贴评论。
+- 三 bot 审核：安全检查（通过，P0=0/P1=0；desktop comment 8087258314 / go 8087258896）、PR 评审（通过，P0=0/P1=0；desktop 8087254208 / go 8087254828）、发行说明（通过，P0=0/P1=0；desktop 8087229383 / go 8087229987）。
 - 已知风险：预热未完成就快速切集会走普通加载；预建 MSE 会话在接管后仍保持半核直到本次转码结束（已在对外注意事项说明）；`tests/dramaControllerPrewarm.test.mjs` 直接 import `esbuild` 但未写入 `package.json`；“已预载”徽标悬停 title 若指向相邻集文案有偏差（aria-label 正确）留待下版。
 - 稳定性补充：源获取重试为总共最多尝试 6 次（首次 + 最多 5 次重试）。
 
@@ -58,4 +58,12 @@
 
 ## 6. 实际发布信息
 
-- 待发布：合并双仓 release/v2.0.6 PR、打 `v2.0.6` tag、等待双仓 Release 与 `version.json` 同步后补充。
+- 公开仓库 Release：https://github.com/Linmord/fanqie-desktop/releases/tag/v2.0.6
+- 网关仓库 Release：https://github.com/Linmord/fanqie-go/releases/tag/v2.0.6
+- 双仓均包含 11 个资产：4 个桌面端（Windows x64、macOS Apple Silicon、macOS Intel、Linux x64）、6 个服务端（Windows x64/arm64、macOS Apple Silicon/Intel、Linux x64/arm64）与 `SHA256SUMS.txt`。
+- 发布时间：网关仓 2026-12-26T07:13:01Z，公开仓 2026-12-26T07:13:02Z（北京时间 2026-12-26 15:13）。
+- tag：`v2.0.6` 注解 tag 对象 `869cb20d55d3297a547db9b1b88749454f08d992`，指向 `fanqie-go` `8ebea832fc76f15ed7a0d7ca07af83b5b4167507`；前端 `main` 合并提交 `3dde9ee1890315ed13cbf040883a17a06f23cea5`，`version.json` 同步提交 `0b5a8d4929e4863ddb2fbef95e99fc3f6032ef86`（内容 2.0.6，notes 与第 3 非空行一致）。
+- 发布工作流：[run 51913418710](https://github.com/Linmord/fanqie-go/actions/runs/51913418710) success，12/12 job 完成。
+- 校验：两仓 `SHA256SUMS.txt` 逐字节一致（sha256 `f68f7fca0c6a4a4e09da1ac8ba719ff15853c0623329275c360ae851dd0abbcd`，1006 字节，10 条摘要），10 个二进制逐条与两仓 GitHub asset digest 一致（10/10）；两仓 Release 正文一致（sha256 `8c9744d5362f7eff860998547ece251eddcfc537dafcffaac32f392cbe9cb7f9`，与 `public-release-notes.md` 一致）。
+- 官方资产抽验：下载 `fanqie-desktop-2.0.6-windows-amd64.exe`（sha256 `84865e0e6f46d8d8463b91f104a4610933e8c1c3ab04af129f5a4bbf818fae2d`）与 `fanqie-server-2.0.6-windows-amd64.exe`（sha256 `b823f9a822f84c5c68166fedbf989cb723dd9eb43210b2eac44478f4ab5e0977`）核对摘要一致；官方服务端以隔离数据目录启动，`/healthz` 返回 `{"ok":true,"version":"2.0.6","methods":116}`。
+- 非阻断提示（不影响发布）：安全检查提到 `*.invalid-*.mp4` 隔离文件需人工清理、Release.md 含本地构建编号；PR 评审/发行说明提到的“已预载”悬停 title 细节与 `esbuild` 测试依赖留待下版。
