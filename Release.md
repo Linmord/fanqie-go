@@ -9,8 +9,8 @@
 
 | 仓库 | 基线 | 本版范围 |
 | --- | --- | --- |
-| `Linmord/fanqie-desktop-enhanced`（前端 / 公开仓库，原 `Linmord/fanqie-desktop` 迁移） | `v2.0.5` 发布基线 `aaf9d72` | PR #15（`feat/v2.0.6-player-improvements`，合并提交 `6caeae6`）与 PR #16（`fix/drama-buffer-stall`，head `20aeb34`，合并提交 `61af1d2`）已合入 `main`；发布 PR #17（`release/v2.0.6`，head `e26d3dd`，合并提交 `3dde9ee`）合入 `main`；工作流同步 `version.json` 提交 `0b5a8d4` |
-| `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.5` 归档基线 `bd7d839` | PR #16（`feat/v2.0.6-player-improvements`，head `15c7d1a`，合并提交 `9a2967e`）已合入 `master`；发布 PR #17（`release/v2.0.6`，head `0c278b8`，合并提交 `8ebea83`）合入 `master`；本归档提交更新本文件 |
+| `Linmord/fanqie-desktop-enhanced`（前端 / 公开仓库，原 `Linmord/fanqie-desktop` 迁移） | `v2.0.5` 发布基线 `aaf9d72` | PR #15（`feat/v2.0.6-player-improvements`，合并提交 `6caeae6`）与 PR #16（`fix/drama-buffer-stall`，head `20aeb34`，合并提交 `61af1d2`）已合入 `main`；发布 PR #17（`release/v2.0.6`，head `e26d3dd`，合并提交 `3dde9ee`）合入 `main`；迁移后 `main` 为 `27630fd`（更新新仓链接），`version.json` 同步提交 `0b5a8d4` |
+| `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.5` 归档基线 `bd7d839` | PR #16（`feat/v2.0.6-player-improvements`，head `15c7d1a`，合并提交 `9a2967e`）已合入 `master`；发布 PR #17（`release/v2.0.6`，head `0c278b8`，合并提交 `8ebea83`）合入 `master`；迁移提交 `227a936`（更新新仓链接与 `FRONTEND_REPO`），全平台构建 tag `v2.0.6` 指向该迁移提交 |
 
 本版在 2.0.5 基础上新增播放方向与 VVC 转码资源设置、离线全剧、下一集后台预载与「已预载」标识、桌面窄窗/矮窗响应式优化，并修复 1080P 下载画质被 360P 冒充、全屏退出、鼠标进出卡顿、全剧跨集接缝和下载源重试等问题。
 
@@ -61,9 +61,9 @@
 - 公开仓库 Release：https://github.com/Linmord/fanqie-desktop-enhanced/releases/tag/v2.0.6
 - 网关仓库 Release：https://github.com/Linmord/fanqie-go/releases/tag/v2.0.6
 - 双仓均包含 11 个资产：4 个桌面端（Windows x64、macOS Apple Silicon、macOS Intel、Linux x64）、6 个服务端（Windows x64/arm64、macOS Apple Silicon/Intel、Linux x64/arm64）与 `SHA256SUMS.txt`。
-- 发布时间：网关仓 2026-12-26T07:13:01Z，公开仓 2026-12-26T07:13:02Z（北京时间 2026-12-26 15:13）。
-- tag：`v2.0.6` 注解 tag 对象 `869cb20d55d3297a547db9b1b88749454f08d992`，指向 `fanqie-go` `8ebea832fc76f15ed7a0d7ca07af83b5b4167507`；前端 `main` 合并提交 `3dde9ee1890315ed13cbf040883a17a06f23cea5`，`version.json` 同步提交 `0b5a8d4929e4863ddb2fbef95e99fc3f6032ef86`（内容 2.0.6，notes 与第 3 非空行一致）。
-- 发布工作流：[run 51913418710](https://github.com/Linmord/fanqie-go/actions/runs/51913418710) success，12/12 job 完成。
-- 校验：两仓 `SHA256SUMS.txt` 逐字节一致（sha256 `f68f7fca0c6a4a4e09da1ac8ba719ff15853c0623329275c360ae851dd0abbcd`，1006 字节，10 条摘要），10 个二进制逐条与两仓 GitHub asset digest 一致（10/10）；两仓 Release 正文一致（sha256 `8c9744d5362f7eff860998547ece251eddcfc537dafcffaac32f392cbe9cb7f9`，与 `public-release-notes.md` 一致）。
-- 官方资产抽验：下载 `fanqie-desktop-2.0.6-windows-amd64.exe`（sha256 `84865e0e6f46d8d8463b91f104a4610933e8c1c3ab04af129f5a4bbf818fae2d`）与 `fanqie-server-2.0.6-windows-amd64.exe`（sha256 `b823f9a822f84c5c68166fedbf989cb723dd9eb43210b2eac44478f4ab5e0977`）核对摘要一致；官方服务端以隔离数据目录启动，`/healthz` 返回 `{"ok":true,"version":"2.0.6","methods":116}`。
+- 发布时间：网关仓 Release 沿用 2026-12-26T07:13:01Z 条目并覆写本次 CI 产物；公开仓 Release 发布 2026-12-26T19:53:07Z。
+- tag：`v2.0.6` 为使全平台 `release.yml` 使用新仓 `FRONTEND_REPO`，已更新指向 `fanqie-go` `227a936ecc4724e963834206fc2fd8522684c183`；前端 `main` 为 `27630fd`（更新新仓链接）；`version.json` 内容 2.0.6，notes 与第 3 非空行一致。
+- 全平台发布工作流：[run 51999411049](https://github.com/Linmord/fanqie-go/actions/runs/51999411049)：11 个构建/上传 job 成功；最后“发布 Release” job 因 GitHub 账户 spending limit/billing 提示未启动，协调者按工作流等价步骤用 CI 产物生成 `SHA256SUMS.txt`、上传并发布两仓 Release。
+- 校验：两仓 `SHA256SUMS.txt` 逐字节一致（sha256 `64c4a497d74646fde0e4626e7cca82fa3e0493ab096427f982ab4695e3ab7287`，1006 字节，10 条摘要），10 个二进制逐条与两仓 GitHub asset digest 一致（10/10）；两仓 Release 正文一致（sha256 `76ff9f8c8c96406e2ba5be9ba2ba74fe2122e23be2b0927b672e68c30d233943`，与 `public-release-notes.md` 一致）。
+- 官方资产抽验（全平台 CI 产物）：`fanqie-desktop-2.0.6-windows-amd64.exe`（sha256 `602914397a21bbfe29a2e3f5950107007031e024479dda800ae867b9bb7e72fc`）与 `fanqie-server-2.0.6-windows-amd64.exe`（sha256 `4895824838336b54ca0ef53dd40908d424445bcb5087dde40f9d6f90b650d232`）与校验文件一致；CI 服务端在隔离目录启动，`/healthz` 返回 `{"ok":true,"version":"2.0.6","methods":116}`。
 - 非阻断提示（不影响发布）：安全检查提到 `*.invalid-*.mp4` 隔离文件需人工清理、Release.md 含本地构建编号；PR 评审/发行说明提到的“已预载”悬停 title 细节与 `esbuild` 测试依赖留待下版。
