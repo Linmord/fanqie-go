@@ -55,6 +55,7 @@ const (
 
 	fqMonitorDefault = 0x00000002
 
+	fqWMNCDestroy    = 0x0082
 	fqWMSysCommand   = 0x0112
 	fqSCMaximize     = 0xF030
 	fqSysCommandMask = 0xFFF0
@@ -91,6 +92,10 @@ func fqWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	}
 	fqHookMu.Lock()
 	hook := fqHooks[hwnd]
+	if msg == fqWMNCDestroy {
+		// 窗口销毁后 HWND 可能被系统复用，必须清掉旧条目，避免泄漏并持有旧 webview。
+		delete(fqHooks, hwnd)
+	}
 	fqHookMu.Unlock()
 	if msg == fqWMSysCommand && wParam&fqSysCommandMask == fqSCMaximize && hook.view != nil {
 		view := hook.view
@@ -123,15 +128,26 @@ func installWindowMaximizeHook(w webview.WebView) {
 	key := uintptr(hwnd)
 	fqHookMu.Lock()
 	defer fqHookMu.Unlock()
+	// 即使 map 里已有同 HWND 条目（例如上一次子类化失效或窗口被复用），也重新
+	// SetWindowLongPtrW 安装子类化并更新条目；若返回的 old 就是我们的回调，保留
+	// 原先的 orig，避免自递归。
+	old, _, _ := procSetWndPtr.Call(key, uintptr(fqWndProcIndex), fqWndProc)
 	if hook, ok := fqHooks[key]; ok {
 		hook.view = w
+		if old != 0 && old != fqWndProc {
+			hook.orig = old
+		}
 		fqHooks[key] = hook
 		return
 	}
-	old, _, _ := procSetWndPtr.Call(key, uintptr(fqWndProcIndex), fqWndProc)
-	if old != 0 {
-		fqHooks[key] = fqWndHook{orig: old, view: w}
+	if old == 0 {
+		return
 	}
+	if old == fqWndProc {
+		fqHooks[key] = fqWndHook{orig: 0, view: w}
+		return
+	}
+	fqHooks[key] = fqWndHook{orig: old, view: w}
 }
 
 // 去掉标题栏/边框/系统菜单，并清掉最大化与最小化状态位：

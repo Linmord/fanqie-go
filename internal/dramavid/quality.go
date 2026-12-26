@@ -59,22 +59,33 @@ func ArtifactQualityLabel(path string) string {
 	return ""
 }
 
-// ValidateArtifactQuality 校验成品实际视频轨是否满足显式档位下限：
-// `<n>p` 要求实际高度 >= n（540p 允许 576），且宽高 > 0。文件不存在时返回 nil，
-// 交给调用方原有存在性判断；宽高无法解析（老夹具/异常容器）时保留原有 MP4 结构判定，
-// 避免误伤合法历史文件。
+// ValidateArtifactQuality 是写入/替换成品前的严格校验：
+// 文件必须存在且不是目录、长度不小于 16 字节、是完整 MP4，并且能解析出
+// 宽高均大于 0 的视频轨；显式数字档位还要求实际高度 >= 下限（540p 允许 576）。
+// 任何无法确认的情况都失败（fail-closed），不能用于替换已有成品。
 func ValidateArtifactQuality(path, quality string) error {
 	st, err := os.Stat(path)
-	if err != nil || st.IsDir() || st.Size() < 16 {
-		return nil
+	if err != nil {
+		return fmt.Errorf("成品文件不存在或不可读: %w", err)
+	}
+	if st.IsDir() {
+		return errors.New("成品路径是目录，已拒绝缓存")
+	}
+	if st.Size() < 16 {
+		return fmt.Errorf("成品文件过小（%d 字节），已拒绝缓存", st.Size())
 	}
 	if !validMP4File(path) {
 		return errors.New("成品文件损坏或不是完整 MP4，已拒绝缓存")
 	}
+	info := ProbeVideoInfo(path)
+	if !info.HasVideo || info.Width <= 0 || info.Height <= 0 {
+		return errors.New("成品缺少可解析的视频轨，已拒绝缓存")
+	}
 	return validateArtifactQuality(path, quality)
 }
 
-// ValidateArtifactPath 按文件名里的显式档位校验成品，无档位标签时只做 MP4 结构校验。
+// ValidateArtifactPath 是只读缓存/历史文件的宽容校验入口：按文件名里的显式档位
+// 校验实际高度；无档位标签的自动档历史文件只做 MP4 结构校验，不用于 FinalizeArtifact。
 func ValidateArtifactPath(path string) error {
 	if !validMP4File(path) {
 		return errors.New("成品文件损坏或不是完整 MP4，已拒绝缓存")
@@ -82,6 +93,9 @@ func ValidateArtifactPath(path string) error {
 	return validateArtifactQuality(path, ArtifactQualityLabel(path))
 }
 
+// validateArtifactQuality 校验显式数字档位下限；显式档位下无视频轨或宽高无法解析时
+// 必须失败（fail-closed），不能把损坏文件当作合法。无标签/自动档返回 nil，仅保留给
+// ValidateArtifactPath 这类只读历史入口，写成品路径必须走 ValidateArtifactQuality。
 func validateArtifactQuality(path, quality string) error {
 	floor := QualityHeight(quality)
 	if floor <= 0 {
@@ -89,8 +103,7 @@ func validateArtifactQuality(path, quality string) error {
 	}
 	info := ProbeVideoInfo(path)
 	if !info.HasVideo || info.Width <= 0 || info.Height <= 0 {
-		// 无法解析宽高时保留原判定，避免误伤。
-		return nil
+		return errors.New("成品缺少可解析的视频轨，无法确认清晰度，已拒绝缓存")
 	}
 	if info.Height < floor {
 		return fmt.Errorf("片源清晰度与所选 %s 不一致（实际 %dp），已拒绝缓存", strings.TrimSpace(quality), info.Height)
@@ -143,7 +156,7 @@ func FinalizeArtifact(tmp, out, quality string) error {
 
 func replaceArtifact(tmp, out string) error {
 	if _, err := os.Stat(out); err == nil {
-		if verr := ValidateArtifactPath(out); verr != nil {
+		if verr := ValidateArtifactQuality(out, ArtifactQualityLabel(out)); verr != nil {
 			if _, qerr := QuarantineArtifact(out); qerr != nil {
 				return fmt.Errorf("隔离旧成品失败: %w", qerr)
 			}

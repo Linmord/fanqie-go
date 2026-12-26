@@ -28,3 +28,31 @@ func TestBorderlessWindowStyleClearsFrameAndStates(t *testing.T) {
 		t.Fatalf("borderlessWindowStyle(minimized) = 0x%X, want 0x%X", got, want)
 	}
 }
+
+func TestWindowProcNCDestroyCleansHookMap(t *testing.T) {
+	hwnd := uintptr(0x1234)
+	other := uintptr(0x5678)
+	fqHookMu.Lock()
+	fqHooks[hwnd] = fqWndHook{orig: 0}
+	fqHooks[other] = fqWndHook{orig: 0}
+	fqHookMu.Unlock()
+	t.Cleanup(func() {
+		fqHookMu.Lock()
+		delete(fqHooks, hwnd)
+		delete(fqHooks, other)
+		fqHookMu.Unlock()
+	})
+
+	_ = fqWindowProc(hwnd, fqWMNCDestroy, 0, 0)
+
+	fqHookMu.Lock()
+	_, still := fqHooks[hwnd]
+	_, otherStill := fqHooks[other]
+	fqHookMu.Unlock()
+	if still {
+		t.Fatal("WM_NCDESTROY 后应删除 fqHooks[hwnd]，避免泄漏与 HWND 复用跳过子类化")
+	}
+	if !otherStill {
+		t.Fatal("不应误删其他 HWND 的钩子条目")
+	}
+}

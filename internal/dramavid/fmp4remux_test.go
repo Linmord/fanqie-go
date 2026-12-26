@@ -1546,3 +1546,31 @@ func TestParseMP4MoovRejectsHugeCounts(t *testing.T) {
 		}
 	}
 }
+
+func TestVideoSeamDurationUsesPresentationTimeWithCTTSAndElst(t *testing.T) {
+	video := testTrack{
+		id: 1, handler: "vide", timescale: 1000, duration: 4000,
+		widthRaw: 640 << 16, heightRaw: 360 << 16,
+		entry: testAvcEntry(false), durations: []uint32{1000, 1000, 1000, 1000},
+		cts: []int64{2000, 0, 1000, 500}, keys: []int{0, 1, 2, 3},
+		stsc: [][2]uint32{{1, 4}}, sizes: []uint32{100, 101, 102, 103},
+		hasElst: true, elstSegDur: 3500, elstMediaTime: 1000,
+	}
+	data := buildTestMP4([]testTrack{video}, 4000)
+	info, err := ParseMP4Bytes(data)
+	if err != nil {
+		t.Fatalf("ParseMP4Bytes: %v", err)
+	}
+	if info.Video == nil || info.Video.EditMediaTime != 1000 {
+		t.Fatalf("EditMediaTime = %+v，想要 1000", info.Video)
+	}
+	if got := info.Video.Samples[0].CTS; got != 2000 {
+		t.Fatalf("首样本 CTS = %d，想要 2000", got)
+	}
+	// max(DTS + CTS + Duration - EditMediaTime) / Timescale
+	// = max(2000, 1000, 3000, 3500) / 1000 = 3.5s（旧 DTS+Duration 口径会算成 4.0s）。
+	seam := info.VideoSeamDuration()
+	if math.Abs(seam-3.5) > 1e-6 {
+		t.Fatalf("VideoSeamDuration = %v，想要 3.5（按 presentation 结束点）", seam)
+	}
+}

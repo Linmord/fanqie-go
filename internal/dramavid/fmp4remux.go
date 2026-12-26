@@ -1205,10 +1205,12 @@ var remuxMatrix = []byte{
 
 func remuxZeros(n int) []byte { return make([]byte, n) }
 
-// VideoSeamDuration 返回视频轨输出解码时间轴（从首个样本起算）的跨度（秒）。
-// 跨集拼接时下一集应按视频解码结束点对齐，而不是音频/MVHD 时长；否则两集
-// 视频解码时间戳之间会出现 10~20ms 缺口，Chromium MSE 会把新集开头视为不连续
-// 并停住画面直到下一个关键帧。
+// VideoSeamDuration 返回视频轨输出 presentation 时间轴（已扣 elst.media_time）的
+// 结束点（秒），与 BuildInit / effPresentationSec 口径一致：
+// max(DTS + CTS + Duration - EditMediaTime) / Timescale。
+// 跨集拼接时下一集应按视频呈现结束点对齐，而不是音频/MVHD 时长或裸 DTS；
+// 否则 B 帧 CTS 偏移会造成两集呈现时间戳缺口，Chromium MSE 会把新集开头视为
+// 不连续并停住画面直到下一个关键帧。
 func (info *MP4Info) VideoSeamDuration() float64 {
 	if info == nil {
 		return 0
@@ -1216,15 +1218,15 @@ func (info *MP4Info) VideoSeamDuration() float64 {
 	if info.Video == nil || info.Video.Timescale == 0 || len(info.Video.Samples) == 0 {
 		return info.Duration
 	}
-	firstDTS := info.Video.Samples[0].DTS
-	var endDTS int64
+	var maxEnd int64
 	for _, s := range info.Video.Samples {
-		if end := s.DTS + int64(s.Duration); end > endDTS {
-			endDTS = end
+		end := s.DTS + s.CTS + int64(s.Duration) - info.Video.EditMediaTime
+		if end > maxEnd {
+			maxEnd = end
 		}
 	}
-	if endDTS > firstDTS {
-		return float64(endDTS-firstDTS) / float64(info.Video.Timescale)
+	if maxEnd > 0 {
+		return float64(maxEnd) / float64(info.Video.Timescale)
 	}
 	if info.Video.Duration > 0 {
 		return float64(info.Video.Duration) / float64(info.Video.Timescale)

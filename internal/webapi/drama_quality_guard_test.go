@@ -240,3 +240,65 @@ func TestCachedDramaVariantRejectsDirty1080pAndQuarantines(t *testing.T) {
 		t.Fatalf("旧脏文件应隔离: %v", err)
 	}
 }
+
+func TestExplicit1080RequestDoesNotQuarantineValid720Cache(t *testing.T) {
+	isolateWebAPIData(t)
+	const videoID = "7703934364060503064"
+	writeDramaQualityMeta(videoID, []dramaResolution{
+		{label: "1080p", width: 1920, height: 1080, codec: "bytevc1", bitrate: 4000},
+		{label: "720p", width: 1280, height: 720, codec: "bytevc1", bitrate: 2000},
+	})
+	dir := filepath.Join(fcutil.DataDir(), "drama")
+	seriesDir := filepath.Join(dir, "series")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path720 := filepath.Join(seriesDir, videoID+"_720p.mp4")
+	valid720 := qualityTestMP4("hvc1", 1280, 720)
+	if err := os.WriteFile(path720, valid720, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dramavid.InvalidateDirCache(dir)
+
+	// 请求 1080p 时仅有合法 720p：绝不能把 720p 当 1080p 返回，也不能隔离/改名。
+	if got, ok := CachedDramaVariantPathWithPref(dir, videoID, "1080p", true); ok {
+		t.Fatalf("请求 1080p 不应命中 720p 缓存: %q", got)
+	}
+	assertNotQuarantined := func(stage string) {
+		t.Helper()
+		got, err := os.ReadFile(path720)
+		if err != nil {
+			t.Fatalf("%s: 合法 720p 缓存应保留在原路径: %v", stage, err)
+		}
+		if string(got) != string(valid720) {
+			t.Fatalf("%s: 720p 缓存内容被改动", stage)
+		}
+		entries, err := os.ReadDir(seriesDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".invalid-") {
+				t.Fatalf("%s: 不应产生隔离文件: %s", stage, e.Name())
+			}
+		}
+	}
+	assertNotQuarantined("explicit-1080-miss")
+
+	if got := CachedDramaVariantPaths(dir, []string{videoID}, "1080p"); len(got) != 0 {
+		t.Fatalf("批量查询 1080p 不应返回 720p: %v", got)
+	}
+	assertNotQuarantined("batch-1080-miss")
+
+	// 自动档枚举/状态查询也不得隔离合法低档。
+	if got := CachedDramaVariantPaths(dir, []string{videoID}, ""); got[videoID] != path720 {
+		t.Fatalf("自动档应命中合法 720p，实际 %v", got)
+	}
+	assertNotQuarantined("auto-enum")
+
+	// 随后请求 720p 应正常返回。
+	if got, ok := CachedDramaVariantPathWithPref(dir, videoID, "720p", true); !ok || got != path720 {
+		t.Fatalf("请求 720p 应命中 %q，实际 %q ok=%v", path720, got, ok)
+	}
+	assertNotQuarantined("explicit-720-hit")
+}

@@ -1470,18 +1470,16 @@ func dramaCachedVariantKeysPref(videoID, quality string, hevcNative bool) []stri
 	}
 
 	if want != "" {
-		actual := want
-		actualCodec := ""
-		if idx := pickPlayableDramaResolutionPref(meta, want, hevcNative); idx >= 0 {
-			actual = strings.ToLower(strings.TrimSpace(meta[idx].label))
-			actualCodec = meta[idx].codec
-		}
-		addLabel(actual, actualCodec)
-		if actual != want {
+		// 显式档位只接受标签严格等于 want 的候选，绝不把低档 fallback key 当 want 返回。
+		if idx := pickExplicitDramaResolution(meta, want, hevcNative); idx >= 0 {
+			actual := strings.ToLower(strings.TrimSpace(meta[idx].label))
+			addLabel(actual, meta[idx].codec)
+			addOtherCodecs(actual)
+		} else {
+			// 元数据缺失或未声明该档：只允许命中与 want 同名标签的独立成品。
 			addLabel(want, "")
 		}
-		addOtherCodecs(actual)
-		if (fallbackLabel != "" && actual == fallbackLabel) || (fallbackLabel == "" && actual == "720p") {
+		if (fallbackLabel != "" && want == fallbackLabel) || (fallbackLabel == "" && want == "720p") {
 			add(videoID)
 		}
 		return keys
@@ -1534,14 +1532,24 @@ func CachedDramaVariantPath(dir, videoID, quality string) (string, bool) {
 	return CachedDramaVariantPathWithPref(dir, videoID, quality, true)
 }
 
-// validateCachedDramaQuality 在显式数字档位下校验磁盘成品的真实视频高度；
-// 脏缓存改名隔离出活动路径，交给正常流程重新下载/转码。
+// validateCachedDramaQuality 按候选成品自身的标签校验真实视频高度，只有候选
+// 自身声明了显式数字档位却高度不足/损坏时才隔离；合法低档成品在请求更高档位时
+// 不会被改名或误删。无后缀旧成品按默认档位（请求档位）校验，文件不存在一律失败。
 func validateCachedDramaQuality(path, quality string) bool {
-	if dramavid.QualityHeight(quality) <= 0 {
+	label := dramavid.ArtifactQualityLabel(path)
+	if label == "" {
+		label = quality
+	}
+	if dramavid.QualityHeight(label) <= 0 {
+		if _, err := os.Stat(path); err != nil {
+			return false
+		}
 		return true
 	}
-	if err := dramavid.ValidateArtifactQuality(path, quality); err != nil {
-		_, _ = dramavid.QuarantineArtifact(path)
+	if err := dramavid.ValidateArtifactQuality(path, label); err != nil {
+		if _, statErr := os.Stat(path); statErr == nil {
+			_, _ = dramavid.QuarantineArtifact(path)
+		}
 		return false
 	}
 	return true

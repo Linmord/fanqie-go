@@ -776,6 +776,39 @@ func downloadWithProgressBytesOnce(url, path string, progress func(loaded, total
 	return downloadOnceBytes(url, path, progress)
 }
 
+// isTransientDownloadError 判断下载单路失败是否值得重试：只有 403/429/5xx、
+// 超时/网络传输/TLS/响应读取异常这类无法确定或瞬时的失败才重试；坏 URL、
+// 非法协议、非 403/429 的 4xx 等永久错误直接失败。
+func isTransientDownloadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if IsRetriableError(err) {
+		return true
+	}
+	msg := err.Error()
+	for _, permanent := range []string{
+		"下载地址不合法", "下载地址协议不对", "重定向地址无效", "重定向次数过多",
+	} {
+		if strings.Contains(msg, permanent) {
+			return false
+		}
+	}
+	if idx := strings.Index(msg, "HTTP "); idx >= 0 {
+		rest := msg[idx+len("HTTP "):]
+		code, n := 0, 0
+		for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
+			code = code*10 + int(rest[n]-'0')
+			n++
+		}
+		if n > 0 {
+			return code == http.StatusForbidden || code == http.StatusTooManyRequests || code >= 500
+		}
+	}
+	// 其余错误（连接/TLS/传输中断等）无法判定为永久错误，按可重试处理。
+	return true
+}
+
 func downloadOnceBytes(url, path string, progress func(loaded, total int64)) error {
 	utlsErr := downloadWithUTLS(url, path, progress)
 	if utlsErr == nil {
@@ -785,7 +818,13 @@ func downloadOnceBytes(url, path string, progress func(loaded, total int64)) err
 	if httpErr == nil {
 		return nil
 	}
-	return retriableError{fmt.Errorf("下载片源失败（uTLS: %v；Go: %w）", utlsErr, httpErr)}
+	combined := fmt.Errorf("下载片源失败（uTLS: %v；Go: %w）", utlsErr, httpErr)
+	// 只有至少一路是瞬态/可重试错误才交给上层继续退避重试；
+	// 400/404/错误 Content-Type/坏 URL 等永久错误立即失败。
+	if IsRetriableError(httpErr) || isTransientDownloadError(utlsErr) {
+		return retriableError{combined}
+	}
+	return combined
 }
 
 func downloadWithUTLS(url, path string, progress func(loaded, total int64)) error {
@@ -833,7 +872,8 @@ func downloadWithHTTP(url, path string, progress func(loaded, total int64)) erro
 	}
 	if ct := strings.ToLower(resp.Header.Get("Content-Type")); ct != "" &&
 		!strings.Contains(ct, "video") && !strings.Contains(ct, "octet-stream") {
-		return retriableError{fmt.Errorf("下载到的不是视频（Content-Type: %s）", ct)}
+		// 错误 Content-Type 是永久错误（如 HTML 错误页），不重试，避免白等退避。
+		return fmt.Errorf("下载到的不是视频（Content-Type: %s）", ct)
 	}
 	f, err := os.Create(path)
 	if err != nil {

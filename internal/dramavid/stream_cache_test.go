@@ -33,7 +33,16 @@ func streamTestBox(kind string, payload ...[]byte) []byte {
 
 func streamTestMP4() []byte {
 	ftyp := streamTestBox("ftyp", []byte("isom\x00\x00\x02\x00isom"))
-	moov := streamTestBox("moov", make([]byte, 16))
+	entry := make([]byte, 28)
+	binary.BigEndian.PutUint16(entry[24:26], 1280)
+	binary.BigEndian.PutUint16(entry[26:28], 720)
+	stsd := streamTestBox("stsd", make([]byte, 8), streamTestBox("avc1", entry))
+	stbl := streamTestBox("stbl", stsd)
+	minf := streamTestBox("minf", stbl)
+	hdlr := streamTestBox("hdlr", make([]byte, 8), []byte("vide"), make([]byte, 12))
+	mdia := streamTestBox("mdia", hdlr, minf)
+	trak := streamTestBox("trak", mdia)
+	moov := streamTestBox("moov", trak)
 	mdat := streamTestBox("mdat", make([]byte, 40))
 	return append(append(ftyp, moov...), mdat...)
 }

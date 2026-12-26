@@ -105,17 +105,12 @@ func TestDramaArtifactIDAndAmbiguousVariantCache(t *testing.T) {
 	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	mp4 := []byte{
-		0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0,
-		0, 0, 0, 8, 'm', 'o', 'o', 'v',
-		0, 0, 0, 8, 'm', 'd', 'a', 't',
-	}
 	hevcPath := filepath.Join(seriesDir, videoID+"_720p_hevc.mp4")
 	vvcPath := filepath.Join(seriesDir, videoID+"_720p_vvc.mp4")
-	if err := os.WriteFile(hevcPath, mp4, 0o644); err != nil {
+	if err := os.WriteFile(hevcPath, qualityTestMP4("hvc1", 1280, 720), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(vvcPath, mp4, 0o644); err != nil {
+	if err := os.WriteFile(vvcPath, qualityTestMP4("vvc1", 1280, 720), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dramavid.InvalidateDirCache(dir)

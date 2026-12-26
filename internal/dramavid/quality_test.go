@@ -1,6 +1,7 @@
 package dramavid
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -109,15 +110,44 @@ func TestValidateArtifactQuality(t *testing.T) {
 	if err := ValidateArtifactQuality(fullHD, ""); err != nil {
 		t.Fatalf("自动档/无档位应沿用原判定: %v", err)
 	}
-	if err := ValidateArtifactQuality(noDims, "1080p"); err != nil {
-		t.Fatalf("无法解析宽高时应保留原判定，不误伤: %v", err)
+	if err := ValidateArtifactQuality(noDims, "1080p"); err == nil {
+		t.Fatal("显式 1080p 且无法解析视频轨/宽高时必须 fail-closed")
 	}
 	if err := ValidateArtifactQuality(corrupt, "1080p"); err == nil {
 		t.Fatal("损坏文件应报错")
 	}
-	if err := ValidateArtifactQuality(filepath.Join(dir, "missing.mp4"), "1080p"); err != nil {
-		t.Fatalf("不存在文件交给原存在性判断: %v", err)
+	if err := ValidateArtifactQuality(filepath.Join(dir, "missing.mp4"), "1080p"); err == nil {
+		t.Fatal("不存在文件必须报错")
 	}
+	if err := ValidateArtifactQuality(dir, "1080p"); err == nil {
+		t.Fatal("目录路径必须报错")
+	}
+	short := write("short.mp4", []byte{0, 0, 0, 12, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'})
+	if err := ValidateArtifactQuality(short, "1080p"); err == nil {
+		t.Fatal("小于 16 字节的成品必须报错")
+	}
+	// 合法 HEVC/H264/VVC 显式档位均应通过。
+	if err := ValidateArtifactQuality(write("h264_1080p.mp4", probeVideoMP4("avc1", 1920, 1080)), "1080p"); err != nil {
+		t.Fatalf("合法 H.264 1080p 应通过: %v", err)
+	}
+	if err := ValidateArtifactQuality(write("vvc_1080p.mp4", probeVideoMP4("vvc1", 1920, 1080)), "1080p"); err != nil {
+		t.Fatalf("合法 VVC 1080p 应通过: %v", err)
+	}
+	// 无标签历史路径允许宽容入口（只做 MP4 结构校验），但不用于写成品替换。
+	if err := ValidateArtifactPath(noDims); err != nil {
+		t.Fatalf("无标签历史路径应保留宽容入口: %v", err)
+	}
+	// 音频-only 即使在显式档位下也必须拒绝。
+	if err := ValidateArtifactQuality(write("audio_1080p.mp4", audioOnlyMP4()), "1080p"); err == nil {
+		t.Fatal("音频-only 显式 1080p 应报错")
+	}
+}
+
+func audioOnlyMP4() []byte {
+	ftyp := probeBox("ftyp", []byte("isom\x00\x00\x02\x00isom"))
+	mdat := probeBox("mdat", make([]byte, 16))
+	moov := probeBox("moov", probeTrack("soun", "mp4a", 0, 0, false))
+	return append(append(ftyp, mdat...), moov...)
 }
 
 func TestArtifactQualityLabel(t *testing.T) {
@@ -214,5 +244,48 @@ func TestLocalPathQuarantinesDirtyExplicitTier(t *testing.T) {
 	invalidateDirIndex(dir)
 	if got, ok := LocalPath(dir, videoID+"_1080p"); !ok || got != dirty {
 		t.Fatalf("真实 1080p 应命中: %q ok=%v", got, ok)
+	}
+}
+
+func TestFinalizeArtifactRejectsInvalidBeforeTouchingExistingTarget(t *testing.T) {
+	dir := t.TempDir()
+	const videoID = "7703934364060503064"
+	out := filepath.Join(dir, videoID+"_1080p.mp4")
+	goodBytes := probeVideoMP4("hvc1", 1920, 1080)
+	if err := os.WriteFile(out, goodBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeFTYP := []byte{0, 0, 0, 12, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'}
+	shortFTYP := probeBox("ftyp", []byte("isom\x00\x00\x02\x00isom"))
+	corrupt := []byte("not-an-mp4-file-at-all")
+	cases := []struct {
+		name    string
+		data    []byte
+		quality string
+	}{
+		{"12byte-fake-ftyp", fakeFTYP, "1080p"},
+		{"ftyp-only", shortFTYP, "1080p"},
+		{"audio-only", audioOnlyMP4(), "1080p"},
+		{"audio-only-unlabeled", audioOnlyMP4(), ""},
+		{"corrupt", corrupt, "1080p"},
+		{"no-dims-video", probeMP4("avc1"), "1080p"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := writeProbeFile(t, dir, tc.name+".part.mp4", tc.data)
+			if err := FinalizeArtifact(tmp, out, tc.quality); err == nil {
+				t.Fatalf("%s 应被拒绝", tc.name)
+			}
+			if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+				t.Fatalf("%s 失败后应清理临时文件", tc.name)
+			}
+			got, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatalf("%s 不应破坏既有成品: %v", tc.name, err)
+			}
+			if !bytes.Equal(got, goodBytes) {
+				t.Fatalf("%s 改动了既有成品内容", tc.name)
+			}
+		})
 	}
 }

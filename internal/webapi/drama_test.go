@@ -442,11 +442,26 @@ func TestCachedDramaVariantPathsBatch(t *testing.T) {
 		{label: "720p", height: 720},
 	})
 
+	seriesDir := filepath.Join(dir, "series")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	available := map[string]string{
-		first + "_720p":       dir + string(filepath.Separator) + "series" + string(filepath.Separator) + first + "_720p.mp4",
-		second:                dir + string(filepath.Separator) + "series" + string(filepath.Separator) + second + ".mp4",
-		explicit:              dir + string(filepath.Separator) + "series" + string(filepath.Separator) + explicit + ".mp4",
-		variantOnly + "_540p": dir + string(filepath.Separator) + "series" + string(filepath.Separator) + variantOnly + "_540p.mp4",
+		first + "_720p":       filepath.Join(seriesDir, first+"_720p.mp4"),
+		second:                filepath.Join(seriesDir, second+".mp4"),
+		explicit:              filepath.Join(seriesDir, explicit+".mp4"),
+		variantOnly + "_540p": filepath.Join(seriesDir, variantOnly+"_540p.mp4"),
+	}
+	validData := map[string][]byte{
+		first + "_720p":       qualityTestMP4("hvc1", 1280, 720),
+		second:                qualityTestMP4("avc1", 1280, 720),
+		explicit:              qualityTestMP4("avc1", 1280, 720),
+		variantOnly + "_540p": qualityTestMP4("vvc1", 960, 540),
+	}
+	for key, path := range available {
+		if err := os.WriteFile(path, validData[key], 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	dramaLocalPath = func(_ string, key string) (string, bool) {
 		if key == variantOnly+"_540p" {
@@ -503,11 +518,7 @@ func TestCachedDramaH264PathFallsBackToVariant(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(seriesDir, videoID+"_540p.h264.mp4")
-	data := []byte{
-		0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0,
-		0, 0, 0, 8, 'm', 'o', 'o', 'v',
-		0, 0, 0, 8, 'm', 'd', 'a', 't',
-	}
+	data := qualityTestMP4("avc1", 960, 540)
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
 	}

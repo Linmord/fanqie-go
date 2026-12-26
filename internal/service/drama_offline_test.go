@@ -3,19 +3,15 @@ package service
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"fanqie-go/internal/dramavid"
 	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/offline"
 )
 
-var testOfflineMP4 = append(
-	append(
-		[]byte{0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0},
-		[]byte{0, 0, 0, 8, 'm', 'o', 'o', 'v'}...,
-	),
-	[]byte{0, 0, 0, 8, 'm', 'd', 'a', 't'}...,
-)
+var testOfflineMP4 = serviceQualityMP4("avc1", 1280, 720)
 
 func writeServiceTestFile(t *testing.T, path string, body []byte) {
 	t.Helper()
@@ -103,5 +99,46 @@ func TestOfflineDramaPlayRebuildsOnlyCachedEpisodes(t *testing.T) {
 	}
 	if _, err := svc.OfflineDramaPlay("7700000000000000999", "", ""); err == nil {
 		t.Fatal("没有任何已缓存分集的季应返回明确错误")
+	}
+}
+
+func TestOfflineDurationAndStatusQueryDoNotQuarantineLowerQuality(t *testing.T) {
+	fcutil.InitRoot(t.TempDir())
+	const seriesID = "7700000000000000900"
+	const videoID = "7700000000000000911"
+	dramaDir := filepath.Join(fcutil.DataDir(), "drama")
+	seriesDir := filepath.Join(dramaDir, seriesID)
+	path720 := filepath.Join(seriesDir, videoID+"_720p.mp4")
+	valid720 := serviceQualityMP4("hvc1", 1280, 720)
+	writeServiceTestFile(t, path720, valid720)
+	writeServiceTestFile(t, filepath.Join(dramaDir, "_qualities", videoID+".json"), []byte(
+		`[{"label":"1080p","width":1920,"height":1080,"bitrate":2,"codec":"bytevc1"},`+
+			`{"label":"720p","width":1280,"height":720,"bitrate":1,"codec":"bytevc1"}]`,
+	))
+	dramavid.InvalidateDirCache(dramaDir)
+
+	for _, q := range []string{"1080p", "", "720p"} {
+		_ = offlineDramaEpisodeDuration(dramaDir, videoID, q)
+		_ = dramaOfflineFileExists(dramaDir, videoID, q)
+		got, err := os.ReadFile(path720)
+		if err != nil {
+			t.Fatalf("q=%q 后合法 720p 应保留在原路径: %v", q, err)
+		}
+		if string(got) != string(valid720) {
+			t.Fatalf("q=%q 后 720p 内容被改动", q)
+		}
+		entries, err := os.ReadDir(seriesDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".invalid-") {
+				t.Fatalf("q=%q 不应隔离合法 720p: %s", q, e.Name())
+			}
+		}
+	}
+	_ = offlineDramaEpisodeDuration(dramaDir, videoID, "720p")
+	if _, err := os.Stat(path720); err != nil {
+		t.Fatalf("读取 720p 时长后文件应保留: %v", err)
 	}
 }

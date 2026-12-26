@@ -391,3 +391,31 @@ func TestPrepareDramaVideoQualityOnceReusesBackoffPolicy(t *testing.T) {
 		t.Fatalf("失败后应上报 error 阶段，实际 stages=%v", stages)
 	}
 }
+
+func TestPrepareDramaDownloadPermanentDownloadFailsWithoutRetry(t *testing.T) {
+	env := newDramaRetryTestEnv(t)
+	env.setRetry(6, 2*time.Millisecond, 8*time.Millisecond, 0, 100*time.Millisecond, 1*time.Millisecond)
+	env.s.dramaDownloadOnce = func(dir string, src dramavid.Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
+		env.downloadCalls.Add(1)
+		return "", errors.New("下载片源失败（uTLS: 下载地址协议不对；Go: 下载片源失败: HTTP 404)")
+	}
+
+	env.s.prepareDramaDownload(env.key, env.runID)
+
+	if got := env.fetchCalls.Load(); got != 1 {
+		t.Fatalf("fetchCalls = %d，想要 1（永久错误不重新取址）", got)
+	}
+	if got := env.downloadCalls.Load(); got != 1 {
+		t.Fatalf("downloadCalls = %d，想要 1（永久错误不重试）", got)
+	}
+	st := env.state()
+	if st.state != "error" {
+		t.Fatalf("state = %q，想要 error", st.state)
+	}
+	if !strings.Contains(st.err, "HTTP 404") {
+		t.Fatalf("应保留原始永久错误原因: %q", st.err)
+	}
+	if strings.Contains(st.err, "限流") || strings.Contains(st.err, "共尝试 6 次") {
+		t.Fatalf("永久错误不应按限流重试报告: %q", st.err)
+	}
+}
