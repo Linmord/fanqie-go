@@ -106,9 +106,9 @@ func decodeHTMLEntity(entity string) (string, bool) {
 	return string(rune(cp)), true
 }
 
-// decodeHTMLEntities 单遍解码 HTML 实体：已解出的 & 不会再次参与解码，
+// DecodeHTMLEntities 单遍解码 HTML 实体：已解出的 & 不会再次参与解码，
 // 因此 "&amp;#34;" 得到字面量 "&#34;" 而不是二次展开成引号。
-func decodeHTMLEntities(s string) string {
+func DecodeHTMLEntities(s string) string {
 	if !strings.Contains(s, "&") {
 		return s
 	}
@@ -148,7 +148,7 @@ func decodeHTMLEntities(s string) string {
 // cleanFragment 去标签、解实体、去零宽字符、压空白（顺序与 Rust 一致）
 func cleanFragment(fragment string) string {
 	text := reTag.ReplaceAllString(fragment, "")
-	text = decodeHTMLEntities(text)
+	text = DecodeHTMLEntities(text)
 	text = strings.ReplaceAll(text, "\u200b", "")
 	text = strings.ReplaceAll(text, "\ufeff", "")
 	text = strings.ReplaceAll(text, "\u3000", " ")

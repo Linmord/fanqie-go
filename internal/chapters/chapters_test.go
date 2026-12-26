@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -302,5 +303,122 @@ func TestOfflineDir(t *testing.T) {
 	want := filepath.Join(filepath.Dir(filepath.Dir(fcutil.ChapterCacheDir())), "offline")
 	if got := fcutil.OfflineDir(); got != want {
 		t.Fatalf("OfflineDir = %s，期望 %s", got, want)
+	}
+}
+
+// TestReadCachedDecodesLegacyEntityContent 旧版 cleanFragment 落盘的正文带着未解码实体，
+// 读缓存时要单遍解码、回写，并且内存/磁盘/再次读取都不残留。
+func TestReadCachedDecodesLegacyEntityContent(t *testing.T) {
+	resetCache(t)
+	if err := os.MkdirAll(fcutil.ChapterCacheDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"content":"&#34;大明十六帝&#34;\n&#34;拉倒吧你。&#34;\n&#x22;好&#x22;&quot;行&quot;","paraIdx":[0,1,2]}`
+	if err := os.WriteFile(chapterFile("legacy-quote"), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := readCached("legacy-quote")
+	if !ok {
+		t.Fatal("旧实体缓存应可读（不能因判坏直接丢章）")
+	}
+	want := "\"大明十六帝\"\n\"拉倒吧你。\"\n\"好\"\"行\""
+	if got.Content != want {
+		t.Fatalf("旧缓存正文未正确解码：got=%q want=%q", got.Content, want)
+	}
+	if strings.Contains(got.Content, "&#") || strings.Contains(got.Content, "&quot;") {
+		t.Fatalf("解码后仍含 HTML 实体：%q", got.Content)
+	}
+	if !reflect.DeepEqual(got.ParaIdx, []int64{0, 1, 2}) {
+		t.Fatalf("段索引不应改变：%v", got.ParaIdx)
+	}
+
+	// 回写后的磁盘缓存应带版本号且正文已解码
+	rewritten, err := os.ReadFile(preferredChapterFile("legacy-quote", ""))
+	if err != nil {
+		t.Fatalf("解码后应回写磁盘缓存：%v", err)
+	}
+	var disk chapterDiskFile
+	if err := json.Unmarshal(rewritten, &disk); err != nil {
+		t.Fatal(err)
+	}
+	if disk.CacheVersion != chapterCacheVersion || disk.Content != want {
+		t.Fatalf("回写内容不符：%+v", disk)
+	}
+
+	// 清掉内存后从磁盘再读，结果仍然正确且不会二次解码
+	cacheMu.Lock()
+	cache = newCacheState()
+	cacheMu.Unlock()
+	got2, ok := CachedData("legacy-quote")
+	if !ok || got2.Content != want {
+		t.Fatalf("磁盘二次命中不符：ok=%v got=%q", ok, got2.Content)
+	}
+}
+
+// TestReadCachedDecodesLegacyMemoryHit 内存命中同样要处理旧版残留实体。
+func TestReadCachedDecodesLegacyMemoryHit(t *testing.T) {
+	resetCache(t)
+	withCache(func(c *cacheState) {
+		c.mem["mem-quote"] = ChapterData{Content: "&#34;内存旧正文&#34;", ParaIdx: []int64{0}}
+		c.memOrder = append(c.memOrder, "mem-quote")
+	})
+	got, ok := readCached("mem-quote")
+	if !ok {
+		t.Fatal("内存缓存应命中")
+	}
+	if want := "\"内存旧正文\""; got.Content != want {
+		t.Fatalf("内存旧缓存未解码：got=%q want=%q", got.Content, want)
+	}
+}
+
+// TestReadCachedLegacyCleanContentUnchanged 无实体残留的老缓存保持原样命中，不触发回写。
+func TestReadCachedLegacyCleanContentUnchanged(t *testing.T) {
+	resetCache(t)
+	if err := os.MkdirAll(fcutil.ChapterCacheDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"content":"正常正文\n第二段","paraIdx":[0,1]}`
+	path := chapterFile("legacy-clean")
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readCached("legacy-clean")
+	if !ok || got.Content != "正常正文\n第二段" {
+		t.Fatalf("正常老缓存命中不符：ok=%v got=%+v", ok, got)
+	}
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("无变化不应搬动缓存文件：%v", err)
+	}
+	if string(onDisk) != raw {
+		t.Fatalf("无实体残留章节不应被重写：%s", onDisk)
+	}
+	// GetChapter 正常缓存命中路径也不应联网（api 传 nil 即可验证）。
+	RegisterBook("", []string{"legacy-clean"})
+	ch, err := GetChapter(nil, "legacy-clean")
+	if err != nil || ch.Content != "正常正文\n第二段" {
+		t.Fatalf("正常缓存应直接命中：err=%v data=%+v", err, ch)
+	}
+}
+
+// TestCachedEntityNotDoubleDecoded 修复版解析器把 &amp;#34; 解成字面量 &#34;，
+// 写入的新缓存带版本号，之后读缓存不能把它再次解成引号。
+func TestCachedEntityNotDoubleDecoded(t *testing.T) {
+	resetCache(t)
+	data, ok := StoreChapterDetail("amp-entity", `<p>&amp;#34;保持字面量&amp;#34;</p>`)
+	if !ok {
+		t.Fatal("正文应写入成功")
+	}
+	const want = "&#34;保持字面量&#34;"
+	if data.Content != want {
+		t.Fatalf("解析阶段单遍解码不符：got=%q want=%q", data.Content, want)
+	}
+	cacheMu.Lock()
+	cache = newCacheState()
+	cacheMu.Unlock()
+	got, ok := readCached("amp-entity")
+	if !ok || got.Content != want {
+		t.Fatalf("读缓存不应二次解码：ok=%v got=%q want=%q", ok, got.Content, want)
 	}
 }

@@ -25,6 +25,11 @@ const (
 	MEM_SIZE = 50
 	// DISK_SIZE 磁盘上最多留多少章，超出删最旧的
 	DISK_SIZE = 2000
+
+	// chapterCacheVersion 磁盘缓存格式版本。
+	// 0（缺字段的老缓存）表示正文由旧解析器生成，可能残留未解码的数字/命名实体；
+	// 1 表示正文已经单遍解码过，读缓存时不再二次解码（避免 &amp;#34; 被再次展开）。
+	chapterCacheVersion = 1
 )
 
 // ChapterData 单章正文（字段名与 Rust serde 一致：paraIdx）
@@ -34,6 +39,13 @@ type ChapterData struct {
 	// Images 漫画章的图片清单；小说章为空。老缓存文件没有这个键，
 	// readCached 的必填键检查只认 content / paraIdx，所以照样能读。
 	Images []appapi.ComicImage `json:"images,omitempty"`
+}
+
+// chapterDiskFile 磁盘上的缓存形态；在 ChapterData 之外多带一个格式版本，
+// 不污染对外返回的 ChapterData 结构。
+type chapterDiskFile struct {
+	ChapterData
+	CacheVersion int `json:"cacheVersion,omitempty"`
 }
 
 // normalizeImages 就地修正一批图的地址（解 HTML 转义 + 重算原图域）。
@@ -66,14 +78,17 @@ type cacheState struct {
 	books    map[string]bookEntry
 	mem      map[string]ChapterData
 	memOrder []string
-	inflight map[string]*inflight
+	// memVersion 记录内存条目已经过的正文解码版本；未登记视为 0（老缓存）
+	memVersion map[string]int
+	inflight   map[string]*inflight
 }
 
 func newCacheState() *cacheState {
 	return &cacheState{
-		books:    map[string]bookEntry{},
-		mem:      map[string]ChapterData{},
-		inflight: map[string]*inflight{},
+		books:      map[string]bookEntry{},
+		mem:        map[string]ChapterData{},
+		memVersion: map[string]int{},
+		inflight:   map[string]*inflight{},
 	}
 }
 
@@ -241,7 +256,7 @@ func chapterFileExists(id, bookID string) bool {
 }
 
 // remember 内存 LRU：刷新使用顺序，超 MEM_SIZE 淘汰最旧（对应 chapters.rs remember）
-func remember(c *cacheState, id string, data ChapterData) {
+func remember(c *cacheState, id string, data ChapterData, version int) {
 	for i, k := range c.memOrder {
 		if k == id {
 			c.memOrder = append(c.memOrder[:i], c.memOrder[i+1:]...)
@@ -250,22 +265,51 @@ func remember(c *cacheState, id string, data ChapterData) {
 	}
 	c.memOrder = append(c.memOrder, id)
 	c.mem[id] = data
+	c.memVersion[id] = version
 	for len(c.memOrder) > MEM_SIZE {
 		old := c.memOrder[0]
 		c.memOrder = c.memOrder[1:]
 		delete(c.mem, old)
+		delete(c.memVersion, old)
 	}
 }
 
-// readCached 先内存后磁盘；命中都会刷新内存 LRU（对应 chapters.rs read_cached）
+// decodeLegacyContent 对旧版缓存正文做一次单遍实体解码。
+// 返回 decoded 与是否真的发生了变化（没变化时无需回写磁盘）。
+func decodeLegacyContent(data ChapterData) (ChapterData, bool) {
+	decoded := appapi.DecodeHTMLEntities(data.Content)
+	if decoded == data.Content {
+		return data, false
+	}
+	data.Content = decoded
+	return data, true
+}
+
+// readCached 先内存后磁盘；命中都会刷新内存 LRU（对应 chapters.rs read_cached）。
+// 老缓存里的正文可能仍带着旧版 cleanFragment 没解的数字/命名实体（如 &#34;），
+// 读到时按单遍解码就地修正并回写磁盘，覆盖内存/磁盘/CachedData 所有命中路径。
 func readCached(id string) (ChapterData, bool) {
 	var hit ChapterData
+	var hitVersion int
 	ok := false
 	withCache(func(c *cacheState) {
 		hit, ok = c.mem[id]
+		hitVersion = c.memVersion[id]
 	})
 	if ok {
-		withCache(func(c *cacheState) { remember(c, id, hit) })
+		needWrite := false
+		withCache(func(c *cacheState) {
+			if hitVersion < chapterCacheVersion {
+				var changed bool
+				hit, changed = decodeLegacyContent(hit)
+				needWrite = changed
+				hitVersion = chapterCacheVersion
+			}
+			remember(c, id, hit, hitVersion)
+		})
+		if needWrite {
+			writeCached(id, &hit)
+		}
 		return hit, true
 	}
 	var data ChapterData
@@ -289,10 +333,24 @@ func readCached(id string) (ChapterData, bool) {
 		if err := json.Unmarshal(text, &data); err != nil {
 			continue
 		}
+		version := 0
+		if v, has := raw["cacheVersion"]; has {
+			_ = json.Unmarshal(v, &version)
+		}
+		needWrite := false
+		if version < chapterCacheVersion {
+			var changed bool
+			data, changed = decodeLegacyContent(data)
+			needWrite = changed
+			version = chapterCacheVersion
+		}
 		// 老缓存里的图片地址是 HTML 原文（&amp; 未解），直接拿去请求 CDN 一定 403。
 		// 读的时候就地修正，不用逼用户重下一遍章节。
 		normalizeImages(data.Images)
-		withCache(func(c *cacheState) { remember(c, id, data) })
+		withCache(func(c *cacheState) { remember(c, id, data, version) })
+		if needWrite {
+			writeCached(id, &data)
+		}
 		return data, true
 	}
 	return ChapterData{}, false
@@ -300,7 +358,7 @@ func readCached(id string) (ChapterData, bool) {
 
 // writeCached 写内存与磁盘（对应 chapters.rs write_cached）
 func writeCached(id string, data *ChapterData, explicitBookID ...string) {
-	withCache(func(c *cacheState) { remember(c, id, *data) })
+	withCache(func(c *cacheState) { remember(c, id, *data, chapterCacheVersion) })
 	bookID := ""
 	if len(explicitBookID) > 0 {
 		bookID = explicitBookID[0]
@@ -314,7 +372,7 @@ func writeCached(id string, data *ChapterData, explicitBookID ...string) {
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err == nil {
-		if text, err := json.Marshal(data); err == nil {
+		if text, err := json.Marshal(chapterDiskFile{ChapterData: *data, CacheVersion: chapterCacheVersion}); err == nil {
 			if err := os.WriteFile(path, text, 0o644); err != nil {
 				fmt.Fprintf(os.Stderr, "正文缓存写盘失败: %v\n", err)
 				return
