@@ -3,7 +3,7 @@
 > 状态：审阅稿（待三 bot 审核与正式发布）
 > 更新日期：2026-12-26
 > 目标版本：`v2.0.6`
-> 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），本次与前端 `main` 上的文案保持一致
+> 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），本次两仓 `release/v2.0.6` 分支文案逐字节一致，合并后生效
 
 ## 1. 基线与范围
 
@@ -33,23 +33,24 @@
 - 显式清晰度请求失败时不再静默降级到官网公开 360P 回退直链；`dramaPlayableVariantWithPref` 与下载取源对显式档位做严格校验，空档位直连不得回填为任务清晰度。
 - 成品落盘/缓存命中增加纯 Go MP4 探测校验：按请求档位检查实际视频高度和编码，脏文件隔离为 `*.invalid-<ts>.mp4` 后重取；修复 `ProbeVideoCodec` 把带音轨 H.264 误判为 `mp4a`、`X-Drama-Codec` 报错的问题。
 - 缓存查询/播放/下载上传统一校验并隔离脏缓存；合法 1080p HEVC/VVC 与 540p 576 高度源不误伤。
-- 源获取增加临时错误重试：最多 6 次指数退避（含抖动，遵守 `Retry-After`），并发取源限流；按错误类型区分临时/永久，200 但非有效 MP4 内容不重试。
+- 源获取增加临时错误重试：最多尝试 6 次（首次 + 最多 5 次重试）指数退避（含抖动，遵守 `Retry-After`），并发取源限流；按错误类型区分临时/永久，200 但非有效 MP4 内容不重试。
 - 下载全剧时间轴修复：跨集接缝时长按视频解码结束点（CTS/elst）计算，避免跨集解码缺口；离线全剧提供时长与 RPC 并优先复用已下载成品；跨集复用兼容 fMP4 init 配置。
 
 ## 3. 接口与兼容性
 
-- 沿用已有 `dramaSeasons`，本版无新增或变更协议；`dramaDownload`/`dramaStream` 等校验更严格，前端与后端需配套升级。
-- 建议服务端与页面一起升级到 `2.0.6`；旧服务端配新页面仍可分集播放，但新设置/预载/1080P 校验等能力无法完整生效。
-- 无新增外部运行时依赖、不引入 ffmpeg；WASM 内存上限调整并保留 2 GiB 上限。
+- 新增 WebSocket `offlineDramaPlay`（离线全剧时长/RPC，前端 `api.offlineDramaPlay` 调用）；沿用已有 `dramaSeasons`；`dramaDownload`/`dramaStream` 等校验更严格，前端与后端需配套升级。
+- 建议服务端与页面一起升级到 `2.0.6`；旧服务端（2.0.5）配新页面时普通在线分集/全剧仍可播放，但离线模式的全剧播放会失败（旧服务端无 `offlineDramaPlay`），需要升级服务端。
+- 无新增外部运行时依赖、不引入 ffmpeg；WASM 内存上限由 1 GiB 提升到 2 GiB。
 
 ## 4. 验证记录
 
 - 前端：`npm test` 282/282 通过、`npm run typecheck` 通过、`npm run build:web` 通过。
 - 网关：`go test -count=1 ./internal/dramavid ./internal/webapi ./internal/service ./cmd/fanqie-server` 通过，`go vet ./internal/... ./cmd/fanqie-server/...` 通过；`CGO_ENABLED=1 CC=gcc go test -count=1 ./cmd/fanqie-app` 通过。
-- 本地构建：依次构建并启动 `2.0.5-local-232` 至 `local-237`（healthz 校验版本），其中 local-235 用于预载/重渲染修复实测，local-237 为最终 PR #16 head 内容。
-- 自动化与真机测量：无头 Edge 切集两连切 45ms/8ms，注入首次预热失败后 2s 重试 47ms，均无加载遮罩/spinner 且切换时零新请求；基线遮罩 552ms 出现、2151ms 消失。主人确认 local-235 的鼠标进出/连续切集/播中卡顿修复；后续 local-236/237 待主人最终验收。
+- 本地构建：依次构建并启动 `2.0.5-local-232` 至 `local-237`（healthz 校验版本），其中 local-235 用于预载/重渲染修复实测，local-237 为最终 PR #16 head 内容（owner 尚未单独确认 local-236/237 真机结果）。
+- 自动化与真机测量：无头 Edge 切集两连切 45ms/8ms，注入首次预热失败后 2s 重试 47ms，均无加载遮罩/spinner 且切换时零新请求；基线遮罩 552ms 出现、2151ms 消失。主人确认 local-235 的鼠标进出/连续切集/播中卡顿修复；后续 947ebf5/20aeb34 的预建接管与徽标由 headless 与自动化测试验证。
 - 三 bot 审核：待安全检查、PR 评审、发行说明在发布 PR 下贴评论。
-- 已知风险：预热未完成就快速切集会走普通加载；预建 MSE 会话在接管后仍保持半核直到结束；`tests/dramaControllerPrewarm.test.mjs` 直接 import `esbuild` 但未写入 `package.json`（非阻断 P2）。
+- 已知风险：预热未完成就快速切集会走普通加载；预建 MSE 会话在接管后仍保持半核直到本次转码结束（已在对外注意事项说明）；`tests/dramaControllerPrewarm.test.mjs` 直接 import `esbuild` 但未写入 `package.json`；“已预载”徽标悬停 title 若指向相邻集文案有偏差（aria-label 正确）留待下版。
+- 稳定性补充：源获取重试为总共最多尝试 6 次（首次 + 最多 5 次重试）。
 
 ## 5. 回滚
 
