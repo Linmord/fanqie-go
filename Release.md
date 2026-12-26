@@ -1,3 +1,49 @@
+# 番茄桌面 2.0.7 发布说明与审阅稿
+
+> 状态：`v2.0.7` 补丁正式版（发布后归档实测信息）
+> 更新日期：2026-12-27
+> 目标版本：`v2.0.7`
+> 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），两仓文案逐字节一致
+
+## 1. 基线与范围
+
+| 仓库 | 基线 | 本版范围 |
+| --- | --- | --- |
+| `Linmord/fanqie-desktop-enhanced`（前端 / 公开仓库） | `v2.0.6` 发布基线 `27630fd`（version.json 同步 `25ca2b4`） | 无业务代码变更；升级版本号到 `2.0.7`，更新 `package.json`、`package-lock.json`、`version.json`、`.github/release-notes.md` 与 README 最新版链接（包含此前未发布的 README 正文/段评配图提交 `15d923a`） |
+| `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.6` 发布 tag `4a9e65e` | 正文数字 HTML 实体解码 `cfd14ab` 已含在 v2.0.6；本版新增 `11cabd1`（读旧缓存时就地单遍解码残留实体并回写、`cacheVersion` 版本标记，`internal/chapters/chapters.go` + `internal/appapi/xhtml.go` + 单测），更新发布说明并打 `v2.0.7` tag |
+
+本版为阅读器正文修复补丁：修复数字 HTML 实体（`&#34;`、`&#x22;` 等）显示为乱码的问题，并让升级前已落盘的旧章节缓存自动修正，无需手动清缓存。
+
+## 2. 核心变更
+
+- `internal/appapi/xhtml.go`：导出 `DecodeHTMLEntities`（原本单遍解码逻辑不变），`cleanFragment` 继续复用；`&amp;#34;` 不会被二次解码。
+- `internal/chapters/chapters.go`：`readCached` 命中内存/磁盘旧缓存时对 `content` 做单遍实体解码并回写磁盘，`ChapterData` 增加 `cacheVersion` 字段（新缓存跳过重复解码）；离线 `CachedData` 兜底路径同样生效；无实体残留的正常缓存命中行为不变，不做全量扫描。
+- 前端无改动；旧版已落盘缓存由网关在首次打开章节时自动修正。
+
+## 3. 接口与兼容性
+
+- 无接口/数据格式破坏性变更；`ChapterData` 仅新增可选 `cacheVersion` 字段，旧版本读到该字段会被忽略。
+- 建议网关与前端一起升级到 `2.0.7`；`v2.0.6` 的网关不含缓存修正，旧缓存章节仍会显示 `&#34;`。
+- 不引入新依赖，不涉及 ffmpeg。
+
+## 4. 验证记录
+
+- 网关：`go test -count=1 ./internal/chapters ./internal/appapi ./cmd/fanqie-server` 全部通过（chapters 2.141s / appapi 0.383s / fanqie-server 2.104s）。
+- 单测：新增 4 个 chapters 单测，覆盖旧磁盘/内存缓存 `&#34;`、`&#x22;`、正常缓存不重写、`GetChapter` 直接命中及 `&amp;#34;` 不二次解码。
+- 本地隔离验证（`2.0.6-local-239`，healthz version 正确）：用旧缓存原件副本走 WS `chapterContent force:false`，第 2 章 2856 字 / 98 处 `&#34;` → 2464 字 / 0 残留 / 98 个直引号；第 1 章 2334 字 / 38 处 → 2182 字 / 0 残留 / 38 个直引号；回写文件含 `cacheVersion`。
+- 公开 CI：fanqie-go `11cabd1` push CI run 52022867441 全绿（gofmt、go vet、go test、构建服务端）。
+- 构建：`CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.serverVersion=2.0.6-local-239"` → server 20,881,408 B；`CGO_ENABLED=1 CC=gcc go build -trimpath -ldflags "-H windowsgui -s -w"` → desktop 29,089,280 B。
+
+## 5. 回滚
+
+- 无不可逆数据格式变更；可直接回退到 `v2.0.6` 产物。已带 `cacheVersion` 的缓存对旧版本仍可读取（多一个未知字段）。
+
+## 6. 实际发布信息
+
+- 发布后补充：双仓 Release URL、11 资产与 SHA256SUMS 校验、run 号、version.json 同步提交、tag 指向。
+
+---
+
 # 番茄桌面 2.0.6 发布说明与审阅稿
 
 > 状态：`v2.0.6` 已正式发布，发布记录与验收结果已归档
