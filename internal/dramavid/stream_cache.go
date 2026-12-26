@@ -567,8 +567,7 @@ func (c *StreamCache) finalizeKey(mapKey string, st *streamKeyState) {
 		fail(errors.New("转正前分片完整性或代数校验失败"))
 		return
 	}
-	_ = os.Remove(finalPath)
-	if err := os.Rename(tmpName, finalPath); err != nil {
+	if err := FinalizeArtifact(tmpName, finalPath, ArtifactQualityLabel(finalPath)); err != nil {
 		fail(err)
 		return
 	}

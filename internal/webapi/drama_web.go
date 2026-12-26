@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,11 +17,13 @@ import (
 // 不依赖 App 签名、设备注册和 CENC 解密，2026-12 实测 0.2–0.6s 返回、支持 Range。
 // 限制：游客只放开前几集，其余集数返回 HTTP 403 {"error":"public_fallback_unavailable"}。
 const (
-	hgWebPlayURL = "https://hongguoduanju.com/api/video/protected/fallback-play-info"
 	hgWebOrigin  = "https://hongguoduanju.com"
 	hgWebReferer = "https://hongguoduanju.com/"
 	hgWebUA      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
 )
+
+// 变量而不是常量：单测用 httptest 替换成假官网接口。
+var hgWebPlayURL = "https://hongguoduanju.com/api/video/protected/fallback-play-info"
 
 // webDramaUnavailable 表示官网公开回退明确拒绝这一集（不在游客可播范围）。
 type webDramaUnavailable struct {
@@ -30,9 +33,9 @@ type webDramaUnavailable struct {
 
 func (e webDramaUnavailable) Error() string {
 	if e.reason != "" {
-		return fmt.Sprintf("官网公开片源不可用（HTTP %d %s）", e.status, e.reason)
+		return fmt.Sprintf("官网公开片源未开放这一集（HTTP %d %s）", e.status, e.reason)
 	}
-	return fmt.Sprintf("官网公开片源不可用（HTTP %d）", e.status)
+	return fmt.Sprintf("官网公开片源未开放这一集（HTTP %d）", e.status)
 }
 
 func isWebDramaUnavailable(err error) bool {
@@ -45,6 +48,15 @@ func IsWebDramaUnavailable(err error) bool { return isWebDramaUnavailable(err) }
 
 // fetchDramaWebURL 调官网网页播放器的公开回退接口取当前集的明文播放地址。
 func fetchDramaWebURL(videoID string) (dramaURL, error) {
+	return fetchDramaWebURLContext(context.Background(), videoID)
+}
+
+func fetchDramaWebURLContext(ctx context.Context, videoID string) (dramaURL, error) {
+	release, err := dramaFetchGate.acquire(ctx)
+	if err != nil {
+		return dramaURL{}, classifyDramaTransportError("官网取址", err)
+	}
+	defer release()
 	payload, _ := json.Marshal(map[string]string{"item_id": videoID})
 	res, err := fcutil.Get(hgWebPlayURL).
 		Header("Accept", "application/json, text/plain, */*").
@@ -56,14 +68,14 @@ func fetchDramaWebURL(videoID string) (dramaURL, error) {
 		Post(payload).
 		Send()
 	if err != nil {
-		return dramaURL{}, fmt.Errorf("官网取址请求失败: %w", err)
+		return dramaURL{}, classifyDramaTransportError("官网取址请求", err)
 	}
 	if res.Status != 200 {
 		reason := ""
 		if v, derr := decodeStrict(res.Body); derr == nil {
 			reason = fcutil.StrOf(at(v, "error"))
 		}
-		return dramaURL{}, webDramaUnavailable{status: res.Status, reason: reason}
+		return dramaURL{}, classifyDramaStatusError("官网公开取址", res.Status, reason, parseRetryAfterHeader(res.Header))
 	}
 	return parseDramaWebPlay(res.Body)
 }
@@ -72,16 +84,17 @@ func fetchDramaWebURL(videoID string) (dramaURL, error) {
 func parseDramaWebPlay(body []byte) (dramaURL, error) {
 	v, err := decodeStrict(body)
 	if err != nil {
-		return dramaURL{}, fmt.Errorf("官网取址响应解析失败: %w", err)
+		return dramaURL{}, transientDramaError(fmt.Sprintf("官网取址响应解析失败: %v", err), err)
 	}
 	if base := at(v, "base_resp"); base != nil {
 		if code := fcutil.Num(at(base, "StatusCode")); code != 0 {
-			return dramaURL{}, fmt.Errorf("官网取址失败: code=%d %s", int(code), fcutil.StrOf(at(base, "StatusMessage")))
+			msg := fmt.Sprintf("官网取址失败: code=%d %s", int(code), fcutil.StrOf(at(base, "StatusMessage")))
+			return dramaURL{}, classifyDramaMessageError(msg, nil)
 		}
 	}
 	raw := cleanWebMediaURL(fcutil.StrOf(at(v, "main_url")))
 	if !validWebMediaURL(raw) {
-		return dramaURL{}, errors.New("官网取址没有返回可播放地址")
+		return dramaURL{}, permanentDramaError("官网取址没有返回可播放地址", nil)
 	}
 	out := dramaURL{
 		url:      raw,
@@ -175,6 +188,10 @@ func applyWebVidMapping(vids []string, episodes []any) {
 }
 
 func fetchDramaWebVidList(seriesID string) ([]string, error) {
+	return fetchDramaWebVidListContext(context.Background(), seriesID)
+}
+
+func fetchDramaWebVidListContext(ctx context.Context, seriesID string) ([]string, error) {
 	webVidMu.Lock()
 	if e, ok := webVidLists[seriesID]; ok && time.Since(e.at) < webVidCacheTTL {
 		webVidMu.Unlock()
@@ -182,6 +199,11 @@ func fetchDramaWebVidList(seriesID string) ([]string, error) {
 	}
 	webVidMu.Unlock()
 
+	release, err := dramaFetchGate.acquire(ctx)
+	if err != nil {
+		return nil, classifyDramaTransportError("官网详情页请求", err)
+	}
+	defer release()
 	pageURL := hgWebOrigin + "/detail?series_id=" + neturl.QueryEscape(seriesID)
 	res, err := fcutil.Get(pageURL).
 		Header("Accept", "text/html,application/xhtml+xml").
@@ -191,14 +213,14 @@ func fetchDramaWebVidList(seriesID string) ([]string, error) {
 		Compress().
 		Send()
 	if err != nil {
-		return nil, fmt.Errorf("官网详情页请求失败: %w", err)
+		return nil, classifyDramaTransportError("官网详情页请求", err)
 	}
 	if res.Status != 200 {
-		return nil, fmt.Errorf("官网详情页返回 HTTP %d", res.Status)
+		return nil, classifyDramaStatusError("官网详情页", res.Status, "", parseRetryAfterHeader(res.Header))
 	}
 	vids := extractWebVidList(res.Text())
 	if len(vids) == 0 {
-		return nil, errors.New("官网详情页没有分集列表")
+		return nil, permanentDramaError("官网详情页没有分集列表", nil)
 	}
 	webVidMu.Lock()
 	webVidLists[seriesID] = webVidListEntry{vids: vids, at: time.Now()}

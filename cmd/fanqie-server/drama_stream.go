@@ -99,8 +99,16 @@ func (g *gateway) handleDramaStreamMode(rawOnly bool) http.HandlerFunc {
 			}
 			if serr != nil {
 				log.Printf("短剧 %s 取片源失败: %s", id, redactDramaErr(serr))
+				if webapi.IsTransientDramaError(serr) {
+					http.Error(w, "这一集暂时取不到片源（片方接口限流或网络超时），请稍后重试", http.StatusBadGateway)
+					return
+				}
 				if webapi.IsWebDramaUnavailable(serr) {
 					http.Error(w, "这一集暂不可播：官网公开片源没有开放这一集", http.StatusBadGateway)
+					return
+				}
+				if webapi.IsPermanentDramaError(serr) && strings.Contains(serr.Error(), "不提供指定清晰度") {
+					http.Error(w, serr.Error(), http.StatusBadGateway)
 					return
 				}
 				http.Error(w, "这一集暂时取不到片源，请稍后重试", http.StatusBadGateway)
@@ -191,10 +199,13 @@ func (g *gateway) handleDramaCacheUpload() http.HandlerFunc {
 			http.Error(w, "cache close error", http.StatusInternalServerError)
 			return
 		}
-		_ = os.Remove(target)
-		if err := os.Rename(tmpName, target); err != nil {
+		label := quality
+		if label == "" {
+			label = dramavid.ArtifactQualityLabel(target)
+		}
+		if err := dramavid.FinalizeArtifact(tmpName, target, label); err != nil {
 			_ = os.Remove(tmpName)
-			http.Error(w, "cache save error", http.StatusInternalServerError)
+			http.Error(w, "invalid mp4 upload: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		dramavid.InvalidateDirCache(fcutil.Paths().Drama)

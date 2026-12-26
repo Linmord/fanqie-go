@@ -36,6 +36,8 @@ type Source struct {
 	Codec    string
 	Duration float64
 	Direct   bool
+	// Quality 是请求/片源对应的显式清晰度标签（如 1080p）。留空时从 VideoID 后缀推断。
+	Quality string
 }
 
 // ProgressFunc receives a coarse stage and an overall percentage.
@@ -183,7 +185,7 @@ func buildVideoDirIndex(dir string) map[string]string {
 			return nil
 		}
 		base := strings.TrimSuffix(entry.Name(), ".mp4")
-		if !safeVideoID(base) || strings.HasSuffix(base, ".part") {
+		if !safeVideoID(base) || strings.HasSuffix(base, ".part") || strings.Contains(base, ".invalid-") {
 			return nil
 		}
 		rel, err := filepath.Rel(dir, path)
@@ -301,7 +303,7 @@ func localPathVariantMatch(dir, videoID, suffix string) (string, bool) {
 		if usable(path, st) {
 			return path, true
 		}
-		os.Remove(path)
+		_, _ = QuarantineArtifact(path)
 		invalidateDirIndex(dir)
 	}
 	return "", false
@@ -323,8 +325,8 @@ func CachedPath(dir, videoID string) (string, bool) {
 		return "", false
 	}
 	if !usable(p, st) {
-		// 坏成品直接删掉，下次按新片源重转，不要一直发黑屏
-		os.Remove(p)
+		// 坏成品/清晰度不符的脏缓存改名隔离，下次按新片源重转，不要一直发黑屏
+		_, _ = QuarantineArtifact(p)
 		invalidateDirIndex(dir)
 		return "", false
 	}
@@ -343,16 +345,17 @@ func LocalPath(dir, videoID string) (string, bool) {
 		return "", false
 	}
 	if !usable(p, st) {
-		os.Remove(p)
+		_, _ = QuarantineArtifact(p)
 		invalidateDirIndex(dir)
 		return "", false
 	}
 	return p, true
 }
 
-// usable 用纯 Go 检查 MP4 顶层结构，确认成品仍可交给浏览器播放。
+// usable 用纯 Go 检查 MP4 顶层结构与文件名里的显式清晰度标签，
+// 确认成品仍可交给浏览器播放且没有用低清片源冒充高档次。
 func usable(path string, _ os.FileInfo) bool {
-	return validMP4File(path)
+	return ValidateArtifactPath(path) == nil
 }
 
 // job 是一次正在进行的解密/标准化，同一集并发进来只做一份。
@@ -404,6 +407,16 @@ func Prepare(dir string, src Source, logf func(string, ...any)) (string, error) 
 
 // PrepareWithProgress is Prepare with download/transcode progress reporting.
 func PrepareWithProgress(dir string, src Source, logf func(string, ...any), progress ProgressFunc) (string, error) {
+	return prepareWithProgress(dir, src, logf, progress, false)
+}
+
+// PrepareWithProgressOnce 与 PrepareWithProgress 相同，但下载阶段只尝试一次，
+// 由上层统一做指数退避与重新取址。
+func PrepareWithProgressOnce(dir string, src Source, logf func(string, ...any), progress ProgressFunc) (string, error) {
+	return prepareWithProgress(dir, src, logf, progress, true)
+}
+
+func prepareWithProgress(dir string, src Source, logf func(string, ...any), progress ProgressFunc, once bool) (string, error) {
 	if !ValidID(src.VideoID) {
 		return "", errors.New("视频 id 不合法")
 	}
@@ -423,7 +436,7 @@ func PrepareWithProgress(dir string, src Source, logf func(string, ...any), prog
 	inflight[src.VideoID] = j
 	mu.Unlock()
 
-	j.path, j.err = buildWithProgress(dir, src, logf, progress)
+	j.path, j.err = buildWithProgressMode(dir, src, logf, progress, once)
 
 	mu.Lock()
 	delete(inflight, src.VideoID)
@@ -437,6 +450,10 @@ func build(dir string, src Source, logf func(string, ...any)) (string, error) {
 }
 
 func buildWithProgress(dir string, src Source, logf func(string, ...any), progress ProgressFunc) (string, error) {
+	return buildWithProgressMode(dir, src, logf, progress, false)
+}
+
+func buildWithProgressMode(dir string, src Source, logf func(string, ...any), progress ProgressFunc, once bool) (string, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -447,7 +464,13 @@ func buildWithProgress(dir string, src Source, logf func(string, ...any), progre
 	}
 	logf("短剧 %s：开始下载密文", src.VideoID)
 	report("downloading", 5)
-	enc, err := DownloadEncrypted(dir, src, logf, func(percent int, _, _ int64) {
+	download := DownloadEncrypted
+	if once {
+		download = func(dir string, src Source, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
+			return DownloadEncryptedRunOnce(dir, src, 0, logf, progress)
+		}
+	}
+	enc, err := download(dir, src, logf, func(percent int, _, _ int64) {
 		report("downloading", 5+percent*50/100)
 	})
 	if err != nil {
@@ -474,6 +497,16 @@ func DownloadEncrypted(dir string, src Source, logf func(string, ...any), progre
 // DownloadEncryptedRun 与 DownloadEncrypted 相同，但把这次下载的临时密文
 // 按 run 编号隔离，供可取消/可立即重试的队列使用。
 func DownloadEncryptedRun(dir string, src Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
+	return downloadEncryptedRun(dir, src, run, logf, progress, false)
+}
+
+// DownloadEncryptedRunOnce 只下载一次，不内建重试；由上层统一做指数退避、
+// 取消检查与重新取址，避免出现 3×3 嵌套重试和过期直链被反复使用。
+func DownloadEncryptedRunOnce(dir string, src Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
+	return downloadEncryptedRun(dir, src, run, logf, progress, true)
+}
+
+func downloadEncryptedRun(dir string, src Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64), once bool) (string, error) {
 	if !ValidID(src.VideoID) {
 		return "", errors.New("视频 id 不合法")
 	}
@@ -484,7 +517,7 @@ func DownloadEncryptedRun(dir string, src Source, run uint64, logf func(string, 
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return "", err
 	}
-	if err := downloadWithProgressBytes(src.URL, enc, func(loaded, total int64) {
+	cb := func(loaded, total int64) {
 		if progress == nil {
 			return
 		}
@@ -499,7 +532,14 @@ func DownloadEncryptedRun(dir string, src Source, run uint64, logf func(string, 
 			pct = 100
 		}
 		progress(pct, loaded, total)
-	}); err != nil {
+	}
+	var err error
+	if once {
+		err = downloadWithProgressBytesOnce(src.URL, enc, cb)
+	} else {
+		err = downloadWithProgressBytes(src.URL, enc, cb)
+	}
+	if err != nil {
 		os.Remove(enc)
 		return "", err
 	}
@@ -572,7 +612,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 			os.Remove(tmp)
 			return "", fmt.Errorf("保存明文片源失败：%w", err)
 		}
-		if err := os.Rename(tmp, out); err != nil {
+		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -598,7 +638,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 				return "", fmt.Errorf("VVC 片源标准化失败：%w", nerr)
 			}
 		}
-		if err := os.Rename(tmp, out); err != nil {
+		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -625,7 +665,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 			os.Remove(tmp)
 			return "", fmt.Errorf("纯 Go 解密失败：%w", decErr)
 		}
-		if err := os.Rename(tmp, out); err != nil {
+		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -657,7 +697,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 		os.Remove(tmp)
 		return "", errors.New("VVC 片源标准化失败：未找到可改写的 bvc2/bv2C")
 	}
-	if err := os.Rename(tmp, out); err != nil {
+	if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
@@ -723,6 +763,99 @@ type retriableError struct{ err error }
 func (e retriableError) Error() string { return e.err.Error() }
 func (e retriableError) Unwrap() error { return e.err }
 
+// IsRetriableError 判断错误是否属于可重试的片源下载失败（CDN 抖动/403/429/5xx 等）。
+func IsRetriableError(err error) bool {
+	var retryable retriableError
+	return errors.As(err, &retryable)
+}
+
+func downloadWithProgressBytesOnce(url, path string, progress func(loaded, total int64)) error {
+	if strings.TrimSpace(url) == "" {
+		return errors.New("这一集没给片源地址")
+	}
+	return downloadOnceBytes(url, path, progress)
+}
+
+// downloadErrorHTTPStatus 从下载错误文案里提取 HTTP 状态码（uTLS 的
+// “源站返回 HTTP N” 与 Go 的 “下载片源失败: HTTP N” 都适用）。
+func downloadErrorHTTPStatus(msg string) (int, bool) {
+	idx := strings.Index(msg, "HTTP ")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := msg[idx+len("HTTP "):]
+	code, n := 0, 0
+	for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
+		code = code*10 + int(rest[n]-'0')
+		n++
+	}
+	if n == 0 {
+		return 0, false
+	}
+	return code, true
+}
+
+// isPermanentDownloadError 判断单路下载失败是否已经得到确定的永久结论：
+// 坏 URL/协议/重定向、非 403/429 的 4xx，以及“已拿到 200 但内容不是合法 MP4”
+// （错误 Content-Type、缺 ftyp、文件过小、坏 head）。这类错误不应再退避重试。
+func isPermanentDownloadError(err error) bool {
+	if err == nil || IsRetriableError(err) {
+		return false
+	}
+	msg := err.Error()
+	for _, marker := range []string{
+		"下载地址不合法", "下载地址协议不对", "重定向地址无效", "重定向次数过多",
+		"这一集没给片源地址",
+		"下载到的不是视频（Content-Type",
+		"下载到的不是 mp4",
+		"下载到的片源只有",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	if code, ok := downloadErrorHTTPStatus(msg); ok {
+		return !(code == http.StatusForbidden || code == http.StatusTooManyRequests || code >= 500)
+	}
+	return false
+}
+
+// isTransientDownloadError 判断下载单路失败是否值得重试：只有 403/429/5xx、
+// 超时/网络传输/TLS/响应读取异常这类无法确定或瞬时的失败才重试；永久错误直接失败。
+func isTransientDownloadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if IsRetriableError(err) {
+		return true
+	}
+	if isPermanentDownloadError(err) {
+		return false
+	}
+	// 其余错误（连接/TLS/传输中断等）无法判定为永久错误，按可重试处理。
+	return true
+}
+
+// combineDownloadErrors 合并 uTLS 与 Go 两路下载失败：任意一路给出永久结论
+// （如 404/错误 Content-Type/坏 MP4）立即失败；只有两路都不永久且至少一路是
+// 瞬态/可重试时才交给上层退避重试。
+func combineDownloadErrors(utlsErr, httpErr error) error {
+	// 用 %v 拼合两路错误，避免把其中一路的 retriableError 包进永久错误里被
+	// errors.As 重新识别为可重试；是否重试由下面的分类结果决定。
+	combined := fmt.Errorf("下载片源失败（uTLS: %v；Go: %v）", utlsErr, httpErr)
+	// http:// 地址下 uTLS 分支只会报“协议不对”，这不是片源内容的永久结论，
+	// 由 HTTP 分支的结果决定；其余任意一路给出永久结论都立即失败。
+	utlsPermanent := isPermanentDownloadError(utlsErr) && !strings.Contains(utlsErr.Error(), "下载地址协议不对")
+	httpPermanent := isPermanentDownloadError(httpErr)
+	if utlsPermanent || httpPermanent {
+		return combined
+	}
+	if IsRetriableError(httpErr) || isTransientDownloadError(utlsErr) || isTransientDownloadError(httpErr) {
+		return retriableError{combined}
+	}
+	return combined
+}
+
 func downloadOnceBytes(url, path string, progress func(loaded, total int64)) error {
 	utlsErr := downloadWithUTLS(url, path, progress)
 	if utlsErr == nil {
@@ -732,12 +865,15 @@ func downloadOnceBytes(url, path string, progress func(loaded, total int64)) err
 	if httpErr == nil {
 		return nil
 	}
-	return retriableError{fmt.Errorf("下载片源失败（uTLS: %v；Go: %w）", utlsErr, httpErr)}
+	return combineDownloadErrors(utlsErr, httpErr)
 }
+
+// fetchDramaSourceToFile 便于单测注入 uTLS 下载结果（模拟 HTTPS 200 返回 HTML/坏 MP4）。
+var fetchDramaSourceToFile = audiofetch.FetchToFile
 
 func downloadWithUTLS(url, path string, progress func(loaded, total int64)) error {
 	var loaded, total int64
-	err := audiofetch.FetchToFile(url, path, func(done, total int64) {
+	err := fetchDramaSourceToFile(url, path, func(done, total int64) {
 		loaded = done
 		if progress != nil {
 			progress(done, total)
@@ -747,10 +883,10 @@ func downloadWithUTLS(url, path string, progress func(loaded, total int64)) erro
 		return err
 	}
 	if loaded < 128*1024 {
-		return retriableError{fmt.Errorf("下载到的片源只有 %d 字节，判为失败", loaded)}
+		return fmt.Errorf("下载到的片源只有 %d 字节，判为失败", loaded)
 	}
 	if err := checkMP4Head(path); err != nil {
-		return retriableError{err}
+		return err
 	}
 	if progress != nil && total <= 0 {
 		progress(loaded, loaded)
@@ -780,7 +916,8 @@ func downloadWithHTTP(url, path string, progress func(loaded, total int64)) erro
 	}
 	if ct := strings.ToLower(resp.Header.Get("Content-Type")); ct != "" &&
 		!strings.Contains(ct, "video") && !strings.Contains(ct, "octet-stream") {
-		return retriableError{fmt.Errorf("下载到的不是视频（Content-Type: %s）", ct)}
+		// 错误 Content-Type 是永久错误（如 HTML 错误页），不重试，避免白等退避。
+		return fmt.Errorf("下载到的不是视频（Content-Type: %s）", ct)
 	}
 	f, err := os.Create(path)
 	if err != nil {
@@ -806,10 +943,10 @@ func downloadWithHTTP(url, path string, progress func(loaded, total int64)) erro
 		return cerr
 	}
 	if n < 128*1024 {
-		return retriableError{fmt.Errorf("下载到的片源只有 %d 字节，判为失败", n)}
+		return fmt.Errorf("下载到的片源只有 %d 字节，判为失败", n)
 	}
 	if err := checkMP4Head(path); err != nil {
-		return retriableError{err}
+		return err
 	}
 	if progress != nil {
 		progress(n, total)

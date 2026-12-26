@@ -1315,6 +1315,186 @@ func TestBuildSegmentSparseKeyframesAdvancesWindowEnd(t *testing.T) {
 	}
 }
 
+func TestBuildSegmentCrossEpisodeAudioVideoStartAlignment(t *testing.T) {
+	makeEpisode := func(seconds int) ([]byte, *MP4Info) {
+		t.Helper()
+		videoSizes := make([]uint32, seconds)
+		videoDurations := make([]uint32, seconds)
+		videoCTS := make([]int64, seconds)
+		keys := make([]int, 0, seconds)
+		for i := 0; i < seconds; i++ {
+			videoSizes[i] = uint32(100 + i)
+			videoDurations[i] = 1000
+			keys = append(keys, i)
+		}
+		video := testTrack{
+			id: 1, handler: "vide", timescale: 1000, duration: uint32(seconds * 1000),
+			widthRaw: 640 << 16, heightRaw: 360 << 16,
+			entry:     testAvcEntry(false),
+			durations: videoDurations,
+			cts:       videoCTS,
+			keys:      keys,
+			stsc:      [][2]uint32{{1, uint32(seconds)}},
+			sizes:     videoSizes,
+			hasElst:   true, elstSegDur: uint32(seconds * 1000), elstMediaTime: 0,
+		}
+		audioSizes := make([]uint32, seconds)
+		audioDurations := make([]uint32, seconds)
+		audioCTS := make([]int64, seconds)
+		for i := 0; i < seconds; i++ {
+			audioSizes[i] = 50
+			audioDurations[i] = 1000
+		}
+		audio := testTrack{
+			id: 2, handler: "soun", timescale: 1000, duration: uint32(seconds * 1000),
+			entry:     testMp4aEntry(false),
+			durations: audioDurations,
+			cts:       audioCTS,
+			keys:      nil,
+			stsc:      [][2]uint32{{1, uint32(seconds)}},
+			sizes:     audioSizes,
+			fixedSize: 50,
+			hasElst:   true, elstSegDur: uint32(seconds * 1000), elstMediaTime: 0,
+		}
+		data := buildTestMP4([]testTrack{video, audio}, uint32(seconds*1000))
+		info, err := ParseMP4Bytes(data)
+		if err != nil {
+			t.Fatalf("ParseMP4Bytes: %v", err)
+		}
+		return data, info
+	}
+
+	ep1Data, ep1 := makeEpisode(4)
+	ep2Data, ep2 := makeEpisode(5)
+
+	// 第 1 集尾段（2~4s）。
+	tail, err := ep1.BuildSegment(context.Background(), 2, 2, 0, 1, testFileFetcher(t, ep1Data))
+	if err != nil || tail.Empty || !tail.EpisodeEnd || tail.WindowStart != 2 || tail.WindowEnd != 4 {
+		t.Fatalf("第 1 集尾段异常: err=%v seg=%+v", err, tail)
+	}
+	// 第 2 集从 0 开始，接在第 1 集结束的全局时间轴上（base=4s）。
+	first, err := ep2.BuildSegment(context.Background(), 0, 2, 4, 2, testFileFetcher(t, ep2Data))
+	if err != nil || first.Empty || first.WindowStart != 0 || first.WindowEnd != 2 || first.EpisodeEnd {
+		t.Fatalf("第 2 集首段异常: err=%v seg=%+v", err, first)
+	}
+
+	_, _, tailTrafs := parseTestFragment(t, tail.Data)
+	_, _, firstTrafs := parseTestFragment(t, first.Data)
+	startPTS := func(trafs []testTrafParsed, trackID uint32, timescale float64) (float64, float64, *testTrafParsed) {
+		for i := range trafs {
+			if trafs[i].TrackID != trackID {
+				continue
+			}
+			tr := &trafs[i]
+			if len(tr.Samples) == 0 {
+				t.Fatalf("track %d 没有样本", trackID)
+			}
+			return float64(tr.TFDT)/timescale + float64(tr.Samples[0].CTS)/timescale, float64(tr.TFDT) / timescale, tr
+		}
+		t.Fatalf("未找到 track %d 的 traf", trackID)
+		return 0, 0, nil
+	}
+
+	// 相邻分段/跨集边界：第 1 集视频尾段与第 2 集首段都从各自全局时间轴起点呈现；
+	// 第 2 集首样本必须是关键帧，音视频起点均对齐 base=4s 且时间差在 1 帧内。
+	tailVideoPTS, _, _ := startPTS(tailTrafs, 1, 1000)
+	if math.Abs(tailVideoPTS-2) > 0.002 {
+		t.Fatalf("第 1 集尾段视频首帧 PTS=%v，想要 2s", tailVideoPTS)
+	}
+	firstVideoPTS, firstVideoTFDT, firstVideoTraf := startPTS(firstTrafs, 1, 1000)
+	firstAudioPTS, firstAudioTFDT, _ := startPTS(firstTrafs, 2, 1000)
+	if math.Abs(firstVideoPTS-4) > 0.002 || math.Abs(firstAudioPTS-4) > 0.002 {
+		t.Fatalf("第 2 集首段音视频起点未对齐 base=4s：video=%v audio=%v", firstVideoPTS, firstAudioPTS)
+	}
+	if math.Abs(firstVideoTFDT-4) > 0.0005 || math.Abs(firstAudioTFDT-4) > 0.0005 {
+		t.Fatalf("第 2 集首段 tfdt 未接上全局时间轴：video=%v audio=%v，想要 4s", firstVideoTFDT, firstAudioTFDT)
+	}
+	if math.Abs(firstVideoPTS-firstAudioPTS) > 0.034 {
+		t.Fatalf("第 2 集首帧音视频起点差 %v，超过 1 帧", math.Abs(firstVideoPTS-firstAudioPTS))
+	}
+	if !ep2.Video.Samples[first.VideoStartIndex].IsKey || firstVideoTraf == nil || len(firstVideoTraf.Samples) == 0 {
+		t.Fatalf("第 2 集首视频样本不是关键帧（VideoStartIndex=%d）", first.VideoStartIndex)
+	}
+}
+
+func TestVideoSeamDurationAlignsCrossEpisodeVideoDecode(t *testing.T) {
+	makeEpisode := func(audioTailMillis uint32) ([]byte, *MP4Info) {
+		t.Helper()
+		videoSizes := []uint32{100, 101, 102, 103}
+		videoDurations := []uint32{1000, 1000, 1000, 1000}
+		video := testTrack{
+			id: 1, handler: "vide", timescale: 1000, duration: 4000,
+			widthRaw: 640 << 16, heightRaw: 360 << 16,
+			entry: testAvcEntry(false), durations: videoDurations,
+			cts: make([]int64, 4), keys: []int{0, 1, 2, 3},
+			stsc: [][2]uint32{{1, 4}}, sizes: videoSizes,
+			hasElst: true, elstSegDur: 4000,
+		}
+		audioSizes := []uint32{50, 50, 50, 50}
+		audioDurations := []uint32{1000, 1000, 1000, 1000 + audioTailMillis}
+		audio := testTrack{
+			id: 2, handler: "soun", timescale: 1000, duration: 4000 + audioTailMillis,
+			entry: testMp4aEntry(false), durations: audioDurations,
+			cts: make([]int64, 4), stsc: [][2]uint32{{1, 4}}, sizes: audioSizes, fixedSize: 50,
+			hasElst: true, elstSegDur: 4000 + audioTailMillis,
+		}
+		data := buildTestMP4([]testTrack{video, audio}, 4000+audioTailMillis)
+		info, err := ParseMP4Bytes(data)
+		if err != nil {
+			t.Fatalf("ParseMP4Bytes: %v", err)
+		}
+		return data, info
+	}
+
+	// 音频轨/MVHD 比视频解码结束晚 250ms，模拟真实分集（AAC priming/尾部音频）。
+	ep1Data, ep1 := makeEpisode(250)
+	ep2Data, ep2 := makeEpisode(0)
+	if math.Abs(ep1.Duration-4.25) > 1e-6 {
+		t.Fatalf("ep1.Duration=%v，想要 4.25", ep1.Duration)
+	}
+	seam := ep1.VideoSeamDuration()
+	if math.Abs(seam-4.0) > 1e-6 {
+		t.Fatalf("VideoSeamDuration=%v，想要 4.0（视频解码结束点）", seam)
+	}
+	tail, err := ep1.BuildSegment(context.Background(), 2, 2, 0, 1, testFileFetcher(t, ep1Data))
+	if err != nil || tail.Empty {
+		t.Fatalf("ep1 tail: err=%v seg=%+v", err, tail)
+	}
+	// 下一集按视频解码结束点 seam 作为 base，与按音频时长 4.25 相比应使 tfdt 连续。
+	first, err := ep2.BuildSegment(context.Background(), 0, 2, seam, 2, testFileFetcher(t, ep2Data))
+	if err != nil || first.Empty {
+		t.Fatalf("ep2 first: err=%v seg=%+v", err, first)
+	}
+	_, _, tailTrafs := parseTestFragment(t, tail.Data)
+	_, _, firstTrafs := parseTestFragment(t, first.Data)
+	var tailVideoEnd uint64
+	for _, tr := range tailTrafs {
+		if tr.TrackID != 1 {
+			continue
+		}
+		tailVideoEnd = tr.TFDT
+		for _, s := range tr.Samples {
+			tailVideoEnd += uint64(s.Duration)
+		}
+	}
+	var firstVideo *testTrafParsed
+	for i := range firstTrafs {
+		if firstTrafs[i].TrackID == 1 {
+			firstVideo = &firstTrafs[i]
+			break
+		}
+	}
+	if firstVideo == nil || len(firstVideo.Samples) == 0 {
+		t.Fatalf("ep2 首段缺少视频 traf")
+	}
+	if tailVideoEnd != 4000 || firstVideo.TFDT != tailVideoEnd {
+		t.Fatalf("跨集视频解码时间戳不连续：ep1末=%d ep2首=%d", tailVideoEnd, firstVideo.TFDT)
+	}
+	if !ep2.Video.Samples[first.VideoStartIndex].IsKey {
+		t.Fatalf("ep2 首视频样本不是关键帧")
+	}
+}
+
 func rangeInts(from, to int) []int {
 	out := make([]int, 0, to-from)
 	for i := from; i < to; i++ {
@@ -1364,5 +1544,33 @@ func TestParseMP4MoovRejectsHugeCounts(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("%s 恶意 count 导致解析卡死", kind)
 		}
+	}
+}
+
+func TestVideoSeamDurationUsesPresentationTimeWithCTTSAndElst(t *testing.T) {
+	video := testTrack{
+		id: 1, handler: "vide", timescale: 1000, duration: 4000,
+		widthRaw: 640 << 16, heightRaw: 360 << 16,
+		entry: testAvcEntry(false), durations: []uint32{1000, 1000, 1000, 1000},
+		cts: []int64{2000, 0, 1000, 500}, keys: []int{0, 1, 2, 3},
+		stsc: [][2]uint32{{1, 4}}, sizes: []uint32{100, 101, 102, 103},
+		hasElst: true, elstSegDur: 3500, elstMediaTime: 1000,
+	}
+	data := buildTestMP4([]testTrack{video}, 4000)
+	info, err := ParseMP4Bytes(data)
+	if err != nil {
+		t.Fatalf("ParseMP4Bytes: %v", err)
+	}
+	if info.Video == nil || info.Video.EditMediaTime != 1000 {
+		t.Fatalf("EditMediaTime = %+v，想要 1000", info.Video)
+	}
+	if got := info.Video.Samples[0].CTS; got != 2000 {
+		t.Fatalf("首样本 CTS = %d，想要 2000", got)
+	}
+	// max(DTS + CTS + Duration - EditMediaTime) / Timescale
+	// = max(2000, 1000, 3000, 3500) / 1000 = 3.5s（旧 DTS+Duration 口径会算成 4.0s）。
+	seam := info.VideoSeamDuration()
+	if math.Abs(seam-3.5) > 1e-6 {
+		t.Fatalf("VideoSeamDuration = %v，想要 3.5（按 presentation 结束点）", seam)
 	}
 }

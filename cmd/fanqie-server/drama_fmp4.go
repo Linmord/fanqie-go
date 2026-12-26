@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"fanqie-go/internal/dramavid"
+	"fanqie-go/internal/fcutil"
 	"fanqie-go/internal/webapi"
 )
 
@@ -94,7 +95,12 @@ func (g *gateway) dramaRemuxCachedPath(videoID, quality string, hevcNative bool)
 	if g.svc == nil {
 		return "", false
 	}
-	return g.svc.CachedDramaVideoQualityWithPref(videoID, quality, hevcNative)
+	if path, ok := g.svc.CachedDramaVideoQualityWithPref(videoID, quality, hevcNative); ok {
+		return path, true
+	}
+	// 离线下载若产出的是 H.264 成品（旧版本/特定档位），同样可直接用于全剧 remux，
+	// 避免断网时因为没有同名原始缓存又去请求远端片源。
+	return webapi.CachedDramaH264PathWithPref(fcutil.Paths().Drama, videoID, quality, hevcNative)
 }
 
 func (g *gateway) dramaRemuxResolveSource(videoID, quality string, hevcNative bool) (webapi.DramaSource, error) {
@@ -321,6 +327,8 @@ func writeDramaRemuxHeaders(w http.ResponseWriter, info *dramavid.MP4Info) {
 	w.Header().Set("X-Drama-Mime", info.Mime)
 	w.Header().Set("X-Drama-Codec", dramaCodecHeader(info.Video.Codec))
 	w.Header().Set("X-Drama-Duration", strconv.FormatFloat(info.Duration, 'f', 6, 64))
+	// 跨集拼接以视频解码结束点作为下一集起点，避免视频解码时间戳缺口触发 MSE 等待关键帧。
+	w.Header().Set("X-Drama-Video-Duration", strconv.FormatFloat(info.VideoSeamDuration(), 'f', 6, 64))
 	// 窗口按 start/dur 动态切成，不能用长缓存，避免跨窗口/跨 ctx 误用。
 	w.Header().Set("Cache-Control", "no-cache")
 }

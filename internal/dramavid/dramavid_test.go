@@ -12,11 +12,7 @@ import (
 func writeMinimalMP4(t *testing.T, name string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
-	data := []byte{
-		0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0,
-		0, 0, 0, 8, 'm', 'o', 'o', 'v',
-		0, 0, 0, 8, 'm', 'd', 'a', 't',
-	}
+	data := probeVideoMP4("avc1", 640, 360)
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
 	}

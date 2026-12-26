@@ -322,6 +322,14 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			pickS(p, "quality"),
 		)
 	}
+	// offlineDramaPlay(seriesId, videoId, quality) → 只含本地已下载分集的离线全剧数据。
+	m["offlineDramaPlay"] = func(p map[string]any) (any, error) {
+		return svc.OfflineDramaPlay(
+			pickS(p, "seriesId", "series_id"),
+			pickS(p, "videoId", "video_id"),
+			pickS(p, "quality"),
+		)
+	}
 	// dramaSeasons(seriesId) → 短剧所属合集的多季列表（不依赖原著）。
 	m["dramaSeasons"] = func(p map[string]any) (any, error) {
 		return svc.DramaSeasons(pickS(p, "seriesId", "series_id"))
