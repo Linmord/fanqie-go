@@ -53,7 +53,7 @@ func TestNormalizeMessageCenter(t *testing.T) {
 	if out.FansSummary.Title != "粉丝" || out.FansSummary.Unread != 1 || out.FansSummary.Time != 1700000000 {
 		t.Fatalf("unexpected fans summary: %+v", out.FansSummary)
 	}
-	if out.GroupsSummary.Count != 2 || out.GroupsSummary.Unread != 3 || out.GroupsSummary.ConversationID != "g1" || out.GroupsSummary.Avatar != "https://a/1.png" || out.GroupsSummary.Summary != "最近消息" || out.GroupsSummary.Time != 1700000003 {
+	if out.GroupsSummary.Count != 2 || out.GroupsSummary.Unread != 3 || out.GroupsSummary.ConversationID != "g1" || out.GroupsSummary.Avatar != "https://a/1.png" || out.GroupsSummary.Summary != "最近消息" || out.GroupsSummary.Time != 1700000002 {
 		t.Fatalf("unexpected groups summary: %+v", out.GroupsSummary)
 	}
 }

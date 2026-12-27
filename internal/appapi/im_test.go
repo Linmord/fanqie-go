@@ -1,6 +1,10 @@
 package appapi
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestDecodeConversationListJSONEmpty(t *testing.T) {
 	raw := []byte(`{"cmd":2006,"sequence_id":1,"status_code":0,"error_desc":"OK","body":{"get_conversation_list_body":{"has_more":false,"next_cursor":0}}}`)
@@ -159,12 +163,57 @@ func TestParseIMEnvelopeRejectsInvalidJSONAndProtoStatus(t *testing.T) {
 }
 
 func TestIMTokenEnvOverride(t *testing.T) {
+	t.Setenv("FANQIE_CONFIG_DIR", t.TempDir())
 	t.Setenv("FANQIE_IM_TOKEN", "fixture-im-token")
 	tok, err := (&AppApi{}).imToken("fixture-cookie")
 	if err != nil {
 		t.Fatalf("imToken env override: %v", err)
 	}
 	if tok != "fixture-im-token" {
+		t.Fatalf("got token %q", tok)
+	}
+}
+
+func TestIMTokenFileFallback(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FANQIE_CONFIG_DIR", dir)
+	t.Setenv("FANQIE_IM_TOKEN", "")
+	if err := os.WriteFile(filepath.Join(dir, "im-token.txt"), []byte("  fixture-file-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := (&AppApi{}).imToken("fixture-cookie")
+	if err != nil {
+		t.Fatalf("imToken file fallback: %v", err)
+	}
+	if tok != "fixture-file-token" {
+		t.Fatalf("got token %q", tok)
+	}
+}
+
+func TestIMTokenFileIgnoredWhenEmptyOrWhitespace(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FANQIE_CONFIG_DIR", dir)
+	t.Setenv("FANQIE_IM_TOKEN", "")
+	if err := os.WriteFile(filepath.Join(dir, "im-token.txt"), []byte(" \n\t "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&AppApi{}).imToken(""); err == nil {
+		t.Fatal("expected login error for empty cookie after ignoring empty token file")
+	}
+}
+
+func TestIMTokenEnvPrecedenceOverFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FANQIE_CONFIG_DIR", dir)
+	t.Setenv("FANQIE_IM_TOKEN", "fixture-env-token")
+	if err := os.WriteFile(filepath.Join(dir, "im-token.txt"), []byte("fixture-file-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := (&AppApi{}).imToken("")
+	if err != nil {
+		t.Fatalf("imToken env precedence: %v", err)
+	}
+	if tok != "fixture-env-token" {
 		t.Fatalf("got token %q", tok)
 	}
 }

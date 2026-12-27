@@ -445,6 +445,16 @@ func (s *Service) MessageCenter(refresh bool) (any, error) {
 		return nil, fmt.Errorf("加载消息中心失败: %w", cntErr)
 	}
 	out := normalizeMessageCenter(cnt, list0, list2, imRes)
+	if out.GroupsSummary.ConversationID != "" && (out.GroupsSummary.Summary == "" || out.GroupsSummary.Time == 0) && imRes != nil && len(imRes.Groups) > 0 {
+		if summary, t, _ := s.latestMessageOfGroup(cookie, imRes.Groups[0]); summary != "" || t != 0 {
+			if out.GroupsSummary.Summary == "" {
+				out.GroupsSummary.Summary = summary
+			}
+			if out.GroupsSummary.Time == 0 {
+				out.GroupsSummary.Time = t
+			}
+		}
+	}
 	s.msgCacheMu.Lock()
 	s.msgCenterCache = &messageCenterCacheEntry{at: time.Now(), cookie: cookie, data: out}
 	s.msgCacheMu.Unlock()
@@ -521,21 +531,17 @@ func normalizeMessageCenter(cnt, list0, list2 map[string]any, imRes *appapi.IMCo
 		}
 	}
 
-	// 群聊摘要来自 IM conversation/list
+	// 群聊摘要来自 IM conversation/list（摘要/时间取第一个群，与 imGroups 一致）
 	if imRes != nil && len(imRes.Groups) > 0 {
 		sum := int64(0)
-		var latest int64
 		for _, g := range imRes.Groups {
 			sum += g.Unread
-			if g.Time > latest {
-				latest = g.Time
-			}
 		}
 		first := imRes.Groups[0]
 		out.GroupsSummary = GroupSummaryCard{
 			Title:          "群聊",
 			Summary:        first.Summary,
-			Time:           latest,
+			Time:           first.Time,
 			Unread:         sum,
 			Count:          int64(len(imRes.Groups)),
 			ConversationID: first.ID,
@@ -848,6 +854,25 @@ func zeroAsEmpty(s string) string {
 
 // ---- imGroups / imMessages ----
 
+// latestMessageOfGroup 取群最近消息作为摘要/时间/最近发言人，与 imGroups 保持一致。
+func (s *Service) latestMessageOfGroup(cookie string, g appapi.IMGroup) (summary string, t int64, sender string) {
+	if g.ID == "" {
+		return "", 0, ""
+	}
+	mr, err := s.api.IMMessages(cookie, g.ID, g.ShortID, 2, 3, 0, 5, "")
+	if err != nil || mr == nil || len(mr.Messages) == 0 {
+		return "", 0, ""
+	}
+	latest := mr.Messages[0]
+	for _, m := range mr.Messages {
+		if strings.TrimSpace(m.Text) != "" {
+			latest = m
+			break
+		}
+	}
+	return latest.Text, latest.Time, latest.SenderName
+}
+
 // IMGroups 调用 IM conversation/list 并尝试补齐群名/头像/人数。
 func (s *Service) IMGroups(cursor string, limit int, refresh bool) (any, error) {
 	if limit <= 0 {
@@ -864,17 +889,10 @@ func (s *Service) IMGroups(cursor string, limit int, refresh bool) (any, error) 
 	for i := range res.Groups {
 		g := s.enrichConversation(cookie, res.Groups[i], refresh)
 		if g.Summary == "" && g.Time == 0 && g.ID != "" {
-			if mr, merr := s.api.IMMessages(cookie, g.ID, g.ShortID, 2, 3, 0, 5, ""); merr == nil && mr != nil && len(mr.Messages) > 0 {
-				latest := mr.Messages[0]
-				for _, m := range mr.Messages {
-					if strings.TrimSpace(m.Text) != "" {
-						latest = m
-						break
-					}
-				}
-				g.Summary = latest.Text
-				g.LatestSender = latest.SenderName
-				g.Time = latest.Time
+			if summary, t, sender := s.latestMessageOfGroup(cookie, g); summary != "" || t != 0 || sender != "" {
+				g.Summary = summary
+				g.LatestSender = sender
+				g.Time = t
 			}
 		}
 		res.Groups[i] = g

@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"fanqie-go/internal/fcutil"
 )
 
 const IMHost = "https://imapi5-oth-lf.zijieapi.com"
@@ -245,11 +248,24 @@ var (
 
 const imTokenTTL = 5 * time.Minute
 
+// imTokenFromConfig 读取配置目录下的 im-token.txt（App 会话令牌）。
+// 文件不存在、读取失败或内容为空时返回空串；不记录/打印令牌内容。
+func imTokenFromConfig() string {
+	b, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "im-token.txt"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
 // imToken 获取 IM 接口所需的 X-Tt-Token。
-// 支持环境变量 FANQIE_IM_TOKEN 覆盖（便于使用 App 会话令牌做只读排障/桌面端临时兜底），
-// 否则用当前账号 Cookie 调 passport/token/beat 获取并做短缓存。
+// 优先级：环境变量 FANQIE_IM_TOKEN > 配置目录 im-token.txt >
+// 用当前账号 Cookie 调 passport/token/beat 获取并做短缓存。
 func (a *AppApi) imToken(cookie string) (string, error) {
 	if tok := strings.TrimSpace(os.Getenv("FANQIE_IM_TOKEN")); tok != "" {
+		return tok, nil
+	}
+	if tok := imTokenFromConfig(); tok != "" {
 		return tok, nil
 	}
 	cookie = strings.TrimSpace(cookie)
