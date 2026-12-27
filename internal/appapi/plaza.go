@@ -13,6 +13,59 @@ import (
 
 var errPlazaProto = errors.New("广场接口返回了 protobuf 响应")
 
+// plazaFallbackCellID 是公开广场「猜你喜欢」cell 的 ID。
+// 当 bookmall/tab/v 未下发 tab_type=33（或 tab 内无可用 cell）时，只读改用
+// bookmall/cell/change/v 拉取同一广场 cell 的首屏内容，并正常支持后续翻页。
+const plazaFallbackCellID = "7571453529408159806"
+
+func plazaTab33Usable(data map[string]any) bool {
+	if data == nil {
+		return false
+	}
+	usable := func(m map[string]any) bool {
+		if m == nil || numI64(m["tab_type"]) != 33 {
+			return false
+		}
+		switch cd := m["cell_data"].(type) {
+		case map[string]any:
+			return len(cd) > 0
+		case []any:
+			return len(cd) > 0
+		}
+		return false
+	}
+	switch tv := data["tab_item"].(type) {
+	case map[string]any:
+		return usable(tv)
+	case []any:
+		for _, it := range tv {
+			if m, ok := it.(map[string]any); ok && usable(m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *AppApi) plazaFeedWithFallback(cookie string, data map[string]any) (map[string]any, error) {
+	if plazaTab33Usable(data) {
+		return data, nil
+	}
+	change, err := a.PlazaCellChange(cookie, "", plazaFallbackCellID, "0", 0, 10)
+	if err != nil {
+		return nil, fmt.Errorf("广场无可用内容，只读兜底加载失败: %w", err)
+	}
+	if change == nil || change["cell_view"] == nil {
+		return data, nil
+	}
+	return map[string]any{
+		"cell_view":   change["cell_view"],
+		"session_id":  change["session_id"],
+		"next_offset": change["next_offset"],
+		"has_more":    change["has_more"],
+	}, nil
+}
+
 func (a *AppApi) plazaGetJSON(path string, extra [][2]string, cookie string) (map[string]any, error) {
 	rd, err := a.ready()
 	if err != nil {
@@ -106,7 +159,7 @@ func (a *AppApi) PlazaFeed(cookie string) (map[string]any, error) {
 	}
 	data, err := a.plazaGetJSON("/reading/bookapi/bookmall/tab/v", extra, cookie)
 	if err == nil {
-		return data, nil
+		return a.plazaFeedWithFallback(cookie, data)
 	}
 	if !errors.Is(err, errPlazaProto) {
 		return nil, err
@@ -124,7 +177,7 @@ func (a *AppApi) PlazaFeed(cookie string) (map[string]any, error) {
 	}
 	data, err2 := a.plazaGetJSON("/reading/bookapi/bookmall/tab/v", retry, cookie)
 	if err2 == nil {
-		return data, nil
+		return a.plazaFeedWithFallback(cookie, data)
 	}
 	if errors.Is(err2, errPlazaProto) {
 		return nil, errors.New("广场接口返回 protobuf 数据，暂时无法解析，请稍后重试")

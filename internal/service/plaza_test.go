@@ -170,7 +170,7 @@ func TestNormalizePlazaFeedNestedCells(t *testing.T) {
 	root := fixtureObj(t, `{
 		"session_id":"sess-1","next_offset":5,"has_more":true,
 		"tab_item":[{"tab_type":33,"title":"广场","cell_data":[
-			{"show_type":384,"cell_name":"猜你喜欢","cell_data":[
+			{"show_type":384,"cell_name":"猜你喜欢","cell_id":"7571453529408159806","cell_sub_id":"3","cell_data":[
 				{"show_type":385,"cell_data":[
 					{"show_type":339,
 					 "post_data":[
@@ -203,6 +203,9 @@ func TestNormalizePlazaFeedNestedCells(t *testing.T) {
 	if c0.Name != "猜你喜欢" || len(c0.Items) != 4 {
 		t.Fatalf("unexpected first cell: %+v", c0)
 	}
+	if c0.CellID != "7571453529408159806" || c0.CellSubID != "3" {
+		t.Fatalf("unexpected cell ids: %+v", c0)
+	}
 	p1 := c0.Items[0]
 	if p1.Type != "post" || p1.ID != "p1" || p1.Title != "帖子标题" || p1.Text != "帖子正文" || p1.AuthorName != "作者" || p1.AuthorAvatar != "https://a/p.png" || p1.ReplyCount != 2 || p1.DiggCount != 3 || p1.CreateTime != 1700000000 || p1.Schema != "app://p1" {
 		t.Fatalf("unexpected post item: %+v", p1)
@@ -222,6 +225,28 @@ func TestNormalizePlazaFeedNestedCells(t *testing.T) {
 	c1 := out.Cells[1]
 	if c1.Name != "活动" || len(c1.Items) != 1 || c1.Items[0].Type != "banner" || c1.Items[0].Title != "活动" || c1.Items[0].Text != "副标题" || c1.Items[0].Cover != "https://a/banner.png" || c1.Items[0].Schema != "app://act" {
 		t.Fatalf("unexpected banner cell: %+v", c1)
+	}
+}
+
+func TestNormalizePlazaFeedCellViewFallback(t *testing.T) {
+	root := fixtureObj(t, `{
+		"session_id":"sess-fb","next_offset":12,"has_more":true,
+		"cell_view":{
+			"show_type":384,"cell_name":"猜你喜欢","cell_id":"7571453529408159806",
+			"cell_data":[{"show_type":385,"cell_data":[
+				{"show_type":339,"post_data":[{"post_id":"p-fb","title":"兜底帖子"}]}
+			]}]
+		}
+	}`)
+	out := normalizePlazaFeed(root)
+	if out.SessionID != "sess-fb" || out.NextOffset != 12 || !out.HasMore {
+		t.Fatalf("unexpected fallback pagination: %+v", out)
+	}
+	if len(out.Cells) != 1 || out.Cells[0].Name != "猜你喜欢" || len(out.Cells[0].Items) != 1 || out.Cells[0].Items[0].ID != "p-fb" {
+		t.Fatalf("unexpected fallback cells: %+v", out.Cells)
+	}
+	if out.Cells[0].CellID != "7571453529408159806" || out.Cells[0].CellSubID != "0" {
+		t.Fatalf("unexpected fallback cell ids: %+v", out.Cells[0])
 	}
 }
 

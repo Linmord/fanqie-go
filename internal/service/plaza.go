@@ -37,9 +37,11 @@ type FeedItem struct {
 
 // PlazaCell 是广场 feed 分组。
 type PlazaCell struct {
-	Name     string     `json:"name"`
-	ShowType int64      `json:"showType"`
-	Items    []FeedItem `json:"items"`
+	Name      string     `json:"name"`
+	ShowType  int64      `json:"showType"`
+	CellID    string     `json:"cellId"`
+	CellSubID string     `json:"cellSubId"`
+	Items     []FeedItem `json:"items"`
 }
 
 // PlazaFeedResult 是 plazaFeed / plazaMore 的返回结构。
@@ -265,6 +267,27 @@ func normalizeBannerCell(cell map[string]any) []FeedItem {
 type plazaCollector struct {
 	cells []PlazaCell
 	index map[string]int
+	meta  map[string][2]string
+}
+
+func (c *plazaCollector) noteMeta(name, cellID, cellSubID string) {
+	if name == "" {
+		return
+	}
+	if c.meta == nil {
+		c.meta = map[string][2]string{}
+	}
+	cur := c.meta[name]
+	if cur[0] == "" && cellID != "" {
+		cur[0] = cellID
+	}
+	if cur[1] == "" && cellSubID != "" {
+		cur[1] = cellSubID
+	}
+	if cur[1] == "" {
+		cur[1] = "0"
+	}
+	c.meta[name] = cur
 }
 
 func (c *plazaCollector) add(name string, showType int64, items []FeedItem) {
@@ -274,18 +297,36 @@ func (c *plazaCollector) add(name string, showType int64, items []FeedItem) {
 	if c.index == nil {
 		c.index = map[string]int{}
 	}
+	meta := c.meta[name]
+	if meta[1] == "" {
+		meta[1] = "0"
+	}
 	if idx, ok := c.index[name]; ok {
 		c.cells[idx].Items = append(c.cells[idx].Items, items...)
 		if c.cells[idx].ShowType == 0 {
 			c.cells[idx].ShowType = showType
 		}
+		if c.cells[idx].CellID == "" {
+			c.cells[idx].CellID = meta[0]
+		}
+		if c.cells[idx].CellSubID == "" {
+			c.cells[idx].CellSubID = meta[1]
+		}
 		return
 	}
 	c.index[name] = len(c.cells)
-	c.cells = append(c.cells, PlazaCell{Name: name, ShowType: showType, Items: items})
+	c.cells = append(c.cells, PlazaCell{Name: name, ShowType: showType, CellID: meta[0], CellSubID: meta[1], Items: items})
 }
 
-func collectPlazaCell(c *plazaCollector, cell map[string]any, inheritedName string, inheritedType int64) {
+func mCellID(v any) string {
+	s := strings.TrimSpace(mStr(v))
+	if s == "0" {
+		return ""
+	}
+	return s
+}
+
+func collectPlazaCell(c *plazaCollector, cell map[string]any, inheritedName string, inheritedType int64, inheritedCellID, inheritedSubID string) {
 	if cell == nil {
 		return
 	}
@@ -294,6 +335,12 @@ func collectPlazaCell(c *plazaCollector, cell map[string]any, inheritedName stri
 	if st == 0 {
 		st = inheritedType
 	}
+	cellID := mFirst(mCellID(cell["cell_id"]), mCellID(cell["cell_id_str"]), inheritedCellID)
+	subID := mFirst(mStr(cell["cell_sub_id"]), mStr(cell["cell_sub_id_str"]), inheritedSubID)
+	if subID == "" {
+		subID = "0"
+	}
+	c.noteMeta(name, cellID, subID)
 	var items []FeedItem
 	switch st {
 	case 339:
@@ -313,11 +360,11 @@ func collectPlazaCell(c *plazaCollector, cell map[string]any, inheritedName stri
 	c.add(name, st, items)
 	switch children := cell["cell_data"].(type) {
 	case map[string]any:
-		collectPlazaCell(c, children, name, st)
+		collectPlazaCell(c, children, name, st, cellID, subID)
 	case []any:
 		for _, ch := range children {
 			if m := mMap(ch); m != nil {
-				collectPlazaCell(c, m, name, st)
+				collectPlazaCell(c, m, name, st, cellID, subID)
 			}
 		}
 	}
@@ -351,7 +398,7 @@ func normalizePlazaFeed(data map[string]any) *PlazaFeedResult {
 	switch tv := data["tab_item"].(type) {
 	case map[string]any:
 		selected = tv
-		collectPlazaCell(collect, selected, "", 0)
+		collectPlazaCell(collect, selected, "", 0, "", "")
 	case []any:
 		for _, it := range tv {
 			m := mMap(it)
@@ -360,8 +407,21 @@ func normalizePlazaFeed(data map[string]any) *PlazaFeedResult {
 			}
 			if mInt(m["tab_type"]) == 33 {
 				selected = m
-				collectPlazaCell(collect, m, "", 0)
+				collectPlazaCell(collect, m, "", 0, "", "")
 				break
+			}
+		}
+	}
+	// tab/v 未下发 tab_type=33 时，上游兜底会返回 cell_view（结构与 cell_data 同构）。
+	if selected == nil {
+		switch cv := data["cell_view"].(type) {
+		case map[string]any:
+			collectPlazaCell(collect, cv, "", 0, "", "")
+		case []any:
+			for _, it := range cv {
+				if m := mMap(it); m != nil {
+					collectPlazaCell(collect, m, "", 0, "", "")
+				}
 			}
 		}
 	}
@@ -407,11 +467,11 @@ func normalizePlazaMore(data map[string]any, inSession string, inNextOffset int6
 	collect := &plazaCollector{}
 	switch cv := data["cell_view"].(type) {
 	case map[string]any:
-		collectPlazaCell(collect, cv, "", 0)
+		collectPlazaCell(collect, cv, "", 0, "", "")
 	case []any:
 		for _, it := range cv {
 			if m := mMap(it); m != nil {
-				collectPlazaCell(collect, m, "", 0)
+				collectPlazaCell(collect, m, "", 0, "", "")
 			}
 		}
 	}
