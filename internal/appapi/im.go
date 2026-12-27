@@ -46,13 +46,15 @@ type IMConversationListResult struct {
 
 // IMShare 是书卡/分享消息的结构化信息。
 type IMShare struct {
-	Title    string `json:"title"`
-	Abstract string `json:"abstract"`
-	Author   string `json:"author"`
-	BookName string `json:"bookName"`
-	BookID   string `json:"bookId"`
-	CoverURL string `json:"coverUrl"`
-	URL      string `json:"url"`
+	Title        string `json:"title"`
+	Abstract     string `json:"abstract"`
+	Author       string `json:"author"`
+	BookName     string `json:"bookName"`
+	BookID       string `json:"bookId"`
+	ItemID       string `json:"itemId"`
+	ChapterTitle string `json:"chapterTitle,omitempty"`
+	CoverURL     string `json:"coverUrl"`
+	URL          string `json:"url"`
 }
 
 // IMMessage 是 imMessages 的返回项。
@@ -811,6 +813,32 @@ func imLooksLikeShare(m map[string]any) bool {
 	return false
 }
 
+func cleanShareURL(s string) string {
+	s = cleanURLString(s)
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsAny(s, " \t\r\n{}<>\"'\\") {
+		return ""
+	}
+	i := strings.Index(s, "://")
+	if i <= 0 {
+		return ""
+	}
+	for j, r := range s[:i] {
+		if j == 0 {
+			if r < 'a' || r > 'z' {
+				return ""
+			}
+			continue
+		}
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '+' || r == '-' || r == '.') {
+			return ""
+		}
+	}
+	return s
+}
+
 func imShareFromInfo(info map[string]any) *IMShare {
 	if info == nil {
 		return nil
@@ -829,17 +857,44 @@ func imShareFromInfo(info map[string]any) *IMShare {
 		}
 		return ""
 	}
+	getFirst := func(keys ...string) string {
+		for _, m := range maps {
+			for _, k := range keys {
+				if v, ok := m[k]; ok && v != nil {
+					if s := strings.TrimSpace(strOf(v)); s != "" {
+						return s
+					}
+				}
+			}
+		}
+		return ""
+	}
+	getClean := func(clean func(string) string, keys ...string) string {
+		for _, m := range maps {
+			for _, k := range keys {
+				if v, ok := m[k]; ok && v != nil {
+					if u := clean(strOf(v)); u != "" {
+						return u
+					}
+				}
+			}
+		}
+		return ""
+	}
 	bookName := get("book_name", "bookName", "title", "book_title", "bookTitle")
 	share := &IMShare{
-		Title:    bookName,
-		BookName: bookName,
-		Abstract: strings.TrimSpace(get("abstract", "content", "summary", "desc", "description")),
-		Author:   get("author", "author_name", "authorName"),
-		BookID:   get("book_id", "bookId"),
-		CoverURL: pickHTTPURL(get("thumb_url", "thumbUrl", "cover_url", "coverUrl", "cover")),
-		URL:      cleanURLString(get("url", "share_url", "shareUrl", "jump_url", "jumpUrl", "schema", "link")),
+		Title:        bookName,
+		BookName:     bookName,
+		Abstract:     strings.TrimSpace(get("abstract", "content", "summary", "desc", "description")),
+		Author:       get("author", "author_name", "authorName"),
+		BookID:       get("book_id", "bookId"),
+		ItemID:       getFirst("chapter_id", "chapterId", "item_id", "itemId"),
+		ChapterTitle: getFirst("chapter_title", "chapterTitle"),
+		CoverURL:     getClean(cleanMediaURL, "thumb_url", "thumbUrl", "cover_url", "coverUrl", "cover"),
+		URL:          getClean(cleanShareURL, "url", "share_url", "shareUrl", "jump_url", "jumpUrl", "schema", "link"),
 	}
-	if share.Title == "" && share.Abstract == "" && share.Author == "" && share.BookID == "" && share.CoverURL == "" && share.URL == "" {
+	if share.Title == "" && share.Abstract == "" && share.Author == "" && share.BookID == "" &&
+		share.ItemID == "" && share.ChapterTitle == "" && share.CoverURL == "" && share.URL == "" {
 		return nil
 	}
 	return share
@@ -885,7 +940,9 @@ func normalizeIMContent(msgType int64, content string, ext map[string]string) (t
 	}
 	if strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[") {
 		var root map[string]any
-		if err := json.Unmarshal([]byte(raw), &root); err != nil || root == nil {
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&root); err != nil || root == nil {
 			if msgType == 2005 {
 				if u := cleanMediaURL(raw); u != "" {
 					return "", u, "image", nil

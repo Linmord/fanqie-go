@@ -1,6 +1,7 @@
 package appapi
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -257,6 +258,52 @@ func TestNormalizeIMContentBookShare(t *testing.T) {
 	}
 }
 
+func TestNormalizeIMContentBookShareItemIDAndChapter(t *testing.T) {
+	// item_id 为超过 2^53 的 JSON 数值时必须原样保留，不能被 float64 舍入。
+	raw := `{"user_id":"fixture-uid","content":[{"tp":8,"item_info":{"abstract":"匿名简介","author":"匿名作者","book_id":"book-42","book_name":"匿名之书","item_id":7723642861450707480,"thumb_url":"https:\\/\\/example.com\\/cover.jpg"}}]}`
+	_, _, typ, share := normalizeIMContent(2001, raw, nil)
+	if typ != "share" || share == nil {
+		t.Fatalf("want share message, got type=%q share=%+v", typ, share)
+	}
+	if share.ItemID != "7723642861450707480" || share.BookID != "book-42" || share.BookName != "匿名之书" {
+		t.Fatalf("unexpected item/item book fields: %+v", share)
+	}
+	if share.ChapterTitle != "" {
+		t.Fatalf("chapterTitle should be empty without chapter_title: %+v", share)
+	}
+
+	// chapter_id 优先于 item_id；chapter_title 不覆盖 bookName；奇怪的 url 被跳过并选用合法 jump_url。
+	raw = `{"content":[{"tp":8,"item_info":{"book_name":"匿名之书","book_id":900001,"chapter_id":7723642861450707481,"item_id":"ignored-item","chapter_title":"匿名第一章","url":"这不是链接 {x}","jump_url":"https:\\/\\/example.com\\/chapter\\/1"}}]}`
+	_, _, typ, share = normalizeIMContent(2001, raw, nil)
+	if typ != "share" || share == nil {
+		t.Fatalf("want chapter share message, got type=%q share=%+v", typ, share)
+	}
+	if share.ItemID != "7723642861450707481" || share.ChapterTitle != "匿名第一章" ||
+		share.BookName != "匿名之书" || share.BookID != "900001" || share.URL != "https://example.com/chapter/1" {
+		t.Fatalf("unexpected chapter share fields: %+v", share)
+	}
+
+	// 无 chapter_id/item_id 时保持为空，不影响书卡其他字段。
+	raw = `{"content":[{"tp":8,"item_info":{"book_name":"无章节书","author":"匿名作者"}}]}`
+	text, _, typ, share := normalizeIMContent(2001, raw, nil)
+	if typ != "share" || share == nil || share.ItemID != "" || share.ChapterTitle != "" || share.BookName != "无章节书" {
+		t.Fatalf("unexpected no-item share: text=%q type=%q share=%+v", text, typ, share)
+	}
+	if !strings.Contains(text, "无章节书") || strings.Contains(text, "{") {
+		t.Fatalf("unexpected no-item summary: %q", text)
+	}
+
+	// JSON 字段名与前端约定一致，itemId 始终输出，chapterTitle 为空时省略。
+	b, err := json.Marshal(share)
+	if err != nil {
+		t.Fatalf("marshal share error: %v", err)
+	}
+	js := string(b)
+	if !strings.Contains(js, `"itemId":""`) || strings.Contains(js, `"chapterTitle"`) {
+		t.Fatalf("unexpected share JSON tags: %s", js)
+	}
+}
+
 func TestNormalizeIMContentShareAlternateKeysAndAbstractFallback(t *testing.T) {
 	raw := `{"content":[{"tp":8,"item_info":{"title":"备选书名","author_name":"备选作者","cover_url":"https:\/\/example.com\/alt.jpg","url":"sslocal:\/\/reader\/book\/1"}}]}`
 	text, _, typ, share := normalizeIMContent(2001, raw, nil)
@@ -347,7 +394,7 @@ func TestFallbackIMSenderName(t *testing.T) {
 func TestDecodeIMResponseJSONShareImageFallbackAndSort(t *testing.T) {
 	raw := []byte(`{"cmd":301,"sequence_id":3,"status_code":0,"error_desc":"OK","body":{"messages_in_conversation_body":{"messages":[
 {"server_message_id":"j-late","sender":"fixture-user-1234","message_type":2005,"content":{"_files":{"media":{"remoteURL":"https:\/\/example.com\/j.jpg"}}},"create_time":1700000003},
-{"server_message_id":"j-early","sender":"fixture-user-5678","message_type":2001,"content":{"content":[{"tp":8,"item_info":{"book_name":"匿名之书","author":"匿名作者","book_id":"b1"}}]},"create_time":1700000001},
+{"server_message_id":"j-early","sender":"fixture-user-5678","message_type":2001,"content":{"content":[{"tp":8,"item_info":{"book_name":"匿名之书","author":"匿名作者","book_id":"b1","item_id":7723642861450707480}}]},"create_time":1700000001},
 {"server_message_id":"j-mid","sender":"fixture-user-9999","message_type":2001,"content":"{\"content\":[{\"text\":\"可读文本\"}]}","create_time":1700000002}
 ],"next_cursor":77,"has_more":true}}}`)
 	res, err := decodeIMResponse(raw, 301)
@@ -361,7 +408,8 @@ func TestDecodeIMResponseJSONShareImageFallbackAndSort(t *testing.T) {
 		t.Fatalf("messages should be sorted ascending by time: %+v", res.Messages)
 	}
 	shareMsg := res.Messages[0]
-	if shareMsg.Type != "share" || shareMsg.Share == nil || shareMsg.Share.BookName != "匿名之书" || shareMsg.Share.Author != "匿名作者" {
+	if shareMsg.Type != "share" || shareMsg.Share == nil || shareMsg.Share.BookName != "匿名之书" || shareMsg.Share.Author != "匿名作者" ||
+		shareMsg.Share.BookID != "b1" || shareMsg.Share.ItemID != "7723642861450707480" {
 		t.Fatalf("unexpected share message: %+v share=%+v", shareMsg, shareMsg.Share)
 	}
 	if shareMsg.SenderName != "用户5678" || shareMsg.SenderAvatar != "" {
@@ -392,7 +440,7 @@ func TestDecodeIMResponseProtobufShareAndDescendingOrder(t *testing.T) {
 	early.int64(3, 8101)
 	early.int64(6, 2001)
 	early.int64(7, 22220001)
-	early.str(8, `{"content":[{"tp":8,"item_info":{"book_name":"匿名之书","author":"匿名作者","book_id":"b2","thumb_url":"https:\/\/example.com\/pb-cover.jpg"}}]}`)
+	early.str(8, `{"content":[{"tp":8,"item_info":{"book_name":"匿名之书","author":"匿名作者","book_id":"b2","chapter_id":7723642861450707490,"chapter_title":"匿名章节","thumb_url":"https:\/\/example.com\/pb-cover.jpg"}}]}`)
 	early.int64(10, 1700000001)
 
 	var mid pbWriter
@@ -423,7 +471,8 @@ func TestDecodeIMResponseProtobufShareAndDescendingOrder(t *testing.T) {
 		t.Fatalf("want ascending order 8101,8102,8103; got %+v", res.Messages)
 	}
 	shareMsg := res.Messages[0]
-	if shareMsg.Type != "share" || shareMsg.Share == nil || shareMsg.Share.CoverURL != "https://example.com/pb-cover.jpg" || shareMsg.SenderName != "用户0001" {
+	if shareMsg.Type != "share" || shareMsg.Share == nil || shareMsg.Share.CoverURL != "https://example.com/pb-cover.jpg" || shareMsg.SenderName != "用户0001" ||
+		shareMsg.Share.BookID != "b2" || shareMsg.Share.ItemID != "7723642861450707490" || shareMsg.Share.ChapterTitle != "匿名章节" {
 		t.Fatalf("unexpected PB share message: %+v share=%+v", shareMsg, shareMsg.Share)
 	}
 	if strings.Contains(shareMsg.Text, "{") {
