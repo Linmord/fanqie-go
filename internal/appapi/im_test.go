@@ -3,7 +3,9 @@ package appapi
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestDecodeConversationListJSONEmpty(t *testing.T) {
@@ -133,6 +135,8 @@ func TestDecodeIMResponseProtobuf(t *testing.T) {
 	}
 	if img := res.Messages[1]; img.Type != "image" || img.ImageURL != "https://example.com/img.png" {
 		t.Fatalf("unexpected image message: %+v", img)
+	} else if img.SenderName != "用户0087" || img.SenderAvatar != "" {
+		t.Fatalf("expected fallback sender for missing profile, got %+v", img)
 	}
 	if sys := res.Messages[2]; sys.Type != "system" {
 		t.Fatalf("unexpected system message: %+v", sys)
@@ -140,12 +144,12 @@ func TestDecodeIMResponseProtobuf(t *testing.T) {
 }
 
 func TestNormalizeIMContentRelativeImageFallback(t *testing.T) {
-	text, imageURL, typ := normalizeIMContent(2005, `{"image_data":{"web_uri":"tos-cn-relative"}}`, nil)
+	text, imageURL, typ, share := normalizeIMContent(2005, `{"image_data":{"web_uri":"tos-cn-relative"}}`, nil)
 	if imageURL != "" {
 		t.Fatalf("relative image should not become imageUrl: %q", imageURL)
 	}
-	if typ != "image" || text != "tos-cn-relative" {
-		t.Fatalf("want raw URI in text with image type, got text=%q type=%q", text, typ)
+	if typ != "image" || text != "[图片]" || share != nil {
+		t.Fatalf("want readable image fallback, got text=%q type=%q share=%+v", text, typ, share)
 	}
 }
 
@@ -215,5 +219,272 @@ func TestIMTokenEnvPrecedenceOverFile(t *testing.T) {
 	}
 	if tok != "fixture-env-token" {
 		t.Fatalf("got token %q", tok)
+	}
+}
+
+func TestCleanMediaURLHandlesEscapedSlashes(t *testing.T) {
+	cases := []string{
+		`https:\/\/example.com\/cover.jpg`,
+		`https:\\/\\/example.com\\/cover.jpg`,
+		`"https:\/\/example.com\/cover.jpg"`,
+		`https:\u002f\u002fexample.com\u002fcover.jpg`,
+	}
+	for _, in := range cases {
+		if got := cleanMediaURL(in); got != "https://example.com/cover.jpg" {
+			t.Fatalf("cleanMediaURL(%q) = %q", in, got)
+		}
+	}
+	if got := cleanMediaURL("ftp://example.com/a.jpg"); got != "" {
+		t.Fatalf("non-http URL should be rejected, got %q", got)
+	}
+}
+
+func TestNormalizeIMContentBookShare(t *testing.T) {
+	raw := `{"user_id":"fixture-uid","content":[{"tp":8,"item_info":{"abstract":"一段匿名简介","author":"匿名作者","book_id":"book-42","book_name":"匿名之书","thumb_url":"https:\\/\\/example.com\\/cover.jpg"}}]}`
+	text, imageURL, typ, share := normalizeIMContent(2001, raw, nil)
+	if typ != "share" || imageURL != "" || share == nil {
+		t.Fatalf("want share message, got text=%q imageURL=%q type=%q share=%+v", text, imageURL, typ, share)
+	}
+	if share.Title != "匿名之书" || share.BookName != "匿名之书" || share.Abstract != "一段匿名简介" ||
+		share.Author != "匿名作者" || share.BookID != "book-42" || share.CoverURL != "https://example.com/cover.jpg" {
+		t.Fatalf("unexpected share fields: %+v", share)
+	}
+	if !strings.Contains(text, "匿名之书") || !strings.Contains(text, "匿名作者") {
+		t.Fatalf("want readable summary with book and author, got %q", text)
+	}
+	if strings.Contains(text, "{") || strings.Contains(text, "item_info") || strings.Contains(text, "thumb_url") {
+		t.Fatalf("share text must not leak raw JSON: %q", text)
+	}
+}
+
+func TestNormalizeIMContentShareAlternateKeysAndAbstractFallback(t *testing.T) {
+	raw := `{"content":[{"tp":8,"item_info":{"title":"备选书名","author_name":"备选作者","cover_url":"https:\/\/example.com\/alt.jpg","url":"sslocal:\/\/reader\/book\/1"}}]}`
+	text, _, typ, share := normalizeIMContent(2001, raw, nil)
+	if typ != "share" || share == nil || share.BookName != "备选书名" || share.Author != "备选作者" ||
+		share.CoverURL != "https://example.com/alt.jpg" || share.URL != "sslocal://reader/book/1" {
+		t.Fatalf("unexpected alternate share: text=%q type=%q share=%+v", text, typ, share)
+	}
+	if !strings.Contains(text, "备选书名") {
+		t.Fatalf("unexpected summary %q", text)
+	}
+
+	raw = `{"content":[{"tp":8,"item_info":{"abstract":"只有简介的分享"}}]}`
+	text, _, typ, share = normalizeIMContent(2001, raw, nil)
+	if typ != "share" || share == nil || text != "只有简介的分享" {
+		t.Fatalf("abstract fallback failed: text=%q type=%q share=%+v", text, typ, share)
+	}
+}
+
+func TestNormalizeIMContentFilesImage(t *testing.T) {
+	raw := `{"support_bot_tts":false,"user_id":"fixture-uid","_files":{"media":{"remoteURL":"https:\\/\\/p3-imcloud-sign.byteimg.com\\/fixture\\/chat.jpg","mime":"image\\/jpeg"}}}`
+	for _, msgType := range []int64{2001, 2005} {
+		text, imageURL, typ, share := normalizeIMContent(msgType, raw, nil)
+		if typ != "image" || imageURL != "https://p3-imcloud-sign.byteimg.com/fixture/chat.jpg" || text != "" || share != nil {
+			t.Fatalf("msgType %d: got text=%q imageURL=%q type=%q share=%+v", msgType, text, imageURL, typ, share)
+		}
+		if strings.Contains(text, "{") {
+			t.Fatalf("image text leaked raw JSON: %q", text)
+		}
+	}
+
+	stickerRaw := `{"_files":{"sticker":{"preview_url":"https:\/\/example.com\/sticker.png"}}}`
+	text, imageURL, typ, _ := normalizeIMContent(2001, stickerRaw, nil)
+	if typ != "sticker" || imageURL != "https://example.com/sticker.png" || text != "" {
+		t.Fatalf("sticker parse failed: text=%q imageURL=%q type=%q", text, imageURL, typ)
+	}
+
+	noURL := `{"_files":{"media":{"mime":"image/jpeg","uri":"relative-only"}}}`
+	text, imageURL, typ, _ = normalizeIMContent(2001, noURL, nil)
+	if typ != "image" || imageURL != "" || text != "[图片]" || strings.Contains(text, "{") {
+		t.Fatalf("image without URL should give readable fallback: text=%q imageURL=%q type=%q", text, imageURL, typ)
+	}
+}
+
+func TestNormalizeIMContentUnknownJSONNeverLeaks(t *testing.T) {
+	raw := `{"foo":{"secret":"raw-json-should-not-leak"},"content":[{"tp":99,"payload":{"x":1}}]}`
+	text, imageURL, typ, share := normalizeIMContent(2001, raw, nil)
+	if typ != "unknown" || text != "[暂不支持的消息]" || imageURL != "" || share != nil {
+		t.Fatalf("unexpected unknown JSON result: text=%q imageURL=%q type=%q share=%+v", text, imageURL, typ, share)
+	}
+	if strings.Contains(text, "{") || strings.Contains(text, "secret") || strings.Contains(text, "payload") {
+		t.Fatalf("unknown JSON leaked into text: %q", text)
+	}
+
+	text, _, typ, _ = normalizeIMContent(2001, `{"broken":`, nil)
+	if typ != "unknown" || strings.Contains(text, "{") || text != "[暂不支持的消息]" {
+		t.Fatalf("malformed JSON should not leak: text=%q type=%q", text, typ)
+	}
+
+	text, _, typ, _ = normalizeIMContent(2001, `{"content":[{"tp":77,"text":"可读摘要"}]}`, nil)
+	if typ != "text" || text != "可读摘要" {
+		t.Fatalf("unknown rich-text readable field failed: text=%q type=%q", text, typ)
+	}
+}
+
+func TestNormalizeIMContentTextEntries(t *testing.T) {
+	raw := `{"content":[{"tp":0,"text":"第一段"},{"tp":2,"text":"@某人"}]}`
+	text, imageURL, typ, share := normalizeIMContent(2001, raw, nil)
+	if text != "第一段@某人" || imageURL != "" || typ != "text" || share != nil {
+		t.Fatalf("unexpected text entries: text=%q imageURL=%q type=%q share=%+v", text, imageURL, typ, share)
+	}
+}
+
+func TestFallbackIMSenderName(t *testing.T) {
+	cases := map[string]string{
+		"":             "",
+		"0":            "",
+		"123456789":    "用户6789",
+		"42":           "用户42",
+		"fixture-1234": "用户1234",
+	}
+	for id, want := range cases {
+		if got := fallbackIMSenderName(id); got != want {
+			t.Fatalf("fallbackIMSenderName(%q) = %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestDecodeIMResponseJSONShareImageFallbackAndSort(t *testing.T) {
+	raw := []byte(`{"cmd":301,"sequence_id":3,"status_code":0,"error_desc":"OK","body":{"messages_in_conversation_body":{"messages":[
+{"server_message_id":"j-late","sender":"fixture-user-1234","message_type":2005,"content":{"_files":{"media":{"remoteURL":"https:\/\/example.com\/j.jpg"}}},"create_time":1700000003},
+{"server_message_id":"j-early","sender":"fixture-user-5678","message_type":2001,"content":{"content":[{"tp":8,"item_info":{"book_name":"匿名之书","author":"匿名作者","book_id":"b1"}}]},"create_time":1700000001},
+{"server_message_id":"j-mid","sender":"fixture-user-9999","message_type":2001,"content":"{\"content\":[{\"text\":\"可读文本\"}]}","create_time":1700000002}
+],"next_cursor":77,"has_more":true}}}`)
+	res, err := decodeIMResponse(raw, 301)
+	if err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if len(res.Messages) != 3 || res.Cursor != "77" || !res.HasMore {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if res.Messages[0].ID != "j-early" || res.Messages[1].ID != "j-mid" || res.Messages[2].ID != "j-late" {
+		t.Fatalf("messages should be sorted ascending by time: %+v", res.Messages)
+	}
+	shareMsg := res.Messages[0]
+	if shareMsg.Type != "share" || shareMsg.Share == nil || shareMsg.Share.BookName != "匿名之书" || shareMsg.Share.Author != "匿名作者" {
+		t.Fatalf("unexpected share message: %+v share=%+v", shareMsg, shareMsg.Share)
+	}
+	if shareMsg.SenderName != "用户5678" || shareMsg.SenderAvatar != "" {
+		t.Fatalf("unexpected share sender fallback: %+v", shareMsg)
+	}
+	if strings.Contains(shareMsg.Text, "{") {
+		t.Fatalf("share text leaked JSON: %q", shareMsg.Text)
+	}
+	textMsg := res.Messages[1]
+	if textMsg.Type != "text" || textMsg.Text != "可读文本" || textMsg.SenderName != "用户9999" {
+		t.Fatalf("unexpected text message: %+v", textMsg)
+	}
+	imgMsg := res.Messages[2]
+	if imgMsg.Type != "image" || imgMsg.ImageURL != "https://example.com/j.jpg" || imgMsg.Text != "" || imgMsg.SenderName != "用户1234" {
+		t.Fatalf("unexpected image message: %+v", imgMsg)
+	}
+}
+
+func TestDecodeIMResponseProtobufShareAndDescendingOrder(t *testing.T) {
+	var late pbWriter
+	late.int64(3, 8103)
+	late.int64(6, 2005)
+	late.int64(7, 22220003)
+	late.str(8, `{"_files":{"media":{"remoteURL":"https:\/\/example.com\/pb.jpg"}}}`)
+	late.int64(10, 1700000003)
+
+	var early pbWriter
+	early.int64(3, 8101)
+	early.int64(6, 2001)
+	early.int64(7, 22220001)
+	early.str(8, `{"content":[{"tp":8,"item_info":{"book_name":"匿名之书","author":"匿名作者","book_id":"b2","thumb_url":"https:\/\/example.com\/pb-cover.jpg"}}]}`)
+	early.int64(10, 1700000001)
+
+	var mid pbWriter
+	mid.int64(3, 8102)
+	mid.int64(6, 2001)
+	mid.int64(7, 22220002)
+	mid.str(8, `{"content":[{"tp":0,"text":"中间消息"}]}`)
+	mid.int64(10, 1700000002)
+
+	var msgResp pbWriter
+	msgResp.msg(1, late.b)
+	msgResp.msg(1, early.b)
+	msgResp.msg(1, mid.b)
+	var body pbWriter
+	body.msg(301, msgResp.b)
+	var env pbWriter
+	env.int64(1, 301)
+	env.int64(2, 10)
+	env.int64(3, 0)
+	env.str(4, "OK")
+	env.msg(6, body.b)
+
+	res, err := decodeIMResponse(env.b, 301)
+	if err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if len(res.Messages) != 3 || res.Messages[0].ID != "8101" || res.Messages[1].ID != "8102" || res.Messages[2].ID != "8103" {
+		t.Fatalf("want ascending order 8101,8102,8103; got %+v", res.Messages)
+	}
+	shareMsg := res.Messages[0]
+	if shareMsg.Type != "share" || shareMsg.Share == nil || shareMsg.Share.CoverURL != "https://example.com/pb-cover.jpg" || shareMsg.SenderName != "用户0001" {
+		t.Fatalf("unexpected PB share message: %+v share=%+v", shareMsg, shareMsg.Share)
+	}
+	if strings.Contains(shareMsg.Text, "{") {
+		t.Fatalf("PB share text leaked JSON: %q", shareMsg.Text)
+	}
+	imgMsg := res.Messages[2]
+	if imgMsg.Type != "image" || imgMsg.ImageURL != "https://example.com/pb.jpg" || imgMsg.Text != "" || imgMsg.SenderName != "用户0003" {
+		t.Fatalf("unexpected PB image message: %+v", imgMsg)
+	}
+}
+
+func TestParseIMUserInfo(t *testing.T) {
+	root := map[string]any{
+		"code": 0,
+		"data": []any{
+			map[string]any{"user_id": "u1", "name": "匿名甲", "avatar_uri": "https://example.com/a.png"},
+			map[string]any{"user_id": "u2", "name": "匿名乙"},
+			map[string]any{"user_id": "u3"},
+		},
+	}
+	got := parseIMUserInfo(root)
+	if len(got) != 2 {
+		t.Fatalf("want 2 profiles, got %+v", got)
+	}
+	if got["u1"].name != "匿名甲" || got["u1"].avatar != "https://example.com/a.png" {
+		t.Fatalf("unexpected u1 profile: %+v", got["u1"])
+	}
+	if got["u2"].name != "匿名乙" || got["u2"].avatar != "" {
+		t.Fatalf("unexpected u2 profile: %+v", got["u2"])
+	}
+	if len(parseIMUserInfo(map[string]any{"data": map[string]any{"list": []any{map[string]any{"user_id": "u4", "name": "匿名丁"}}}})) != 1 {
+		t.Fatal("expected map list form to parse")
+	}
+}
+
+func TestIMUserProfileCachePositiveAndNegative(t *testing.T) {
+	now := time.Now()
+	a := &AppApi{imUserCache: map[string]imUserCacheEntry{
+		"u1": {profile: imUserProfile{name: "缓存甲", avatar: "https://example.com/a.png"}, ok: true, at: now},
+		"u2": {ok: false, at: now},
+	}}
+	got := a.lookupIMUserProfiles("", "conv-1", "conv-1", []string{"u1", "u2"})
+	if len(got) != 1 || got["u1"].name != "缓存甲" || got["u1"].avatar != "https://example.com/a.png" {
+		t.Fatalf("unexpected cached profiles: %+v", got)
+	}
+	if _, ok := got["u2"]; ok {
+		t.Fatal("negative cache entry must not produce a profile")
+	}
+}
+
+func TestResolveIMDirection(t *testing.T) {
+	if got := resolveIMDirection(0, ""); got != 3 {
+		t.Fatalf("default direction = %d, want 3", got)
+	}
+	if got := resolveIMDirection(0, "12345"); got != 1 {
+		t.Fatalf("cursor without direction = %d, want 1", got)
+	}
+	if got := resolveIMDirection(2, "12345"); got != 2 {
+		t.Fatalf("explicit direction should be kept, got %d", got)
+	}
+	if got := resolveIMDirection(9, ""); got != 3 {
+		t.Fatalf("invalid direction should default to 3, got %d", got)
 	}
 }

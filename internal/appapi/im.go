@@ -2,6 +2,7 @@ package appapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,16 +44,28 @@ type IMConversationListResult struct {
 	HasMore bool      `json:"hasMore"`
 }
 
+// IMShare 是书卡/分享消息的结构化信息。
+type IMShare struct {
+	Title    string `json:"title"`
+	Abstract string `json:"abstract"`
+	Author   string `json:"author"`
+	BookName string `json:"bookName"`
+	BookID   string `json:"bookId"`
+	CoverURL string `json:"coverUrl"`
+	URL      string `json:"url"`
+}
+
 // IMMessage 是 imMessages 的返回项。
 type IMMessage struct {
-	ID           string `json:"id"`
-	SenderID     string `json:"senderId"`
-	SenderName   string `json:"senderName"`
-	SenderAvatar string `json:"senderAvatar"`
-	Text         string `json:"text"`
-	Type         string `json:"type"`
-	ImageURL     string `json:"imageUrl"`
-	Time         int64  `json:"time"`
+	ID           string   `json:"id"`
+	SenderID     string   `json:"senderId"`
+	SenderName   string   `json:"senderName"`
+	SenderAvatar string   `json:"senderAvatar"`
+	Text         string   `json:"text"`
+	Type         string   `json:"type"`
+	ImageURL     string   `json:"imageUrl"`
+	Time         int64    `json:"time"`
+	Share        *IMShare `json:"share,omitempty"`
 }
 
 // IMMessagesResult 是 imMessages 的返回。
@@ -483,11 +497,48 @@ func normalizeIMUnread(n int64) int64 {
 	return n
 }
 
+var imURLUnescaper = strings.NewReplacer(
+	`\\/`, `/`,
+	`\/`, `/`,
+	`\\`, `\`,
+	`\u002f`, `/`,
+	`\u002F`, `/`,
+)
+
+// cleanURLString 去掉首尾空白、反引号/引号包裹，并还原 JSON 里常见的转义斜杠。
+func cleanURLString(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var decoded string
+		if err := json.Unmarshal([]byte(s), &decoded); err == nil {
+			s = decoded
+		}
+	}
+	for i := 0; i < 3; i++ {
+		next := imURLUnescaper.Replace(s)
+		if next == s {
+			break
+		}
+		s = next
+	}
+	return strings.TrimSpace(s)
+}
+
+func cleanMediaURL(s string) string {
+	s = cleanURLString(s)
+	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") {
+		return s
+	}
+	return ""
+}
+
 func pickHTTPURL(vals ...string) string {
 	for _, v := range vals {
-		v = strings.TrimSpace(v)
-		if strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "http://") {
-			return v
+		if u := cleanMediaURL(v); u != "" {
+			return u
 		}
 	}
 	return ""
@@ -671,54 +722,253 @@ func extractImageURL(m map[string]any) string {
 	if m == nil {
 		return ""
 	}
-	// 优先展开地址，其次动态地址/web_uri
 	return pickHTTPURL(
+		strOf(jget(m, "remoteURL", "remoteUrl", "remote_url")),
 		strOf(jget(m, "expand_web_url", "expandWebUrl")),
 		strOf(jget(m, "dynamic_url", "dynamicUrl")),
 		strOf(jget(m, "web_uri", "webUri")),
 		strOf(jget(m, "url", "image_url", "imageUrl")),
+		strOf(jget(m, "preview_url", "previewUrl")),
+		strOf(jget(m, "thumb_url", "thumbUrl")),
+		strOf(jget(m, "uri")),
 	)
 }
 
-func rawImageURI(m map[string]any) string {
-	if m == nil {
-		return ""
+func imFileKeyRank(k string) int {
+	switch strings.ToLower(k) {
+	case "media":
+		return 0
+	case "image":
+		return 1
+	case "sticker":
+		return 2
+	default:
+		return 3
 	}
-	return strOf(jget(m, "expand_web_url", "expandWebUrl", "dynamic_url", "dynamicUrl", "web_uri", "webUri", "uri"))
 }
 
-func normalizeIMContent(msgType int64, content string, ext map[string]string) (text, imageURL, typ string) {
+// extractIMFileImageURLs 解析消息里的 _files / __files 附件表。
+// 抓包与 IM 插件里附件可能是 _files（也有版本写作 __files），每个子键对应一个媒体对象。
+func extractIMFileImageURLs(entry map[string]any) ([]string, bool) {
+	if entry == nil {
+		return nil, false
+	}
+	var urls []string
+	seen := map[string]bool{}
+	sticker := false
+	for _, fk := range []string{"_files", "__files"} {
+		files := asMap(jget(entry, fk))
+		if len(files) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(files))
+		for k := range files {
+			keys = append(keys, k)
+		}
+		sort.SliceStable(keys, func(i, j int) bool {
+			ri, rj := imFileKeyRank(keys[i]), imFileKeyRank(keys[j])
+			if ri != rj {
+				return ri < rj
+			}
+			return keys[i] < keys[j]
+		})
+		for _, k := range keys {
+			if strings.Contains(strings.ToLower(k), "sticker") {
+				sticker = true
+			}
+			media := asMap(files[k])
+			if media == nil {
+				continue
+			}
+			if jget(media, "sticker_id", "stickerId", "sticker") != nil {
+				sticker = true
+			}
+			u := pickHTTPURL(
+				strOf(jget(media, "remoteURL", "remoteUrl", "remote_url")),
+				strOf(jget(media, "url")),
+				strOf(jget(media, "preview_url", "previewUrl")),
+				strOf(jget(media, "thumb_url", "thumbUrl")),
+				strOf(jget(media, "uri")),
+			)
+			if u != "" && !seen[u] {
+				seen[u] = true
+				urls = append(urls, u)
+			}
+		}
+	}
+	return urls, sticker
+}
+
+func imLooksLikeShare(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range []string{"book_name", "bookName", "book_id", "bookId", "book_title", "bookTitle", "book_info", "bookInfo", "item_info", "itemInfo"} {
+		if jget(m, k) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func imShareFromInfo(info map[string]any) *IMShare {
+	if info == nil {
+		return nil
+	}
+	maps := []map[string]any{info}
+	for _, k := range []string{"book", "book_info", "bookInfo", "item", "item_info", "itemInfo", "share", "share_info", "shareInfo"} {
+		if m := asMap(info[k]); m != nil {
+			maps = append(maps, m)
+		}
+	}
+	get := func(keys ...string) string {
+		for _, m := range maps {
+			if s := strings.TrimSpace(strOf(jget(m, keys...))); s != "" {
+				return s
+			}
+		}
+		return ""
+	}
+	bookName := get("book_name", "bookName", "title", "book_title", "bookTitle")
+	share := &IMShare{
+		Title:    bookName,
+		BookName: bookName,
+		Abstract: strings.TrimSpace(get("abstract", "content", "summary", "desc", "description")),
+		Author:   get("author", "author_name", "authorName"),
+		BookID:   get("book_id", "bookId"),
+		CoverURL: pickHTTPURL(get("thumb_url", "thumbUrl", "cover_url", "coverUrl", "cover")),
+		URL:      cleanURLString(get("url", "share_url", "shareUrl", "jump_url", "jumpUrl", "schema", "link")),
+	}
+	if share.Title == "" && share.Abstract == "" && share.Author == "" && share.BookID == "" && share.CoverURL == "" && share.URL == "" {
+		return nil
+	}
+	return share
+}
+
+func imShareSummary(s *IMShare) string {
+	if s == nil {
+		return "[分享]"
+	}
+	name := strings.TrimSpace(s.BookName)
+	if name == "" {
+		name = strings.TrimSpace(s.Title)
+	}
+	author := strings.TrimSpace(s.Author)
+	if name != "" {
+		name = strings.Trim(name, "《》")
+		out := "《" + name + "》"
+		if author != "" {
+			out += " " + author
+		}
+		return out
+	}
+	if abstract := strings.TrimSpace(s.Abstract); abstract != "" {
+		return abstract
+	}
+	if author != "" {
+		return author
+	}
+	return "[分享]"
+}
+
+func normalizeIMContent(msgType int64, content string, ext map[string]string) (text, imageURL, typ string, share *IMShare) {
 	raw := strings.TrimSpace(content)
 	if raw == "" {
-		if msgType == 50002 {
-			return "", "", "system"
+		switch msgType {
+		case 50002:
+			return "", "", "system", nil
+		case 2005:
+			return "[图片]", "", "image", nil
+		default:
+			return "", "", "unknown", nil
 		}
-		if msgType == 2005 {
-			return "", "", "image"
-		}
-		return "", "", "unknown"
 	}
-	var root map[string]any
-	if err := json.NewDecoder(strings.NewReader(raw)).Decode(&root); err != nil || root == nil {
-		if msgType == 50002 {
-			return raw, "", "system"
+	if strings.HasPrefix(raw, "{") || strings.HasPrefix(raw, "[") {
+		var root map[string]any
+		if err := json.Unmarshal([]byte(raw), &root); err != nil || root == nil {
+			if msgType == 2005 {
+				if u := cleanMediaURL(raw); u != "" {
+					return "", u, "image", nil
+				}
+				return "[图片]", "", "image", nil
+			}
+			if msgType == 50002 {
+				return "[系统消息]", "", "system", nil
+			}
+			return "[暂不支持的消息]", "", "unknown", nil
 		}
-		if msgType == 2001 || msgType == 2002 || msgType == 2003 {
-			return raw, "", "text"
-		}
-		return raw, "", "text"
+		return normalizeIMContentObject(msgType, root, ext)
 	}
+	if msgType == 2005 {
+		if u := cleanMediaURL(raw); u != "" {
+			return "", u, "image", nil
+		}
+		return "[图片]", "", "image", nil
+	}
+	if msgType == 50002 {
+		return raw, "", "system", nil
+	}
+	return raw, "", "text", nil
+}
+
+func normalizeIMContentObject(msgType int64, root map[string]any, ext map[string]string) (text, imageURL, typ string, share *IMShare) {
 	var textParts []string
-	var fallbackURIs []string
-	typ = ""
-	// 根节点本身可能是图片/贴纸结构
-	candidates := []map[string]any{root}
+	hasImage := false
+	sticker := false
+	for k := range ext {
+		if strings.Contains(strings.ToLower(k), "sticker") {
+			sticker = true
+		}
+	}
+
+	entries := []map[string]any{root}
 	for _, it := range asSlice(jget(root, "content", "contents", "elements", "items")) {
 		if m := asMap(it); m != nil {
-			candidates = append(candidates, m)
+			entries = append(entries, m)
 		}
 	}
-	for _, entry := range candidates {
+	for i, entry := range entries {
+		isRoot := i == 0
+		entryIsShare := false
+		entryHasImage := false
+
+		tp := numI64(jget(entry, "tp"))
+		if tp == 0 && !isRoot {
+			tp = numI64(jget(entry, "type"))
+		}
+
+		info := asMap(jget(entry, "item_info", "itemInfo", "book_info", "bookInfo", "share_info", "shareInfo", "card_info", "cardInfo"))
+		if info == nil && (tp == 8 || imLooksLikeShare(entry)) {
+			info = entry
+		}
+		if info != nil {
+			if s := imShareFromInfo(info); s != nil {
+				if share == nil {
+					share = s
+				}
+				entryIsShare = true
+			}
+		}
+		if tp == 8 {
+			entryIsShare = true
+			if share == nil {
+				share = &IMShare{}
+			}
+		}
+
+		if files := asMap(jget(entry, "_files", "__files")); len(files) > 0 {
+			entryHasImage = true
+		}
+		if urls, st := extractIMFileImageURLs(entry); len(urls) > 0 || st {
+			entryHasImage = true
+			if len(urls) > 0 && imageURL == "" {
+				imageURL = urls[0]
+			}
+			if st {
+				sticker = true
+			}
+		}
+
 		img := asMap(jget(entry, "image_data", "imageData"))
 		if img == nil {
 			img = asMap(jget(entry, "image"))
@@ -727,82 +977,107 @@ func normalizeIMContent(msgType int64, content string, ext map[string]string) (t
 			img = entry
 		}
 		if img != nil {
+			entryHasImage = true
 			if u := extractImageURL(img); u != "" && imageURL == "" {
 				imageURL = u
-				if typ == "" {
-					typ = "image"
-				}
-			} else if imageURL == "" {
-				if r := rawImageURI(img); r != "" {
-					fallbackURIs = append(fallbackURIs, r)
-				}
 			}
 		}
-		if jget(entry, "sticker_id", "stickerId", "sticker_data", "stickerData", "sticker") != nil {
-			if typ == "" {
-				typ = "sticker"
-			}
-			if imageURL == "" {
-				if sm := asMap(jget(entry, "sticker", "sticker_data", "stickerData")); sm != nil {
-					if u := extractImageURL(sm); u != "" {
-						imageURL = u
-					}
-				}
-				if u := pickHTTPURL(strOf(jget(entry, "sticker_url", "stickerUrl", "url"))); u != "" && imageURL == "" {
+
+		if jget(entry, "sticker_id", "stickerId", "sticker_data", "stickerData", "sticker", "sticker_url", "stickerUrl") != nil {
+			entryHasImage = true
+			sticker = true
+			if sm := asMap(jget(entry, "sticker", "sticker_data", "stickerData")); sm != nil {
+				if u := extractImageURL(sm); u != "" && imageURL == "" {
 					imageURL = u
 				}
 			}
+			if u := pickHTTPURL(strOf(jget(entry, "sticker_url", "stickerUrl", "url"))); u != "" && imageURL == "" {
+				imageURL = u
+			}
 		}
-		if t := strOf(jget(entry, "text", "content_text", "pure_text")); t != "" {
-			textParts = append(textParts, t)
+		if entryHasImage {
+			hasImage = true
+		}
+
+		if !entryIsShare && !entryHasImage {
+			if t := strOf(jget(entry, "text", "content_text", "pure_text", "content")); strings.TrimSpace(t) != "" {
+				textParts = append(textParts, t)
+			}
 		}
 	}
 	text = strings.Join(textParts, "")
-	if text == "" && len(fallbackURIs) > 0 && imageURL == "" {
-		// 图片地址不是完整 http(s)，无法转换时把原文放回 text，避免丢消息
-		text = strings.Join(fallbackURIs, " ")
-	}
-	if typ == "" {
-		switch {
-		case imageURL != "":
-			typ = "image"
-		case msgType == 50002:
-			typ = "system"
-		case msgType == 2005:
-			typ = "image"
-		case strings.Contains(raw, `"sticker"`) || strings.Contains(raw, `"sticker_id"`) || strings.Contains(raw, `"sticker_data"`):
-			typ = "sticker"
-		case text != "":
-			typ = "text"
-		default:
-			typ = "unknown"
-		}
-	}
-	if msgType == 50002 {
+
+	switch {
+	case msgType == 50002:
 		typ = "system"
+		if text == "" {
+			text = "[系统消息]"
+		}
+	case share != nil:
+		typ = "share"
+		text = imShareSummary(share)
+	case hasImage || imageURL != "":
+		if sticker {
+			typ = "sticker"
+		} else {
+			typ = "image"
+		}
+		if imageURL != "" {
+			text = ""
+		} else if sticker {
+			text = "[贴纸]"
+		} else {
+			text = "[图片]"
+		}
+	case msgType == 2005:
+		typ = "image"
+		if imageURL != "" {
+			text = ""
+		} else {
+			text = "[图片]"
+		}
+	case text != "":
+		typ = "text"
+	default:
+		typ = "unknown"
+		text = "[暂不支持的消息]"
 	}
-	if text == "" && imageURL == "" && typ == "unknown" {
-		text = raw
-	}
-	return text, imageURL, typ
+	return text, imageURL, typ, share
 }
 
 func messageTypeFromJSON(m map[string]any) int64 {
 	return numI64(jget(m, "message_type", "messageType", "type"))
 }
 
+// fallbackIMSenderName 在协议未带昵称或批量查询失败时给出稳定但非伪造的展示名。
+func fallbackIMSenderName(senderID string) string {
+	id := strings.TrimSpace(senderID)
+	if id == "" || id == "0" {
+		return ""
+	}
+	if len(id) > 4 {
+		id = id[len(id)-4:]
+	}
+	return "用户" + id
+}
+
 func normalizeIMMessageJSON(m map[string]any) IMMessage {
 	msgType := messageTypeFromJSON(m)
 	ext := jsonMapStr(asMap(jget(m, "ext")))
-	content := strOf(jget(m, "content"))
-	if c, ok := jget(m, "content").(map[string]any); ok {
-		if b, err := json.Marshal(c); err == nil {
+	content := ""
+	if raw, ok := jget(m, "content").(string); ok {
+		content = raw
+	} else if cv := jget(m, "content"); cv != nil {
+		if b, err := json.Marshal(cv); err == nil {
 			content = string(b)
 		}
 	}
-	text, imageURL, typ := normalizeIMContent(msgType, content, ext)
+	text, imageURL, typ, share := normalizeIMContent(msgType, content, ext)
 	profile := asMap(jget(m, "user_profile", "userProfile"))
 	senderID := strOf(jget(m, "sender", "sender_id", "senderId"))
+	if sm := asMap(jget(m, "sender")); sm != nil {
+		senderID = strOf(jget(sm, "user_id", "userId", "id"))
+	}
 	senderName := ""
 	senderAvatar := ""
 	if profile != nil {
@@ -815,6 +1090,9 @@ func normalizeIMMessageJSON(m map[string]any) IMMessage {
 	if senderAvatar == "" {
 		senderAvatar = pickHTTPURL(strOf(jget(m, "sender_avatar", "senderAvatar", "avatar")))
 	}
+	if senderName == "" {
+		senderName = fallbackIMSenderName(senderID)
+	}
 	return IMMessage{
 		ID:           strOf(jget(m, "server_message_id", "serverMessageId", "message_id", "id")),
 		SenderID:     senderID,
@@ -824,6 +1102,7 @@ func normalizeIMMessageJSON(m map[string]any) IMMessage {
 		Type:         typ,
 		ImageURL:     imageURL,
 		Time:         jsonIntSeconds(jget(m, "create_time", "createTime", "time")),
+		Share:        share,
 	}
 }
 
@@ -843,24 +1122,41 @@ func parsePBMapString(fields []pbField, num int) map[string]string {
 	return out
 }
 
+func imProfileLookup(profile map[string]string, keys ...string) string {
+	if len(profile) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		if v := strings.TrimSpace(profile[k]); v != "" {
+			return v
+		}
+	}
+	for pk, pv := range profile {
+		lk := strings.ToLower(pk)
+		for _, k := range keys {
+			if lk == strings.ToLower(k) && strings.TrimSpace(pv) != "" {
+				return strings.TrimSpace(pv)
+			}
+		}
+	}
+	return ""
+}
+
 func normalizeIMMessagePB(fields []pbField) IMMessage {
 	msgType := imFieldVarint(fields, 6)
 	content := imFieldString(fields, 8)
 	ext := parsePBMapString(fields, 9)
 	profile := parsePBMapString(fields, 16)
-	text, imageURL, typ := normalizeIMContent(msgType, content, ext)
+	text, imageURL, typ, share := normalizeIMContent(msgType, content, ext)
 	senderID := ""
 	if s := imFieldVarint(fields, 7); s != 0 {
 		senderID = strconv.FormatInt(s, 10)
 	}
-	senderName := profile["user_name"]
+	senderName := imProfileLookup(profile, "user_name", "userName", "name", "nickname")
+	senderAvatar := pickHTTPURL(imProfileLookup(profile, "user_avatar", "userAvatar", "avatar", "head_url"))
 	if senderName == "" {
-		senderName = profile["name"]
+		senderName = fallbackIMSenderName(senderID)
 	}
-	if senderName == "" {
-		senderName = profile["nickname"]
-	}
-	senderAvatar := pickHTTPURL(profile["user_avatar"], profile["avatar"], profile["head_url"])
 	ts := imFieldVarint(fields, 10)
 	if ts > 1e12 {
 		ts /= 1000
@@ -881,7 +1177,26 @@ func normalizeIMMessagePB(fields []pbField) IMMessage {
 		Type:         typ,
 		ImageURL:     imageURL,
 		Time:         ts,
+		Share:        share,
 	}
+}
+
+// sortIMMessagesAscending 统一返回旧→新（时间升序）的消息顺序，便于前端按时间展示。
+func sortIMMessagesAscending(msgs []IMMessage) {
+	sort.SliceStable(msgs, func(i, j int) bool {
+		return msgs[i].Time < msgs[j].Time
+	})
+}
+
+// resolveIMDirection 在未显式指定方向时：带 cursor 视为加载更早消息（OLDER=1），否则取最新（FROM_LATEST=3）。
+func resolveIMDirection(direction int, cursor string) int {
+	if direction >= 1 && direction <= 3 {
+		return direction
+	}
+	if strings.TrimSpace(cursor) != "" {
+		return 1
+	}
+	return 3
 }
 
 func decodeMessagesJSON(env *imEnvelope) (*IMMessagesResult, error) {
@@ -919,6 +1234,7 @@ func decodeMessagesJSON(env *imEnvelope) (*IMMessagesResult, error) {
 	if msgs == nil {
 		msgs = []IMMessage{}
 	}
+	sortIMMessagesAscending(msgs)
 	return &IMMessagesResult{Messages: msgs, Cursor: cursor, HasMore: hasMore}, nil
 }
 
@@ -959,6 +1275,7 @@ func decodeIMResponse(raw []byte, cmd int) (*IMMessagesResult, error) {
 	if len(msgs) == 0 {
 		return &IMMessagesResult{Messages: []IMMessage{}, Cursor: "", HasMore: false}, nil
 	}
+	sortIMMessagesAscending(msgs)
 	return &IMMessagesResult{Messages: msgs, Cursor: cursor, HasMore: hasMore}, nil
 }
 
@@ -970,9 +1287,7 @@ func (a *AppApi) IMMessages(cookie, conversationID, conversationShortID string, 
 	if conversationType <= 0 {
 		conversationType = 2
 	}
-	if direction < 1 || direction > 3 {
-		direction = 3
-	}
+	direction = resolveIMDirection(direction, cursor)
 	if limit <= 0 {
 		limit = 20
 	}
@@ -1012,6 +1327,268 @@ func (a *AppApi) IMMessages(cookie, conversationID, conversationShortID string, 
 	if len(res.Messages) == 0 {
 		res.HasMore = false
 		res.Cursor = ""
+		return res, nil
 	}
+	a.enrichIMSenders(cookie, strings.TrimSpace(conversationID), shortRaw, res.Messages)
 	return res, nil
+}
+
+// ---- 群聊发送者昵称/头像（只在协议未带 profile 时按 user_id 批量补查） ----
+
+const (
+	imProfileCacheTTL    = 30 * time.Minute
+	imProfileNegTTL      = time.Minute
+	imProfileCacheMax    = 4096
+	imProfileLookupBatch = 50
+)
+
+type imUserProfile struct {
+	name   string
+	avatar string
+}
+
+type imUserCacheEntry struct {
+	profile imUserProfile
+	ok      bool
+	at      time.Time
+}
+
+func parseIMUserInfo(root map[string]any) map[string]imUserProfile {
+	out := map[string]imUserProfile{}
+	add := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		id := strings.TrimSpace(strOf(jget(m, "user_id", "userId", "uid")))
+		if id == "" {
+			return
+		}
+		name := strings.TrimSpace(strOf(jget(m, "name", "nickname", "user_name", "userName")))
+		avatar := pickHTTPURL(strOf(jget(m, "avatar_uri", "avatarUri", "avatar_url", "avatarUrl", "avatar", "head_url")))
+		if name == "" && avatar == "" {
+			return
+		}
+		out[id] = imUserProfile{name: name, avatar: avatar}
+	}
+	data := jget(root, "data", "Data")
+	switch d := data.(type) {
+	case []any:
+		for _, it := range d {
+			add(asMap(it))
+		}
+	case map[string]any:
+		if arr := asSlice(jget(d, "list", "users", "user_list", "user_info_list", "items")); arr != nil {
+			for _, it := range arr {
+				add(asMap(it))
+			}
+		} else if jget(d, "user_id", "userId", "uid") != nil {
+			add(d)
+		} else {
+			for k, v := range d {
+				m := asMap(v)
+				if m == nil {
+					continue
+				}
+				if strings.TrimSpace(strOf(jget(m, "user_id", "userId", "uid"))) == "" {
+					name := strings.TrimSpace(strOf(jget(m, "name", "nickname", "user_name", "userName")))
+					avatar := pickHTTPURL(strOf(jget(m, "avatar_uri", "avatarUri", "avatar_url", "avatarUrl", "avatar", "head_url")))
+					if name != "" || avatar != "" {
+						out[strings.TrimSpace(k)] = imUserProfile{name: name, avatar: avatar}
+					}
+					continue
+				}
+				add(m)
+			}
+		}
+	}
+	return out
+}
+
+// ugcIMUserInfo 调 /reading/ugc/im/user_info/get/v 批量查询群成员资料。
+// 请求体为 gzip JSON，带 X-Tt-Token；返回 data 数组（user_id/name/avatar_uri 等）。
+func (a *AppApi) ugcIMUserInfo(cookie, conID, conShortID string, userIDs []string) (map[string]imUserProfile, error) {
+	if len(userIDs) == 0 {
+		return map[string]imUserProfile{}, nil
+	}
+	token, err := a.imToken(cookie)
+	if err != nil {
+		return nil, err
+	}
+	rd, err := a.ready()
+	if err != nil {
+		return nil, err
+	}
+	conID = strings.TrimSpace(conID)
+	conShortID = strings.TrimSpace(conShortID)
+	if conShortID == "" {
+		conShortID = conID
+	}
+	payload, err := json.Marshal(map[string]any{
+		"con_id":       conID,
+		"con_short_id": conShortID,
+		"user_id":      userIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write(payload); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	res, err := v2SendAsCookieHeaders(MSG_HOST, "/reading/ugc/im/user_info/get/v", &rd.Device, nil, gz.Bytes(), msgTimeout, v2CommentVer, cookie, [][2]string{
+		{"Accept", "application/json"},
+		{"Content-Type", "application/json; charset=utf-8"},
+		{"Content-Encoding", "gzip"},
+		{"sdk-version", "2"},
+		{"X-Tt-Token", token},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("查询群聊用户信息失败: %w", err)
+	}
+	if res == nil {
+		return nil, errors.New("群聊用户信息接口无响应")
+	}
+	if res.Status != http.StatusOK {
+		return nil, httpStatusError("群聊用户信息接口", res.Status)
+	}
+	body := bytes.TrimSpace(decodeRespBody(res))
+	if len(body) == 0 || !bodyLooksJSON(body) {
+		return nil, errors.New("群聊用户信息接口响应格式异常")
+	}
+	root, err := parseJSONObjectBytes(body)
+	if err != nil {
+		return nil, fmt.Errorf("群聊用户信息接口响应解析失败: %w", err)
+	}
+	if err := apiCodeError("群聊用户信息接口", root); err != nil {
+		return nil, err
+	}
+	out := parseIMUserInfo(root)
+	return out, nil
+}
+
+func (a *AppApi) lookupIMUserProfiles(cookie, conID, conShortID string, userIDs []string) map[string]imUserProfile {
+	result := map[string]imUserProfile{}
+	seen := map[string]bool{}
+	var uniq []string
+	for _, id := range userIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || id == "0" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		uniq = append(uniq, id)
+	}
+	if len(uniq) == 0 {
+		return result
+	}
+	now := time.Now()
+	var misses []string
+	a.imUserMu.Lock()
+	for _, id := range uniq {
+		if e, ok := a.imUserCache[id]; ok {
+			ttl := imProfileCacheTTL
+			if !e.ok {
+				ttl = imProfileNegTTL
+			}
+			if now.Sub(e.at) < ttl {
+				if e.ok {
+					result[id] = e.profile
+				}
+				continue
+			}
+		}
+		misses = append(misses, id)
+	}
+	a.imUserMu.Unlock()
+	if len(misses) == 0 {
+		return result
+	}
+	for start := 0; start < len(misses); start += imProfileLookupBatch {
+		end := start + imProfileLookupBatch
+		if end > len(misses) {
+			end = len(misses)
+		}
+		batch := misses[start:end]
+		profiles, err := a.ugcIMUserInfo(cookie, conID, conShortID, batch)
+		a.imUserMu.Lock()
+		if a.imUserCache == nil {
+			a.imUserCache = map[string]imUserCacheEntry{}
+		}
+		if err != nil {
+			for _, id := range batch {
+				a.imUserCache[id] = imUserCacheEntry{at: now}
+			}
+		} else {
+			for _, id := range batch {
+				if p, ok := profiles[id]; ok && (p.name != "" || p.avatar != "") {
+					a.imUserCache[id] = imUserCacheEntry{profile: p, ok: true, at: now}
+					result[id] = p
+				} else {
+					a.imUserCache[id] = imUserCacheEntry{at: now}
+				}
+			}
+		}
+		if len(a.imUserCache) > imProfileCacheMax {
+			for k, e := range a.imUserCache {
+				ttl := imProfileCacheTTL
+				if !e.ok {
+					ttl = imProfileNegTTL
+				}
+				if now.Sub(e.at) >= ttl {
+					delete(a.imUserCache, k)
+				}
+			}
+			if len(a.imUserCache) > imProfileCacheMax {
+				a.imUserCache = map[string]imUserCacheEntry{}
+			}
+		}
+		a.imUserMu.Unlock()
+	}
+	return result
+}
+
+func (a *AppApi) enrichIMSenders(cookie, conID, conShortID string, msgs []IMMessage) {
+	if len(msgs) == 0 {
+		return
+	}
+	need := map[string]bool{}
+	for i := range msgs {
+		m := &msgs[i]
+		id := strings.TrimSpace(m.SenderID)
+		if id == "" || id == "0" {
+			continue
+		}
+		fallback := fallbackIMSenderName(id)
+		if m.SenderName == "" || m.SenderName == fallback || m.SenderAvatar == "" {
+			need[id] = true
+		}
+	}
+	var ids []string
+	for id := range need {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	profiles := map[string]imUserProfile{}
+	if len(ids) > 0 {
+		profiles = a.lookupIMUserProfiles(cookie, conID, conShortID, ids)
+	}
+	for i := range msgs {
+		m := &msgs[i]
+		fallback := fallbackIMSenderName(m.SenderID)
+		if p, ok := profiles[m.SenderID]; ok {
+			if p.name != "" && (m.SenderName == "" || m.SenderName == fallback) {
+				m.SenderName = p.name
+			}
+			if p.avatar != "" && m.SenderAvatar == "" {
+				m.SenderAvatar = p.avatar
+			}
+		}
+		if m.SenderName == "" {
+			m.SenderName = fallback
+		}
+	}
 }

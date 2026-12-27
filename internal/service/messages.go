@@ -863,10 +863,11 @@ func (s *Service) latestMessageOfGroup(cookie string, g appapi.IMGroup) (summary
 	if err != nil || mr == nil || len(mr.Messages) == 0 {
 		return "", 0, ""
 	}
-	latest := mr.Messages[0]
-	for _, m := range mr.Messages {
-		if strings.TrimSpace(m.Text) != "" {
-			latest = m
+	// AppApi.IMMessages 已统一为时间升序（旧→新），最新消息在末尾。
+	latest := mr.Messages[len(mr.Messages)-1]
+	for i := len(mr.Messages) - 1; i >= 0; i-- {
+		if strings.TrimSpace(mr.Messages[i].Text) != "" {
+			latest = mr.Messages[i]
 			break
 		}
 	}

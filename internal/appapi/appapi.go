@@ -121,6 +121,8 @@ type AppApi struct {
 	nextByDevice     map[string]time.Time
 	narrationMu      sync.Mutex
 	narration        map[string]narrationCatalog
+	imUserMu         sync.Mutex
+	imUserCache      map[string]imUserCacheEntry
 }
 
 // New 构造客户端
