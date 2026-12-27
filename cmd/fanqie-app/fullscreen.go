@@ -31,9 +31,10 @@ const shellJS = `
 // shellBridgeRecoveryJS 在页面加载后补齐可能缺失的主窗口绑定。
 // WebView2 在部分场景（例如旧实例仍占用同一份固定用户数据目录时启动新实例，或首个导航
 // 早于绑定脚本注册提交）会漏掉 AddScriptToExecuteOnDocumentCreated 注入的脚本：此时页面里
-// window.external.invoke、__fanqie* 和 window.__FANQIE_SHELL__ 全部不存在，热区/工具栏只能
-// 退回网页全屏，无法退出壳的原生全屏。这里沿用 pipBridgeJS 的思路重放一层 RPC 包装，
-// Go 侧 Bind 注册的回调仍然有效。
+// window.external.invoke、__fanqie*、goPip* 和 window.__FANQIE_SHELL__ 全部不存在，热区/工具栏只能
+// 退回网页全屏，画中画按钮也因为没有 goPipOpen 退回浏览器原生视频 PiP。这里沿用 pipBridgeJS
+// 的思路重放一层 RPC 包装，Go 侧 Bind 注册的回调仍然有效；补桥后派发 fanqie-shell-ready
+// 事件，让前端从「无桥」刷新为「壳内窗口」入口。
 const shellBridgeRecoveryJS = `
 (function () {
   if (!window.chrome || !window.chrome.webview) return;
@@ -47,7 +48,10 @@ const shellBridgeRecoveryJS = `
     }
     return window.chrome.webview.postMessage(payload);
   }
-  ['__fanqieFullscreen', '__fanqieIsFullscreen', '__fanqieToggleFullscreen'].forEach(function (name) {
+  [
+    '__fanqieFullscreen', '__fanqieIsFullscreen', '__fanqieToggleFullscreen',
+    'goPipOpen', 'goPipClose', 'goPipCommand', 'goPipGetState', 'goPipIsOpen'
+  ].forEach(function (name) {
     if (typeof window[name] === 'function') return;
     window[name] = function () {
       var seq = RPC.nextSeq++;
@@ -71,6 +75,9 @@ const shellBridgeRecoveryJS = `
     shell.toggle = function () { return window.__fanqieToggleFullscreen(); };
   }
   window.__FANQIE_SHELL__ = shell;
+  try {
+    window.dispatchEvent(new Event('fanqie-shell-ready'));
+  } catch (_) {}
 })();
 `
 
