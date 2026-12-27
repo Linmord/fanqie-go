@@ -78,6 +78,10 @@ func main() {
 	// 自建无边框画中画窗口的桥接
 	bindPip(w)
 	w.Navigate(url)
+	// 页面加载后再补注一次桥接：第二个实例共用固定 WebView2 用户数据目录、或首个导航早于
+	// 绑定脚本注册提交时，AddScriptToExecuteOnDocumentCreated 注册的绑定会整体缺失。
+	stopShellRecovery := startShellBridgeRecovery(w)
+	defer stopShellRecovery()
 	log.Printf("窗口已创建，进入 webview.Run")
 	w.Run()
 	pipMgr.shutdown(1500 * time.Millisecond)
