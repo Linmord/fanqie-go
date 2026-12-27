@@ -877,6 +877,67 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return checkUpdate(serverVersion)
 	}
 
+	// ---- 消息中心（只读） ----
+	m["messageCenter"] = func(p map[string]any) (any, error) {
+		return svc.MessageCenter(pickB(p, "refresh"))
+	}
+	m["messageList"] = func(p map[string]any) (any, error) {
+		return svc.MessageList(
+			pickS(p, "kind"),
+			pickS(p, "cursor"),
+			pickN(p, "count"),
+			pickB(p, "refresh"),
+		)
+	}
+
+	// ---- 我的群聊（只读） ----
+	m["imGroups"] = func(p map[string]any) (any, error) {
+		return svc.IMGroups(pickS(p, "cursor"), pickN(p, "limit"), pickB(p, "refresh"))
+	}
+	m["imMessages"] = func(p map[string]any) (any, error) {
+		conversationID := pickS(p, "conversationId", "conversation_id")
+		if conversationID == "" {
+			return nil, errors.New("conversationId 不能为空")
+		}
+		return svc.IMMessages(
+			conversationID,
+			pickS(p, "conversationShortId", "conversation_short_id"),
+			pickN(p, "conversationType", "conversation_type"),
+			pickN(p, "direction"),
+			int64(pickN(p, "anchorIndex", "anchor_index")),
+			pickN(p, "limit"),
+			pickS(p, "cursor"),
+		)
+	}
+
+	// ---- 社区广场（只读） ----
+	m["plazaFeed"] = func(p map[string]any) (any, error) {
+		return svc.PlazaFeed(pickB(p, "refresh"))
+	}
+	m["plazaMore"] = func(p map[string]any) (any, error) {
+		return svc.PlazaMore(
+			pickS(p, "sessionId", "session_id"),
+			int64(pickN(p, "nextOffset", "next_offset")),
+			pickS(p, "cellId", "cell_id"),
+			pickS(p, "cellSubId", "cell_sub_id"),
+			pickN(p, "limit"),
+		)
+	}
+	m["postDetail"] = func(p map[string]any) (any, error) {
+		postID := pickS(p, "postId", "post_id")
+		if postID == "" {
+			return nil, errors.New("postId 不能为空")
+		}
+		return svc.PostDetail(postID)
+	}
+	m["postComments"] = func(p map[string]any) (any, error) {
+		postID := pickS(p, "postId", "post_id")
+		if postID == "" {
+			return nil, errors.New("postId 不能为空")
+		}
+		return svc.PostComments(postID, pickS(p, "cursor"), pickN(p, "count"))
+	}
+
 	return m
 }
 

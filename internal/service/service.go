@@ -74,6 +74,10 @@ type Service struct {
 	dramaEnrichMu       sync.Mutex
 	dramaEnrichTried    map[string]bool
 	dramaEnrichPending  int
+	msgCacheMu          sync.Mutex
+	msgCenterCache      *messageCenterCacheEntry
+	convInfoMu          sync.Mutex
+	convInfoCache       map[string]convInfoCacheEntry
 }
 
 type audioNarrationProvider interface {

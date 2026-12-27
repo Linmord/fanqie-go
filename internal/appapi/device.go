@@ -426,6 +426,11 @@ func v2SendAs(base, path string, device *Device, extra [][2]string, body []byte,
 
 // v2SendAsCookie 同 v2SendAs，但允许带登录 Cookie（评论等接口需要）。
 func v2SendAsCookie(base, path string, device *Device, extra [][2]string, body []byte, timeout uint64, ver v2Ver, cookie string) (*fcutil.Resp, error) {
+	return v2SendAsCookieHeaders(base, path, device, extra, body, timeout, ver, cookie, nil)
+}
+
+// v2SendAsCookieHeaders 在 v2SendAsCookie 基础上允许追加/覆盖请求头（如 Accept、Content-Type）。
+func v2SendAsCookieHeaders(base, path string, device *Device, extra [][2]string, body []byte, timeout uint64, ver v2Ver, cookie string, headers [][2]string) (*fcutil.Resp, error) {
 	pairs := patchVersion(contentPairs(device, extra), ver)
 	signed := appsign.Sign(pairs, device.DeviceID, ver.Name, body)
 	url := base + path + "?" + signed.Query
@@ -442,6 +447,9 @@ func v2SendAsCookie(base, path string, device *Device, extra [][2]string, body [
 		Headers(signed.Headers).
 		Header("x-reading-request", strconv.FormatInt(int64(now), 10)+"-"+strconv.Itoa(rand.Intn(1<<30))).
 		Timeout(timeout)
+	for _, h := range headers {
+		req = req.Header(h[0], h[1])
+	}
 	if body != nil {
 		req = req.Post(body)
 	}

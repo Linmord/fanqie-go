@@ -304,6 +304,8 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"offlineList", "offlineStatus", "offlineDownload", "offlineCancel", "offlineRemove",
 		"checkUpdate",
 		"appVersion",
+		"messageCenter", "messageList", "imGroups", "imMessages",
+		"plazaFeed", "plazaMore", "postDetail", "postComments",
 	}
 	for _, name := range nativeWant {
 		if _, ok := g.methods[name]; !ok {
