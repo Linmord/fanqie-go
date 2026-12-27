@@ -530,6 +530,9 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["preheatNarrationNext"] = func(p map[string]any) (any, error) {
 		return svc.PreheatNarrationNext(pickS(p, "abookId", "abook_id"), pickS(p, "itemId", "item_id"))
 	}
+	m["preheatAudio"] = func(p map[string]any) (any, error) {
+		return svc.PreheatAudio(pickS(p, "itemId", "item_id"), pickS(p, "toneId", "tone_id"))
+	}
 	m["audioCacheStats"] = func(p map[string]any) (any, error) {
 		return audioCacheStats(svc, p)
 	}

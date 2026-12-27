@@ -297,7 +297,7 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"listAccounts", "switchAccount", "removeAccount", "cancelLogin",
 		"getCloudShelf", "addToCloudShelf", "removeFromCloudShelf", "updateCloudProgress",
 		"addVideoToCloudShelf", "removeVideoFromCloudShelf", "updateVideoCloudProgress",
-		"commentEmojis", "audioPlayInfo", "audioTimepoints", "bookDetail",
+		"commentEmojis", "audioPlayInfo", "audioTimepoints", "preheatAudio", "bookDetail",
 		"history", "rankBoards", "rankBoard",
 		"dramaProbe", "dramaProbeBatch", "dramaSeasons", "dramaResolutions",
 		"deviceRegistration", "renewDevice", "setDeviceIdentity", "updateDeviceProfile",

@@ -2855,6 +2855,18 @@ func (s *Service) AudioPlay(itemID, toneID string) (any, error) {
 	if netstate.Offline() {
 		return nil, errors.New("离线状态下本章没有可用的听书缓存")
 	}
+	// 下一章预热已在排队或准备中：直接返回代理地址，避免再打一次上游 playinfo
+	//（冷启动可能十几秒）；/audio/ 请求会复用同一个 audioPreps。
+	if s.audioPreparePending(id, tone) || s.audioPreheatPending(id, tone) {
+		proxy := "/audio/" + id + "?tone=" + tone + "&v=" + audioProxyVersion
+		return map[string]any{
+			"url":       proxy,
+			"backupUrl": "",
+			"encrypted": false,
+			"proxyUrl":  proxy,
+			"preparing": true,
+		}, nil
+	}
 	audiodrm.ClearError(id, tone)
 	v, err := s.api.AudioPlayInfo(strings.TrimSpace(itemID), strings.TrimSpace(toneID))
 	if err != nil {
@@ -2892,46 +2904,86 @@ func (s *Service) attachAudioProxyWithPreheat(m map[string]any, itemID, toneID s
 	}
 }
 
-// QueueAudioPreheat 在真人主播开始播放后登记下一集。
-// 只做一次入队和去重，真正回源由单线程队列执行，避免与当前播放抢 CDN 连接。
-func (s *Service) QueueAudioPreheat(itemIDs []string, toneID string) {
-	if strings.TrimSpace(toneID) == "" {
-		return
+// QueueAudioPreheat 在开始播放后登记下一章/下一集音频。
+// 只做一次入队和去重（按 章节+音色，换音色不会误命中旧任务），真正回源由
+// 单线程队列执行，避免与当前播放抢 CDN 连接。返回实际新入队的数量。
+func (s *Service) QueueAudioPreheat(itemIDs []string, toneID string) int {
+	toneID = strings.TrimSpace(toneID)
+	if toneID == "" {
+		return 0
 	}
 	s.preheatMu.Lock()
 	seen := make(map[string]bool, len(itemIDs)+len(s.preheatQueue)+len(s.preheatDoing))
 	for _, queued := range s.preheatQueue {
-		itemID, _, ok := strings.Cut(queued, "/")
-		if ok {
-			seen[itemID] = true
-		}
+		seen[queued] = true
 	}
-	for itemID := range s.preheatDoing {
-		seen[itemID] = true
+	for key := range s.preheatDoing {
+		seen[key] = true
 	}
+	added := 0
 	for _, itemID := range itemIDs {
 		itemID = strings.TrimSpace(itemID)
-		if itemID == "" || seen[itemID] {
-			continue
-		}
-		seen[itemID] = true
-		if _, cached := audiodrm.Cached(itemID, toneID); cached {
+		if itemID == "" {
 			continue
 		}
 		key := itemID + "/" + toneID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if _, cached := audiodrm.Cached(itemID, toneID); cached {
+			continue
+		}
 		s.preheatQueue = append(s.preheatQueue, key)
 		if s.preheatDoing == nil {
 			s.preheatDoing = make(map[string]bool)
 		}
-		s.preheatDoing[itemID] = true
+		s.preheatDoing[key] = true
+		added++
+	}
+	if added == 0 {
+		s.preheatMu.Unlock()
+		return 0
 	}
 	if s.preheating {
 		s.preheatMu.Unlock()
-		return
+		return added
 	}
 	s.preheating = true
 	s.preheatMu.Unlock()
 	go s.runAudioPreheat()
+	return added
+}
+
+// PreheatAudio 把指定章节/音色加入后台预热队列（AI 音色下一章预取用）。
+// 复用 QueueAudioPreheat 的单线程队列与去重，缓存命中或离线时不入队。
+func (s *Service) PreheatAudio(itemID, toneID string) (any, error) {
+	id := strings.TrimSpace(itemID)
+	tone := strings.TrimSpace(toneID)
+	if id == "" || tone == "" {
+		return nil, errors.New("item_id 与 tone_id 都不能为空")
+	}
+	if netstate.Offline() {
+		return map[string]any{"queued": 0, "itemIds": []string{}}, nil
+	}
+	added := s.QueueAudioPreheat([]string{id}, tone)
+	if added == 0 {
+		return map[string]any{"queued": 0, "itemIds": []string{}}, nil
+	}
+	return map[string]any{"queued": added, "itemIds": []string{id}}, nil
+}
+
+func (s *Service) audioPreparePending(id, tone string) bool {
+	s.audioPrepMu.Lock()
+	defer s.audioPrepMu.Unlock()
+	_, ok := s.audioPreps[id+"/"+tone]
+	return ok
+}
+
+func (s *Service) audioPreheatPending(id, tone string) bool {
+	s.preheatMu.Lock()
+	defer s.preheatMu.Unlock()
+	return s.preheatDoing[id+"/"+tone]
 }
 
 func (s *Service) runAudioPreheat() {
@@ -2948,7 +3000,7 @@ func (s *Service) runAudioPreheat() {
 		itemID, toneID, ok := strings.Cut(key, "/")
 		release := func() {
 			s.preheatMu.Lock()
-			delete(s.preheatDoing, itemID)
+			delete(s.preheatDoing, key)
 			s.preheatMu.Unlock()
 		}
 		if !ok {
@@ -2963,9 +3015,9 @@ func (s *Service) runAudioPreheat() {
 			release()
 			continue
 		}
-		// 走 s.PrepareAudio：复用 audioPreps 同集合并，用户紧接着点下一集时不会与预热并发抢同一 CDN。
+		// 走 s.PrepareAudio：复用 audioPreps 同集合并，用户紧接着点下一章时不会与预热并发抢同一 CDN。
 		if _, err := s.PrepareAudio(itemID, toneID); err != nil {
-			log.Printf("主播下一集预热 %s/%s 失败: %v", itemID, toneID, err)
+			log.Printf("音频预热队列 %s/%s 失败: %v", itemID, toneID, err)
 		}
 		release()
 	}

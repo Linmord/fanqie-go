@@ -676,6 +676,58 @@ func TestPreheatNarrationNextDeduplicatesQueue(t *testing.T) {
 	}
 }
 
+func TestPreheatAudioQueuesByToneAndSkipsCachedOrOffline(t *testing.T) {
+	fcutil.SetRoot(t.TempDir())
+	t.Cleanup(netstate.MarkOnline)
+	svc := &Service{}
+	svc.preheating = true // 只测入队，不让后台协程真的回源
+	queuedOf := func(v any) int {
+		m, _ := v.(map[string]any)
+		n, _ := m["queued"].(int)
+		return n
+	}
+	first, err := svc.PreheatAudio("audio-next", "97")
+	if err != nil || queuedOf(first) != 1 {
+		t.Fatalf("首次预热应入队: %#v err=%v", first, err)
+	}
+	if again, err := svc.PreheatAudio("audio-next", "97"); err != nil || queuedOf(again) != 0 {
+		t.Fatalf("重复预热不应重复入队: %#v err=%v", again, err)
+	}
+	if otherTone, err := svc.PreheatAudio("audio-next", "1"); err != nil || queuedOf(otherTone) != 1 {
+		t.Fatalf("不同音色应独立入队: %#v err=%v", otherTone, err)
+	}
+	svc.preheatMu.Lock()
+	queue := append([]string(nil), svc.preheatQueue...)
+	svc.preheatMu.Unlock()
+	if !reflect.DeepEqual(queue, []string{"audio-next/97", "audio-next/1"}) {
+		t.Fatalf("预热队列不符合预期: %#v", queue)
+	}
+	if !svc.audioPreheatPending("audio-next", "97") {
+		t.Fatal("已在预热队列中的章节应被识别")
+	}
+	svc.audioPrepMu.Lock()
+	svc.audioPreps = map[string]*audioPrepCall{"audio-next/97": {}}
+	svc.audioPrepMu.Unlock()
+	if !svc.audioPreparePending("audio-next", "97") {
+		t.Fatal("正在准备的章节应被识别")
+	}
+
+	cachedPath := audiodrm.PathOf("audio-cached", "97")
+	if err := os.MkdirAll(filepath.Dir(cachedPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachedPath, bytes.Repeat([]byte{1}, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cached, err := svc.PreheatAudio("audio-cached", "97"); err != nil || queuedOf(cached) != 0 {
+		t.Fatalf("已缓存的章节不应再入队: %#v err=%v", cached, err)
+	}
+	netstate.MarkOffline()
+	if offline, err := svc.PreheatAudio("audio-offline", "97"); err != nil || queuedOf(offline) != 0 {
+		t.Fatalf("离线时不应入队: %#v err=%v", offline, err)
+	}
+}
+
 func TestRunAudioPreheatUsesPrepareAudioAndIsolatesFailure(t *testing.T) {
 	fcutil.SetRoot(t.TempDir())
 	prepared := make(chan string, 4)
@@ -696,7 +748,7 @@ func TestRunAudioPreheatUsesPrepareAudioAndIsolatesFailure(t *testing.T) {
 	}
 	svc.preheating = true
 	svc.preheatQueue = []string{"audio-a/0", "audio-b/0"}
-	svc.preheatDoing = map[string]bool{"audio-a": true, "audio-b": true}
+	svc.preheatDoing = map[string]bool{"audio-a/0": true, "audio-b/0": true}
 	done := make(chan struct{})
 	go func() {
 		svc.runAudioPreheat()
