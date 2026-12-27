@@ -302,3 +302,119 @@ func TestExplicit1080RequestDoesNotQuarantineValid720Cache(t *testing.T) {
 	}
 	assertNotQuarantined("explicit-720-hit")
 }
+
+func TestCachedDramaVariantAcceptsUpstreamMislabeled1080pDeclared720(t *testing.T) {
+	isolateWebAPIData(t)
+	const videoID = "7716405639584418840"
+	writeDramaQualityMeta(videoID, []dramaResolution{
+		{label: "1080p", width: 1280, height: 720, codec: "bytevc1", bitrate: 496221},
+		{label: "720p", width: 1280, height: 720, codec: "bytevc2"},
+	})
+	dir := filepath.Join(fcutil.DataDir(), "drama")
+	seriesDir := filepath.Join(dir, "series")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(seriesDir, videoID+"_1080p.mp4")
+	data := qualityTestMP4("hvc1", 1280, 720)
+	if err := os.WriteFile(target, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dramavid.InvalidateDirCache(dir)
+
+	// 缓存键仍按显式 q=1080p 落盘与命中，不因上游误标改档位后缀。
+	if got, ok := CachedDramaVariantPathWithPref(dir, videoID, "1080p", true); !ok || got != target {
+		t.Fatalf("上游 1080p 档声明 720p 时成品 720p 应命中: got=%q ok=%v", got, ok)
+	}
+	if got := CachedDramaVariantPaths(dir, []string{videoID}, "1080p"); got[videoID] != target {
+		t.Fatalf("批量查询 1080p 应命中误标档: %v", got)
+	}
+	entries, err := os.ReadDir(seriesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".invalid-") {
+			t.Fatalf("按上游声明放行的成品不应被隔离: %s", e.Name())
+		}
+	}
+	if got := DramaDeclaredHeight(videoID, "1080p"); got != 720 {
+		t.Fatalf("DramaDeclaredHeight = %d，想要 720", got)
+	}
+}
+
+func TestCachedDramaVariantRejects720WhenDeclaredIs1080OrUnknown(t *testing.T) {
+	isolateWebAPIData(t)
+	dir := filepath.Join(fcutil.DataDir(), "drama")
+	seriesDir := filepath.Join(dir, "series")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name     string
+		videoID  string
+		height   int
+		actualH  uint16
+		wantPass bool
+	}{
+		{"declared1080-actual720", "7716405639584418841", 1080, 720, false},
+		{"declared0-actual720", "7716405639584418842", 0, 720, false},
+		{"declared720-actual360", "7716405639584418843", 720, 360, false},
+		{"declared1080-actual1080", "7716405639584418844", 1080, 1080, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeDramaQualityMeta(tc.videoID, []dramaResolution{
+				{label: "1080p", width: 1280, height: tc.height, codec: "bytevc1"},
+			})
+			target := filepath.Join(seriesDir, tc.videoID+"_1080p.mp4")
+			if err := os.WriteFile(target, qualityTestMP4("hvc1", 1280, tc.actualH), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			dramavid.InvalidateDirCache(dir)
+			got, ok := CachedDramaVariantPathWithPref(dir, tc.videoID, "1080p", true)
+			if tc.wantPass {
+				if !ok || got != target {
+					t.Fatalf("真实 1080p 应命中: got=%q ok=%v", got, ok)
+				}
+				return
+			}
+			if ok {
+				t.Fatalf("应按严格档位拒绝并隔离: got=%q", got)
+			}
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatalf("脏缓存应被隔离: %v", err)
+			}
+		})
+	}
+}
+
+func TestGetDramaSourceExposesUpstreamDeclaredDimensions(t *testing.T) {
+	isolateWebAPIData(t)
+	oldLoader := dramaSourceLoader
+	t.Cleanup(func() { dramaSourceLoader = oldLoader })
+
+	const videoID = "7716405639584418840"
+	dramaSourceLoader = func(api *appapi.AppApi, id, quality, cookie string) (dramaURL, error) {
+		return dramaURL{
+			quality: "1080p",
+			codec:   "bytevc1",
+			url:     "https://cdn.example/mislabeled-1080p.mp4",
+			backup:  "https://cdn-backup.example/mislabeled-1080p.mp4",
+			resolutions: []dramaResolution{
+				{label: "1080p", width: 1280, height: 720, codec: "bytevc1", url: "https://cdn.example/mislabeled-1080p.mp4", backup: "https://cdn-backup.example/mislabeled-1080p.mp4"},
+				{label: "720p", width: 1280, height: 720, codec: "bytevc2", url: "https://cdn.example/720p.mp4"},
+			},
+		}, nil
+	}
+	src, err := GetDramaSourceWithPref(&appapi.AppApi{}, videoID, "1080p", "", true)
+	if err != nil {
+		t.Fatalf("显式 1080p 上游误标档不应被拒绝: %v", err)
+	}
+	if src.Quality != "1080p" || src.Width != 1280 || src.Height != 720 {
+		t.Fatalf("应保留 1080p 标签并暴露声明宽高: %+v", src)
+	}
+	if src.Backup != "https://cdn-backup.example/mislabeled-1080p.mp4" {
+		t.Fatalf("应暴露备用地址: %+v", src)
+	}
+}

@@ -38,6 +38,9 @@ type Source struct {
 	Direct   bool
 	// Quality 是请求/片源对应的显式清晰度标签（如 1080p）。留空时从 VideoID 后缀推断。
 	Quality string
+	// DeclaredHeight 是上游为该档位声明的视频高度（如误标 1080p 档实际声明 720）。
+	// 仅用于放宽成品高度下限，0 表示未知/按原严格校验。
+	DeclaredHeight int
 }
 
 // ProgressFunc receives a coarse stage and an overall percentage.
@@ -311,6 +314,12 @@ func localPathVariantMatch(dir, videoID, suffix string) (string, bool) {
 
 // CachedPath 报某一集是否已经转好（顺手把过期文件删掉）。
 func CachedPath(dir, videoID string) (string, bool) {
+	return CachedPathWithDeclaredHeight(dir, videoID, 0)
+}
+
+// CachedPathWithDeclaredHeight 与 CachedPath 相同，但按上游声明高度校验成品，
+// 避免上游自标错档的 720p 成品在缓存命中时被当成假画质隔离。
+func CachedPathWithDeclaredHeight(dir, videoID string, declaredHeight int) (string, bool) {
 	p, exists := locatePath(dir, videoID)
 	if !exists {
 		return "", false
@@ -324,7 +333,7 @@ func CachedPath(dir, videoID string) (string, bool) {
 		invalidateDirIndex(dir)
 		return "", false
 	}
-	if !usable(p, st) {
+	if !usableWithDeclaredHeight(p, st, declaredHeight) {
 		// 坏成品/清晰度不符的脏缓存改名隔离，下次按新片源重转，不要一直发黑屏
 		_, _ = QuarantineArtifact(p)
 		invalidateDirIndex(dir)
@@ -336,6 +345,11 @@ func CachedPath(dir, videoID string) (string, bool) {
 // LocalPath 只看文件是否真实存在，不套转码缓存的 72 小时过期策略。
 // 离线下载的剧集必须一直可用，清理交给设置页的缓存管理。
 func LocalPath(dir, videoID string) (string, bool) {
+	return LocalPathWithDeclaredHeight(dir, videoID, 0)
+}
+
+// LocalPathWithDeclaredHeight 与 LocalPath 相同，但按上游声明高度校验成品。
+func LocalPathWithDeclaredHeight(dir, videoID string, declaredHeight int) (string, bool) {
 	p, exists := locatePath(dir, videoID)
 	if !exists {
 		return "", false
@@ -344,9 +358,23 @@ func LocalPath(dir, videoID string) (string, bool) {
 	if err != nil || st.Size() == 0 {
 		return "", false
 	}
-	if !usable(p, st) {
+	if !usableWithDeclaredHeight(p, st, declaredHeight) {
 		_, _ = QuarantineArtifact(p)
 		invalidateDirIndex(dir)
+		return "", false
+	}
+	return p, true
+}
+
+// LocalPathExisting 只看成品文件是否真实存在且非空，不做清晰度/结构隔离。
+// 供上层先读取上游声明高度、再调用 ValidateArtifactQualityWithDeclaredHeight 做统一校验。
+func LocalPathExisting(dir, videoID string) (string, bool) {
+	p, exists := locatePath(dir, videoID)
+	if !exists {
+		return "", false
+	}
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() || st.Size() == 0 {
 		return "", false
 	}
 	return p, true
@@ -356,6 +384,10 @@ func LocalPath(dir, videoID string) (string, bool) {
 // 确认成品仍可交给浏览器播放且没有用低清片源冒充高档次。
 func usable(path string, _ os.FileInfo) bool {
 	return ValidateArtifactPath(path) == nil
+}
+
+func usableWithDeclaredHeight(path string, _ os.FileInfo, declaredHeight int) bool {
+	return ValidateArtifactPathWithDeclaredHeight(path, declaredHeight) == nil
 }
 
 // job 是一次正在进行的解密/标准化，同一集并发进来只做一份。
@@ -420,7 +452,7 @@ func prepareWithProgress(dir string, src Source, logf func(string, ...any), prog
 	if !ValidID(src.VideoID) {
 		return "", errors.New("视频 id 不合法")
 	}
-	if p, ok := CachedPath(dir, src.VideoID); ok {
+	if p, ok := CachedPathWithDeclaredHeight(dir, src.VideoID, src.DeclaredHeight); ok {
 		if progress != nil {
 			progress("done", 100)
 		}
@@ -612,7 +644,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 			os.Remove(tmp)
 			return "", fmt.Errorf("保存明文片源失败：%w", err)
 		}
-		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
+		if err := FinalizeArtifactWithDeclaredHeight(tmp, out, src.Quality, src.DeclaredHeight); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -638,7 +670,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 				return "", fmt.Errorf("VVC 片源标准化失败：%w", nerr)
 			}
 		}
-		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
+		if err := FinalizeArtifactWithDeclaredHeight(tmp, out, src.Quality, src.DeclaredHeight); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -665,7 +697,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 			os.Remove(tmp)
 			return "", fmt.Errorf("纯 Go 解密失败：%w", decErr)
 		}
-		if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
+		if err := FinalizeArtifactWithDeclaredHeight(tmp, out, src.Quality, src.DeclaredHeight); err != nil {
 			os.Remove(tmp)
 			return "", err
 		}
@@ -697,7 +729,7 @@ func TranscodeEncrypted(dir, encPath string, src Source, logf func(string, ...an
 		os.Remove(tmp)
 		return "", errors.New("VVC 片源标准化失败：未找到可改写的 bvc2/bv2C")
 	}
-	if err := FinalizeArtifact(tmp, out, src.Quality); err != nil {
+	if err := FinalizeArtifactWithDeclaredHeight(tmp, out, src.Quality, src.DeclaredHeight); err != nil {
 		os.Remove(tmp)
 		return "", err
 	}

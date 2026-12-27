@@ -52,7 +52,7 @@ func warmDramaStreamFirstBlock(videoID, quality string, src webapi.DramaSource) 
 	fetch := func(ctx context.Context, start, end int64) ([]byte, error) {
 		return fetchDramaCencChunk(ctx, entry, start, end)
 	}
-	if _, err := dramavid.DefaultStreamCache().ReadBlock(ctx, cacheKey, 0, entry.total, finalPath, fetch); err != nil {
+	if _, err := dramavid.DefaultStreamCache().ReadBlockWithDeclaredHeight(ctx, cacheKey, 0, entry.total, finalPath, src.Height, fetch); err != nil {
 		log.Printf("短剧预热 %s 首块失败：%v", videoID, err)
 	}
 }

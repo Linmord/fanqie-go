@@ -203,7 +203,8 @@ func (g *gateway) handleDramaCacheUpload() http.HandlerFunc {
 		if label == "" {
 			label = dramavid.ArtifactQualityLabel(target)
 		}
-		if err := dramavid.FinalizeArtifact(tmpName, target, label); err != nil {
+		declaredHeight := webapi.DramaDeclaredHeight(id, label)
+		if err := dramavid.FinalizeArtifactWithDeclaredHeight(tmpName, target, label, declaredHeight); err != nil {
 			_ = os.Remove(tmpName)
 			http.Error(w, "invalid mp4 upload: "+err.Error(), http.StatusBadRequest)
 			return

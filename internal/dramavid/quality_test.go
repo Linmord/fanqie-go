@@ -289,3 +289,111 @@ func TestFinalizeArtifactRejectsInvalidBeforeTouchingExistingTarget(t *testing.T
 		})
 	}
 }
+
+func TestValidateArtifactQualityDeclaredHeightRelaxation(t *testing.T) {
+	dir := t.TempDir()
+	p1080 := writeProbeFile(t, dir, "true1080.mp4", probeVideoMP4("hvc1", 1920, 1080))
+	p720 := writeProbeFile(t, dir, "p720.mp4", probeVideoMP4("vvc1", 1280, 720))
+	p360 := writeProbeFile(t, dir, "p360.mp4", probeVideoMP4("avc1", 640, 360))
+
+	// 上游 1080p 档自己声明 height=720：真实 720p 放行，真实 1080p 更应放行。
+	if err := ValidateArtifactQualityWithDeclaredHeight(p720, "1080p", 720); err != nil {
+		t.Fatalf("上游 1080p 档声明 720p、成品 720p 应放行: %v", err)
+	}
+	if err := ValidateArtifactQualityWithDeclaredHeight(p1080, "1080p", 720); err != nil {
+		t.Fatalf("上游声明 720p、实际 1080p 应放行: %v", err)
+	}
+	if err := ValidateArtifactQualityWithDeclaredHeight(p1080, "1080p", 0); err != nil {
+		t.Fatalf("真实 1920x1080 应按严格档位通过: %v", err)
+	}
+
+	// 声明 1080/未知，或声明 720 但成品只有 360：仍必须拒绝。
+	cases := []struct {
+		name     string
+		path     string
+		declared int
+		want     string
+	}{
+		{"declared1080-actual720", p720, 1080, "实际 720p"},
+		{"declared0-actual720", p720, 0, "实际 720p"},
+		{"declared720-actual360", p360, 720, "实际 360p"},
+		{"declared1080-actual360", p360, 1080, "实际 360p"},
+	}
+	for _, tc := range cases {
+		err := ValidateArtifactQualityWithDeclaredHeight(tc.path, "1080p", tc.declared)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "已拒绝缓存") {
+			t.Errorf("%s: 应拒绝并报告 %s，实际 %v", tc.name, tc.want, err)
+		}
+	}
+
+	// 文件名带 _1080p 的 720p 文件：严格路径仍拒绝，带声明高度时放行。
+	labeled := writeProbeFile(t, dir, "7716405639584418840_1080p.mp4", probeVideoMP4("vvc1", 1280, 720))
+	if err := ValidateArtifactPath(labeled); err == nil {
+		t.Fatal("严格 ValidateArtifactPath 仍应拒绝 _1080p 的 720p 文件")
+	}
+	if err := ValidateArtifactPathWithDeclaredHeight(labeled, 720); err != nil {
+		t.Fatalf("带上游声明高度 720 的读取校验应放行: %v", err)
+	}
+	if err := ValidateArtifactPathWithDeclaredHeight(labeled, 0); err == nil {
+		t.Fatal("无声明高度时读取校验仍应拒绝 720p 冒充 1080p")
+	}
+}
+
+func TestFinalizeArtifactWithDeclaredHeightAcceptsMislabeledTier(t *testing.T) {
+	dir := t.TempDir()
+	const videoID = "7716405639584418840"
+	out := filepath.Join(dir, videoID+"_1080p.mp4")
+
+	tmpReject := writeProbeFile(t, dir, "reject.part.mp4", probeVideoMP4("vvc1", 1280, 720))
+	if err := FinalizeArtifactWithDeclaredHeight(tmpReject, out, "1080p", 0); err == nil {
+		t.Fatal("无上游声明高度时 720p 不得落盘为 1080p")
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("拒绝后不应产生目标文件: %v", err)
+	}
+
+	tmpOK := writeProbeFile(t, dir, "ok.part.mp4", probeVideoMP4("vvc1", 1280, 720))
+	if err := FinalizeArtifactWithDeclaredHeight(tmpOK, out, "1080p", 720); err != nil {
+		t.Fatalf("上游声明 720p 时 720p 成品应落盘: %v", err)
+	}
+	if info := ProbeVideoInfo(out); info.Height != 720 {
+		t.Fatalf("落盘成品实际高度 = %d，想要 720", info.Height)
+	}
+
+	// 已有误标档成品（实际 720p）在新成品替换时应按声明高度校验通过，不被隔离。
+	tmpNext := writeProbeFile(t, dir, "next.part.mp4", probeVideoMP4("vvc1", 1280, 720))
+	if err := FinalizeArtifactWithDeclaredHeight(tmpNext, out, "1080p", 720); err != nil {
+		t.Fatalf("替换已有误标档成品失败: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".invalid-") {
+			t.Fatalf("按上游声明放行的成品不应被隔离: %s", e.Name())
+		}
+	}
+}
+
+func TestLocalPathWithDeclaredHeightKeepsMislabeled720(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() { invalidateDirIndex(dir) })
+	const videoID = "7716405639584418840"
+	seriesDir := filepath.Join(dir, "series")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(seriesDir, videoID+"_1080p.mp4")
+	data := probeVideoMP4("vvc1", 1280, 720)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := LocalPathWithDeclaredHeight(dir, videoID+"_1080p", 720); !ok || got != path {
+		t.Fatalf("带声明高度的 720p 误标档应命中: got=%q ok=%v", got, ok)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("命中后原文件应保留且内容不变: err=%v", err)
+	}
+}

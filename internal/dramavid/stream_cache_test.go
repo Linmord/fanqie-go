@@ -105,6 +105,45 @@ func TestStreamCacheHitAndSingleflight(t *testing.T) {
 	}
 }
 
+func TestStreamCacheFinalizeWithDeclaredHeightAllowsMislabeledTier(t *testing.T) {
+	root := t.TempDir()
+	c := NewStreamCache(StreamCacheOptions{Dir: filepath.Join(root, "_stream_cache"), BlockSize: 16, MaxBytes: 1 << 20})
+	payload := streamTestMP4()
+	total := int64(len(payload))
+	count := (total + 15) / 16
+	fetch := func(ctx context.Context, start, end int64) ([]byte, error) {
+		return append([]byte(nil), payload[start:end+1]...), nil
+	}
+
+	// 有上游声明高度 720：1080p 标签的 720p 成品转正应通过。
+	finalOK := filepath.Join(root, "_items", "vid-mis", "vid-mis_1080p.mp4")
+	for i := int64(0); i < count; i++ {
+		if _, err := c.ReadBlockWithDeclaredHeight(context.Background(), "vid-mis|1080p|hevc", i, total, finalOK, 720, fetch); err != nil {
+			t.Fatalf("declared block %d: %v", i, err)
+		}
+	}
+	c.Flush()
+	got, err := os.ReadFile(finalOK)
+	if err != nil {
+		t.Fatalf("带声明高度的误标档应转正成功: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("转正成品内容不一致: len=%d want=%d", len(got), len(payload))
+	}
+
+	// 无声明高度：同样 720p 内容落盘为 _1080p.mp4 仍必须被严格拒绝。
+	finalStrict := filepath.Join(root, "_items", "vid-strict", "vid-strict_1080p.mp4")
+	for i := int64(0); i < count; i++ {
+		if _, err := c.ReadBlock(context.Background(), "vid-strict|1080p|hevc", i, total, finalStrict, fetch); err != nil {
+			t.Fatalf("strict block %d: %v", i, err)
+		}
+	}
+	c.Flush()
+	if _, err := os.Stat(finalStrict); !os.IsNotExist(err) {
+		t.Fatalf("无上游声明时 720p 不得转正为 1080p: %v", err)
+	}
+}
+
 func TestStreamCachePromotesCompleteMP4(t *testing.T) {
 	root := t.TempDir()
 	cacheDir := filepath.Join(root, "_stream_cache")

@@ -172,18 +172,20 @@ func openLocalRemuxSession(path string) (*dramaRemuxSession, error) {
 
 func (g *gateway) openDramaRemuxDirectSession(ctx context.Context, videoID, quality string, hevcNative bool, src webapi.DramaSource) (*dramaRemuxSession, error) {
 	currentURL := src.URL
-	load := func(ctx context.Context, url string) (*dramavid.MP4Info, error) {
-		mi, err := dramavid.LoadMoov(ctx, url, false)
+	currentBackup := strings.TrimSpace(src.Backup)
+	load := func(ctx context.Context, url, backup string) (*dramavid.MP4Info, error) {
+		mi, err := dramavid.LoadMoovWithBackup(ctx, url, backup, false)
 		if err != nil {
 			return nil, err
 		}
 		return dramavid.ParseMP4Moov(mi.Moov)
 	}
-	info, err := load(ctx, currentURL)
+	info, err := load(ctx, currentURL, currentBackup)
 	if err != nil {
 		if fresh, ferr := g.refreshPlainRemuxSource(ctx, videoID, quality, hevcNative); ferr == nil {
 			currentURL = fresh.URL
-			info, err = load(ctx, currentURL)
+			currentBackup = strings.TrimSpace(fresh.Backup)
+			info, err = load(ctx, currentURL, currentBackup)
 		}
 	}
 	if err != nil {
@@ -197,7 +199,12 @@ func (g *gateway) openDramaRemuxDirectSession(ctx context.Context, videoID, qual
 		if end > math.MaxInt64 {
 			return nil, errors.New("Range 超出范围")
 		}
-		body, _, ferr := fetchDramaUpstreamRange(ctx, currentURL, int64(start), int64(end-1))
+		fetchURL := currentURL
+		body, _, ferr := fetchDramaUpstreamRange(ctx, fetchURL, int64(start), int64(end-1))
+		if ferr != nil && currentBackup != "" && currentBackup != fetchURL && ctx.Err() == nil {
+			log.Printf("短剧 remux 明文区间主地址拉取失败，切换备用地址重试: %v", ferr)
+			body, _, ferr = fetchDramaUpstreamRange(ctx, currentBackup, int64(start), int64(end-1))
+		}
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -211,11 +218,12 @@ func (g *gateway) openDramaRemuxDirectSession(ctx context.Context, videoID, qual
 		if ferr != nil {
 			return ferr
 		}
-		next, lerr := load(ctx, fresh.URL)
+		next, lerr := load(ctx, fresh.URL, fresh.Backup)
 		if lerr != nil {
 			return lerr
 		}
 		currentURL = fresh.URL
+		currentBackup = strings.TrimSpace(fresh.Backup)
 		sess.info = next
 		return nil
 	}
@@ -314,7 +322,7 @@ func ensureCencEntryMoov(ctx context.Context, entry *dramaCencEntry, url string)
 	if len(entry.moov) > 0 {
 		return nil
 	}
-	info, err := dramavid.LoadCencSource(ctx, url, false)
+	info, err := dramavid.LoadCencSourceWithBackup(ctx, url, entry.backup, false)
 	if err != nil {
 		return err
 	}

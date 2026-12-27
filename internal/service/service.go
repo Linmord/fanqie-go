@@ -1772,15 +1772,15 @@ func (s *Service) warmDramaOne(videoID, quality string) {
 	defer cancel()
 	switch {
 	case src.Direct:
-		if err := dramavid.PrefetchMoov(ctx, src.URL); err != nil {
+		if err := dramavid.PrefetchMoovWithBackup(ctx, src.URL, src.Backup); err != nil {
 			log.Printf("短剧预热 %s (%s) 预取 moov 失败：%v", videoID, quality, err)
 		}
 	case src.Encrypt:
-		if err := dramavid.PrefetchCenc(ctx, src.URL); err != nil {
+		if err := dramavid.PrefetchCencWithBackup(ctx, src.URL, src.Backup); err != nil {
 			log.Printf("短剧预热 %s (%s) 预取 CENC moov 失败：%v", videoID, quality, err)
 		}
 	default:
-		if err := dramavid.PrefetchMoov(ctx, src.URL); err != nil {
+		if err := dramavid.PrefetchMoovWithBackup(ctx, src.URL, src.Backup); err != nil {
 			log.Printf("短剧预热 %s (%s) 预取 moov 失败：%v", videoID, quality, err)
 		}
 	}
@@ -2020,14 +2020,15 @@ func (s *Service) prepareDramaVideoQualityOnce(videoID, quality, key string, rep
 		}
 		actualQuality := strings.TrimSpace(src.Quality)
 		p, err := dramavid.PrepareWithProgressOnce(dramaCacheDir(), dramavid.Source{
-			VideoID:  webapi.DramaArtifactID(videoID, actualQuality, src.Codec),
-			SeriesID: offline.DramaSeriesID(videoID),
-			URL:      src.URL,
-			SpadeA:   src.SpadeA,
-			Codec:    src.Codec,
-			Duration: src.Duration,
-			Direct:   src.Direct,
-			Quality:  actualQuality,
+			VideoID:        webapi.DramaArtifactID(videoID, actualQuality, src.Codec),
+			SeriesID:       offline.DramaSeriesID(videoID),
+			URL:            src.URL,
+			SpadeA:         src.SpadeA,
+			Codec:          src.Codec,
+			Duration:       src.Duration,
+			Direct:         src.Direct,
+			Quality:        actualQuality,
+			DeclaredHeight: src.Height,
 		}, log.Printf, report)
 		if err != nil {
 			lastErr = err
@@ -2424,14 +2425,15 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 
 	srcFor := func(src webapi.DramaSource, actualQuality string) dramavid.Source {
 		return dramavid.Source{
-			VideoID:  dramaVariantID(videoID, actualQuality),
-			SeriesID: offline.DramaSeriesID(videoID),
-			URL:      src.URL,
-			SpadeA:   src.SpadeA,
-			Codec:    src.Codec,
-			Duration: src.Duration,
-			Direct:   src.Direct,
-			Quality:  actualQuality,
+			VideoID:        dramaVariantID(videoID, actualQuality),
+			SeriesID:       offline.DramaSeriesID(videoID),
+			URL:            src.URL,
+			SpadeA:         src.SpadeA,
+			Codec:          src.Codec,
+			Duration:       src.Duration,
+			Direct:         src.Direct,
+			Quality:        actualQuality,
+			DeclaredHeight: src.Height,
 		}
 	}
 
@@ -2592,14 +2594,15 @@ func (s *Service) transcodeDramaDownload(key string, runID uint64) {
 
 	variantID := dramaVariantID(videoID, quality)
 	srcStruct := dramavid.Source{
-		VideoID:  variantID,
-		SeriesID: offline.DramaSeriesID(videoID),
-		URL:      src.URL,
-		SpadeA:   src.SpadeA,
-		Codec:    src.Codec,
-		Duration: src.Duration,
-		Direct:   src.Direct,
-		Quality:  quality,
+		VideoID:        variantID,
+		SeriesID:       offline.DramaSeriesID(videoID),
+		URL:            src.URL,
+		SpadeA:         src.SpadeA,
+		Codec:          src.Codec,
+		Duration:       src.Duration,
+		Direct:         src.Direct,
+		Quality:        quality,
+		DeclaredHeight: src.Height,
 	}
 	out, err := dramavid.TranscodeEncrypted(
 		dramaCacheDir(),
