@@ -29,7 +29,7 @@ var (
 	procIsIconic    = fqUser32.NewProc("IsIconic")
 
 	fqMu    sync.Mutex
-	fqSaved *fqWindow
+	fqSaved = make(map[uintptr]*fqWindow)
 
 	fqHookMu sync.Mutex
 	fqHooks  = make(map[uintptr]fqWndHook)
@@ -97,6 +97,11 @@ func fqWindowProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		delete(fqHooks, hwnd)
 	}
 	fqHookMu.Unlock()
+	if msg == fqWMNCDestroy {
+		fqMu.Lock()
+		delete(fqSaved, hwnd)
+		fqMu.Unlock()
+	}
 	if msg == fqWMSysCommand && wParam&fqSysCommandMask == fqSCMaximize && hook.view != nil {
 		view := hook.view
 		view.Dispatch(func() {
@@ -175,16 +180,22 @@ func toggleNativeFullscreen(w webview.WebView) bool {
 	key := uintptr(hwnd)
 	fqMu.Lock()
 	defer fqMu.Unlock()
-	if fqSaved != nil {
+	if fqToggleWouldExitLocked(key) {
 		return setNativeFullscreenLocked(key, false)
 	}
 	return setNativeFullscreenLocked(key, true)
 }
 
+// fqToggleWouldExitLocked 要求调用方已持有 fqMu。快照按 HWND 分开保存，
+// 多个 webview 窗口各自进出全屏时互不覆盖。
+func fqToggleWouldExitLocked(hwnd uintptr) bool {
+	return fqSaved[hwnd] != nil
+}
+
 // setNativeFullscreenLocked 要求调用方已持有 fqMu；返回操作后的原生全屏状态。
 func setNativeFullscreenLocked(hwnd uintptr, on bool) bool {
 	if on {
-		if fqSaved != nil {
+		if fqSaved[hwnd] != nil {
 			return true
 		}
 		if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
@@ -217,18 +228,20 @@ func setNativeFullscreenLocked(hwnd uintptr, on bool) bool {
 			// 铺满失败：恢复原样式，避免窗口留在无边框半成品状态
 			procSetWndLong.Call(hwnd, uintptr(fqStyleIndex), style)
 			procSetWndPos.Call(hwnd, 0, uintptr(rc.left), uintptr(rc.top), uintptr(rc.right-rc.left), uintptr(rc.bottom-rc.top), uintptr(fqSWPNoZOrder|fqSWPFrameChanged))
+			log.Printf("进入原生全屏失败 SetWindowPos hwnd=%#x style=%#x", hwnd, style)
 			return false
 		}
-		fqSaved = &fqWindow{style: style, x: rc.left, y: rc.top, cx: rc.right - rc.left, cy: rc.bottom - rc.top}
+		fqSaved[hwnd] = &fqWindow{style: style, x: rc.left, y: rc.top, cx: rc.right - rc.left, cy: rc.bottom - rc.top}
 		procShowWnd.Call(hwnd, uintptr(fqSWShow))
+		log.Printf("进入原生全屏 hwnd=%#x style=%#x->%#x rect=%d,%d-%d,%d", hwnd, style, borderless, bounds.left, bounds.top, bounds.right, bounds.bottom)
 		return true
 	}
 
-	if fqSaved == nil {
+	saved := fqSaved[hwnd]
+	if saved == nil {
 		return false
 	}
-	saved := fqSaved
-	fqSaved = nil
+	delete(fqSaved, hwnd)
 	procSetWndLong.Call(hwnd, uintptr(fqStyleIndex), saved.style)
 	ok, _, _ := procSetWndPos.Call(
 		hwnd, 0,
@@ -239,14 +252,20 @@ func setNativeFullscreenLocked(hwnd uintptr, on bool) bool {
 	procShowWnd.Call(hwnd, uintptr(fqSWShow))
 	if ok == 0 {
 		// 恢复失败：保留快照，下一次退出请求还能重试
-		fqSaved = saved
+		fqSaved[hwnd] = saved
+		log.Printf("退出原生全屏失败 SetWindowPos hwnd=%#x，保留快照等待重试", hwnd)
 		return true
 	}
+	log.Printf("退出原生全屏 hwnd=%#x style=%#x rect=%d,%d %dx%d", hwnd, saved.style, saved.x, saved.y, saved.cx, saved.cy)
 	return false
 }
 
 func nativeFullscreen(w webview.WebView) bool {
+	hwnd := w.Window()
+	if hwnd == nil {
+		return false
+	}
 	fqMu.Lock()
 	defer fqMu.Unlock()
-	return fqSaved != nil
+	return fqSaved[uintptr(hwnd)] != nil
 }
