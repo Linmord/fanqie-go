@@ -937,6 +937,18 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		}
 		return svc.PostComments(postID, pickS(p, "cursor"), pickN(p, "count"))
 	}
+	m["circleList"] = func(p map[string]any) (any, error) {
+		return svc.CircleList(pickS(p, "category"), pickS(p, "cursor"), pickN(p, "limit"), pickB(p, "refresh"))
+	}
+	m["circleFeed"] = func(p map[string]any) (any, error) {
+		return svc.CircleFeed(
+			pickS(p, "forumId", "forum_id"),
+			pickS(p, "sort"),
+			pickS(p, "cursor"),
+			pickN(p, "limit"),
+			pickB(p, "refresh"),
+		)
+	}
 
 	return m
 }

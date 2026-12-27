@@ -59,6 +59,13 @@ type PostDetailPost struct {
 	ForumTitle   string `json:"forumTitle"`
 	ForumCover   string `json:"forumCover"`
 	ForumSchema  string `json:"forumSchema"`
+
+	ForumLikeCount       int64 `json:"forumLikeCount"`
+	ForumReplyCount      int64 `json:"forumReplyCount"`
+	ForumCollectCount    int64 `json:"forumCollectCount"`
+	ForumViewCount       int64 `json:"forumViewCount"`
+	ForumDiscussionCount int64 `json:"forumDiscussionCount"`
+	ForumUpdatedAt       int64 `json:"forumUpdatedAt"`
 }
 
 // PostComment 是评论列表项。
@@ -645,6 +652,35 @@ func normalizePostDetail(data map[string]any, postID string) (*PostDetailPost, b
 			if post.ForumSchema == "" {
 				post.ForumSchema = mStr(forum["schema"])
 			}
+			fstat := mMap(forum["stat"])
+			if fstat == nil {
+				fstat = mMap(fc["stat"])
+			}
+			if fstat == nil {
+				fstat = forum
+			}
+			post.ForumLikeCount = mInt(mFirstAny(
+				fstat["like_count"], fstat["like_cnt"], fstat["digg_count"], fstat["digg_cnt"],
+				fstat["agree_count"], fstat["praise_count"],
+			))
+			post.ForumReplyCount = mInt(mFirstAny(
+				fstat["reply_count"], fstat["reply_cnt"], fstat["comment_count"], fstat["comment_cnt"],
+			))
+			post.ForumCollectCount = mInt(mFirstAny(
+				fstat["collect_count"], fstat["collect_cnt"], fstat["favorite_count"], fstat["favorite_cnt"],
+			))
+			post.ForumViewCount = mInt(mFirstAny(
+				fstat["view_count"], fstat["view_cnt"], fstat["show_pv"], fstat["ShowPV"],
+				fstat["read_uv"], fstat["visit_count"], fc["show_pv"], fc["read_uv"],
+			))
+			post.ForumDiscussionCount = mInt(mFirstAny(
+				fstat["DiscussionCount"], fstat["discussion_count"], fstat["discussion_cnt"],
+				fstat["topic_count"], fstat["post_count"], fstat["total_count"],
+			))
+			post.ForumUpdatedAt = mSeconds(mFirstAny(
+				fstat["last_update_time"], fstat["update_time"], fstat["create_timestamp"],
+				fc["create_timestamp"], fstat["create_time"], forum["last_update_time"], fc["last_update_time"],
+			))
 		}
 	}
 	return post, true
