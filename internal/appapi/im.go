@@ -2,15 +2,21 @@ package appapi
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"fanqie-go/internal/fcutil"
 )
 
 const IMHost = "https://imapi5-oth-lf.zijieapi.com"
@@ -233,7 +239,87 @@ func buildIMRequest(cmd int, inner []byte, dev Device) []byte {
 	return w.b
 }
 
+var (
+	imTokenMu      sync.Mutex
+	imTokenCookie  string
+	imTokenValue   string
+	imTokenExpires time.Time
+)
+
+const imTokenTTL = 5 * time.Minute
+
+// imTokenFromConfig 读取配置目录下的 im-token.txt（App 会话令牌）。
+// 文件不存在、读取失败或内容为空时返回空串；不记录/打印令牌内容。
+func imTokenFromConfig() string {
+	b, err := os.ReadFile(filepath.Join(fcutil.ConfigDir(), "im-token.txt"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// imToken 获取 IM 接口所需的 X-Tt-Token。
+// 优先级：环境变量 FANQIE_IM_TOKEN > 配置目录 im-token.txt >
+// 用当前账号 Cookie 调 passport/token/beat 获取并做短缓存。
+func (a *AppApi) imToken(cookie string) (string, error) {
+	if tok := strings.TrimSpace(os.Getenv("FANQIE_IM_TOKEN")); tok != "" {
+		return tok, nil
+	}
+	if tok := imTokenFromConfig(); tok != "" {
+		return tok, nil
+	}
+	cookie = strings.TrimSpace(cookie)
+	if cookie == "" {
+		return "", errors.New("请先登录番茄账号")
+	}
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(cookie)))
+	now := time.Now()
+	imTokenMu.Lock()
+	if imTokenCookie == key && imTokenValue != "" && now.Before(imTokenExpires) {
+		tok := imTokenValue
+		imTokenMu.Unlock()
+		return tok, nil
+	}
+	imTokenMu.Unlock()
+	rd, err := a.ready()
+	if err != nil {
+		return "", err
+	}
+	res, err := v2SendAsCookieHeaders("https://api5-normal-lf.fqnovel.com", "/passport/token/beat/v2/", &rd.Device, [][2]string{
+		{"scene", "boot"},
+		{"first_beat", "false"},
+		{"account_sdk_source", "app"},
+		{"aid", AID},
+		{"app_name", "novelapp"},
+		{"use_store_region_cookie", "1"},
+	}, nil, msgTimeout, v2CommentVer, cookie, [][2]string{
+		{"Accept", "application/json"},
+		{"sdk-version", "2"},
+	})
+	if err != nil {
+		return "", fmt.Errorf("获取群聊访问令牌失败: %w", err)
+	}
+	if res == nil {
+		return "", errors.New("获取群聊访问令牌失败：无响应")
+	}
+	if res.Status != http.StatusOK {
+		return "", httpStatusError("获取群聊访问令牌", res.Status)
+	}
+	tok := strings.TrimSpace(res.Header.Get("X-Tt-Token"))
+	if tok == "" {
+		return "", errors.New("获取群聊访问令牌失败：响应未返回令牌")
+	}
+	imTokenMu.Lock()
+	imTokenCookie, imTokenValue, imTokenExpires = key, tok, now.Add(imTokenTTL)
+	imTokenMu.Unlock()
+	return tok, nil
+}
+
 func (a *AppApi) imPostJSON(cookie string, cmd int, path string, inner []byte) ([]byte, error) {
+	token, err := a.imToken(cookie)
+	if err != nil {
+		return nil, err
+	}
 	rd, err := a.ready()
 	if err != nil {
 		return nil, err
@@ -242,6 +328,8 @@ func (a *AppApi) imPostJSON(cookie string, cmd int, path string, inner []byte) (
 	res, err := v2SendAsCookieHeaders(IMHost, path, &rd.Device, nil, body, msgTimeout, v2CommentVer, cookie, [][2]string{
 		{"Accept", "application/x-protobuf, application/json"},
 		{"Content-Type", "application/x-protobuf"},
+		{"sdk-version", "2"},
+		{"X-Tt-Token", token},
 	})
 	if err != nil {
 		return nil, err
@@ -892,10 +980,14 @@ func (a *AppApi) IMMessages(cookie, conversationID, conversationShortID string, 
 		limit = 100
 	}
 	var shortID int64
-	if strings.TrimSpace(conversationShortID) != "" {
-		if n, err := strconv.ParseInt(strings.TrimSpace(conversationShortID), 10, 64); err == nil && n > 0 {
-			shortID = n
-		}
+	shortRaw := strings.TrimSpace(conversationShortID)
+	if shortRaw == "" {
+		// 群聊会话的 conversation_short_id 通常与 conversation_id 数值相同；
+		// 上游缺省时用会话 ID 兜底，避免 301 因缺少 short_id 返回空/错误。
+		shortRaw = strings.TrimSpace(conversationID)
+	}
+	if n, err := strconv.ParseInt(shortRaw, 10, 64); err == nil && n > 0 {
+		shortID = n
 	}
 	if anchorIndex <= 0 && strings.TrimSpace(cursor) != "" {
 		if n, err := strconv.ParseInt(strings.TrimSpace(cursor), 10, 64); err == nil && n > 0 {
