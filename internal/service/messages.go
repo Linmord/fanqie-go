@@ -862,7 +862,22 @@ func (s *Service) IMGroups(cursor string, limit int, refresh bool) (any, error) 
 		return nil, fmt.Errorf("加载群聊失败: %w", err)
 	}
 	for i := range res.Groups {
-		res.Groups[i] = s.enrichConversation(cookie, res.Groups[i], refresh)
+		g := s.enrichConversation(cookie, res.Groups[i], refresh)
+		if g.Summary == "" && g.Time == 0 && g.ID != "" {
+			if mr, merr := s.api.IMMessages(cookie, g.ID, g.ShortID, 2, 3, 0, 5, ""); merr == nil && mr != nil && len(mr.Messages) > 0 {
+				latest := mr.Messages[0]
+				for _, m := range mr.Messages {
+					if strings.TrimSpace(m.Text) != "" {
+						latest = m
+						break
+					}
+				}
+				g.Summary = latest.Text
+				g.LatestSender = latest.SenderName
+				g.Time = latest.Time
+			}
+		}
+		res.Groups[i] = g
 	}
 	if res.Groups == nil {
 		res.Groups = []appapi.IMGroup{}

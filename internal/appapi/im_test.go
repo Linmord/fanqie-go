@@ -157,3 +157,14 @@ func TestParseIMEnvelopeRejectsInvalidJSONAndProtoStatus(t *testing.T) {
 		t.Fatal("expected error for non-zero protobuf status")
 	}
 }
+
+func TestIMTokenEnvOverride(t *testing.T) {
+	t.Setenv("FANQIE_IM_TOKEN", "fixture-im-token")
+	tok, err := (&AppApi{}).imToken("fixture-cookie")
+	if err != nil {
+		t.Fatalf("imToken env override: %v", err)
+	}
+	if tok != "fixture-im-token" {
+		t.Fatalf("got token %q", tok)
+	}
+}
