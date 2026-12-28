@@ -1015,6 +1015,13 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["communitySearchCue"] = func(p map[string]any) (any, error) {
 		return svc.CommunitySearchCue(pickB(p, "login")), nil
 	}
+	m["communitySearch"] = func(p map[string]any) (any, error) {
+		query := strings.TrimSpace(pickS(p, "query", "keyword", "word"))
+		if query == "" {
+			return nil, errors.New("query 不能为空")
+		}
+		return svc.CommunitySearch(query, int64(pickN(p, "offset")), pickN(p, "limit")), nil
+	}
 
 	return m
 }

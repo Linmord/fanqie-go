@@ -114,6 +114,8 @@ func TestCommunityFeedContainer643Booklist(t *testing.T) {
 				 "user_info":{"nickname":"书单主"},"reply_count":4,"digg_count":9,"favorite_count":6,"create_time":1700000100,
 				 "category_tags":["都市"],"book_list":[{"book_id":"7002","book_name":"书单一","author":"作者丙"}]},
 				{"id":"9102","booklist_type":2,"title":"匿名话题单","desc":"话题简介"},
+				{"post_id":"5151"},
+				{"id":"5151","post_id":"5151","title":"","desc":""},
 				{"id":"9101","title":"重复书单"}
 			],
 			 "cell_data":[{"show_type":644,"post_data":[{"post_id":"5151","title":"容器内嵌帖子","content":"内嵌"}]}]}
@@ -434,5 +436,137 @@ func TestCommunityBigIntIDPreserved(t *testing.T) {
 	books := parseCommunityBooks(map[string]any{"book_list": []any{map[string]any{"book_id": "7300000000000000888", "book_name": "大整数书"}}})
 	if len(books) != 1 || books[0].ID != "7300000000000000888" {
 		t.Fatalf("big book id lost precision: %+v", books)
+	}
+}
+
+func TestCommunityFeedShellFilterAndCrossTypeDedupe(t *testing.T) {
+	data := fixtureObj(t, `{"tab_item":{"tab_type":40,"has_more":true,"next_offset":12,"cell_data":[
+		{"show_type":643,"book_group_list":[
+			{"post_id":"8101"},
+			{"id":"8101","title":"","desc":"","cover":""},
+			{"id":"8102","booklist_type":1,"title":"匿名书单","desc":"书单简介","book_list":[{"book_id":"7003","book_name":"书三"}]},
+			{"id":"8104","title":"仅剩标题的旧书单"},
+			{"id":"8105","title":"重复真实书单","desc":"保留更丰富版本","cover":"https://example.test/c.jpg"}
+		]},
+		{"show_type":644,"post_data":[
+			{"post_id":"8101","title":"匿名帖子","content":"正文","user_info":{"nickname":"甲"}},
+			{"post_id":"8104","title":"更丰富帖子","content":"帖子正文","cover":"https://example.test/p.jpg","reply_count":5,"digg_count":2,"create_time":1700000000}
+		]},
+		{"show_type":643,"book_group_list":[{"id":"8105","title":"重复真实书单"}]}
+	]}}`)
+	out := normalizeCommunityTabFeed(data, "common", 40)
+	byID := map[string]CommunityCard{}
+	for _, item := range out.Items {
+		if communityCardIsShell(item) {
+			t.Fatalf("empty shell leaked: %+v", item)
+		}
+		if _, exists := byID[item.ID]; exists {
+			t.Fatalf("duplicate card id leaked: %s", item.ID)
+		}
+		byID[item.ID] = item
+	}
+	if len(out.Items) != 4 {
+		t.Fatalf("want 4 valid deduped items, got %d: %+v", len(out.Items), out.Items)
+	}
+	if byID["8101"].Type != "post" {
+		t.Fatalf("same-id post must survive over booklist stub: %+v", byID["8101"])
+	}
+	if byID["8102"].Type != "booklist" || len(byID["8102"].Books) != 1 {
+		t.Fatalf("real booklist must survive: %+v", byID["8102"])
+	}
+	if byID["8104"].Type != "post" || byID["8104"].Text == "" {
+		t.Fatalf("richer same-id card must win: %+v", byID["8104"])
+	}
+	if byID["8105"].Type != "booklist" || len(byID["8105"].Books) != 0 || byID["8105"].Cover == "" {
+		t.Fatalf("richer duplicate booklist must be retained: %+v", byID["8105"])
+	}
+}
+
+func TestCommunityHotSearchRealFieldMapping(t *testing.T) {
+	result := normalizeCommunityHotSearch(fixtureObj(t, `{"data":[
+		{"tag_title":"热词甲","is_hot":1,"tag_id":"","tag_type":3,"data":"dragon1967://search?q=x"},
+		{"tag_title":"热词乙","is_hot":0,"tag_id":"88","tag_type":1,"data":"7300000000000000001"}
+	]}`))
+	if !result.Available || len(result.Items) != 2 {
+		t.Fatalf("hot search parse failed: %+v", result)
+	}
+	first := result.Items[0]
+	if first.Rank != 1 || first.Title != "热词甲" || !first.IsHot || first.TagType != 3 || first.Data == "" {
+		t.Fatalf("unexpected first hot-search mapping: %+v", first)
+	}
+	if first.Schema != "dragon1967://search?q=x" || first.URL != first.Schema {
+		t.Fatalf("schema data not mapped: %+v", first)
+	}
+	if first.HeatValue != "" || first.DiscussCount != 0 || first.IsOfficial {
+		t.Fatalf("missing heat/discuss/official fields must stay empty/zero: %+v", first)
+	}
+	second := result.Items[1]
+	if second.Rank != 2 || second.Title != "热词乙" || second.IsHot || second.TagID != "88" || second.TagType != 1 {
+		t.Fatalf("unexpected second hot-search mapping: %+v", second)
+	}
+	if second.Data != "7300000000000000001" || second.Schema != "" || second.URL != "" {
+		t.Fatalf("plain id data must not become schema/url: %+v", second)
+	}
+	fb := normalizeCommunityHotSearch(nil)
+	if fb.Items == nil || fb.Available || fb.Message != "社区热搜榜接口待确认" || len(fb.Items) != 0 {
+		t.Fatalf("nil payload must fallback: %+v", fb)
+	}
+}
+
+func TestCommunitySearchNormalizeAndDegrade(t *testing.T) {
+	data := fixtureObj(t, `{"has_more":true,"next_offset":20,"data_list":[
+		{"data_type":5,"search_high_light":{"text":"匿名圈子","rich_text":"<em>匿名</em>"},"forum":{"forum_id":"7300000000000000123","forum_name":"匿名圈子","title":"匿名圈子","cover":"https://example.test/f.jpg","author_name":"圈主","schema":"dragon1967://forum?id=7300000000000000123","post_count":12,"total_count":20}},
+		{"data_type":6,"search_high_light":{"text":"匿名话题"},"topic":{"topic_id":"7300000000000000456","title":"匿名话题","desc":"话题简介","comment_count":7,"topic_cover":"https://example.test/t.jpg"}},
+		{"data_type":5,"forum":{"forum_id":"","forum_name":""}}
+	]}`)
+	out := normalizeCommunitySearch(data, "我的年度故事有点东西", 0)
+	if len(out.Items) != 2 || !out.HasMore || out.NextOffset != 20 {
+		t.Fatalf("unexpected search result: %+v", out)
+	}
+	forumCard := out.Items[0]
+	if forumCard.Type != "forum" || forumCard.ID != "7300000000000000123" || forumCard.Title != "匿名圈子" ||
+		forumCard.AuthorName != "圈主" || forumCard.Cover == "" || forumCard.ForumID != forumCard.ID ||
+		forumCard.ReplyCount != 12 || forumCard.URL == "" {
+		t.Fatalf("unexpected forum search card: %+v", forumCard)
+	}
+	topicCard := out.Items[1]
+	if topicCard.Type != "topic" || topicCard.ID != "7300000000000000456" || topicCard.Title != "匿名话题" ||
+		topicCard.Text != "话题简介" || topicCard.ReplyCount != 7 || topicCard.Tags == nil || topicCard.Books == nil {
+		t.Fatalf("unexpected topic search card: %+v", topicCard)
+	}
+	guarded := normalizeCommunitySearch(data, "q", 20)
+	if guarded.HasMore {
+		t.Fatalf("next_offset <= offset must stop pagination: %+v", guarded)
+	}
+	degraded := normalizeCommunitySearch(nil, "q", 0)
+	if degraded.Items == nil || len(degraded.Items) != 0 || degraded.HasMore || degraded.Message != "社区搜索暂不可用" {
+		t.Fatalf("unexpected degraded result: %+v", degraded)
+	}
+	var svc Service
+	empty := svc.CommunitySearch("   ", 0, 0)
+	if empty.Items == nil || len(empty.Items) != 0 || empty.Message != "搜索关键词不能为空" {
+		t.Fatalf("empty query must degrade: %+v", empty)
+	}
+}
+
+func TestCommunityTopicRichContent(t *testing.T) {
+	raw := map[string]any{
+		"topic_id": "7684462139951546905",
+		"title":    "匿名富文本话题",
+		"content":  `{"materials":[{"type":"img","data":{"web_url":"https://example.test/a.jpg"}},{"type":"img","data":{"web_url":"https://example.test/a.jpg"}},{"type":"text","data":{"text":"x"}}],"skeleton":{"type":"html","data":"<div>富文本</div>"}}`,
+	}
+	topic, _ := parseCommunityTopicDetail(raw, nil)
+	if topic == nil {
+		t.Fatal("topic parse returned nil")
+	}
+	if topic.RichContent.HTML != "<div>富文本</div>" || len(topic.RichContent.Images) != 1 || topic.RichContent.Images[0] != "https://example.test/a.jpg" {
+		t.Fatalf("unexpected richContent: %+v", topic.RichContent)
+	}
+	if topic.Content == "" {
+		t.Fatal("legacy content must be retained")
+	}
+	empty, _ := parseCommunityTopicDetail(map[string]any{"topic_id": "1", "title": "空话题"}, nil)
+	if empty == nil || empty.RichContent.HTML != "" || empty.RichContent.Images == nil || len(empty.RichContent.Images) != 0 {
+		t.Fatalf("empty richContent must be empty object with [] images: %+v", empty)
 	}
 }

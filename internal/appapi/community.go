@@ -436,6 +436,107 @@ func (a *AppApi) CommunityHotSearch(cookie string) (map[string]any, error) {
 	return payload, nil
 }
 
+// plazaPostPayload POST JSON 并返回完整响应对象（兼容 br/gzip 与 protobuf 检测）。
+func (a *AppApi) plazaPostPayload(path string, reqBody []byte, cookie string) (map[string]any, error) {
+	rd, err := a.ready()
+	if err != nil {
+		return nil, err
+	}
+	res, err := v2SendAsCookieHeaders(MSG_HOST, path, &rd.Device, nil, reqBody, msgTimeout, v2CommentVer, cookie, [][2]string{
+		{"Accept", "application/json; charset=utf-8,application/x-protobuf"},
+		{"Content-Type", "application/json; charset=utf-8"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, fmt.Errorf("广场接口无响应")
+	}
+	if res.Status != http.StatusOK {
+		return nil, httpStatusError("广场接口", res.Status)
+	}
+	body := bytes.TrimSpace(decodeRespBody(res))
+	if len(body) == 0 {
+		return nil, fmt.Errorf("广场接口返回空响应")
+	}
+	if !bodyLooksJSON(body) {
+		return nil, fmt.Errorf("广场接口返回了非 JSON 响应，请稍后重试")
+	}
+	payload, err := parseJSONObjectBytes(body)
+	if err != nil {
+		return nil, fmt.Errorf("广场接口响应解析失败: %w", err)
+	}
+	if err := apiCodeError("广场接口", payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// communityPostVersioned 按 /v:version/ → /v1/ → /v 回退 POST（仅 JSON）。
+func (a *AppApi) communityPostVersioned(template string, reqBody []byte, cookie string) (map[string]any, string, error) {
+	var firstErr error
+	candidates := communityVersionCandidates(template)
+	for _, p := range candidates {
+		payload, err := a.plazaPostPayload(p, reqBody, cookie)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if asMap(payload["data"]) == nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("上游返回空数据")
+			}
+			continue
+		}
+		if os.Getenv("FANQIE_COMMUNITY_PATH_LOG") == "1" {
+			fmt.Fprintf(os.Stderr, "社区接口版本路径: %s -> %s\n", template, p)
+		}
+		return payload, p, nil
+	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("上游返回空数据")
+	}
+	return nil, "", firstErr
+}
+
+// CommunitySearchReq 是社区搜索请求参数。
+type CommunitySearchReq struct {
+	Query  string
+	Offset int64
+	Limit  int
+}
+
+// CommunitySearch 调用 UGC 社区搜索（/reading/ugc/search/v:version/），返回 data 对象。
+func (a *AppApi) CommunitySearch(cookie string, req CommunitySearchReq) (map[string]any, error) {
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	offset := req.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	bodyMap := map[string]any{
+		"query":  strings.TrimSpace(req.Query),
+		"count":  limit,
+		"offset": offset,
+	}
+	raw, err := json.Marshal(bodyMap)
+	if err != nil {
+		return nil, err
+	}
+	payload, _, err := a.communityPostVersioned("/reading/ugc/search/v:version/", raw, cookie)
+	if err != nil {
+		return nil, err
+	}
+	return plazaPayloadData(payload), nil
+}
+
 // CommunitySearchCue 拉取社区广场搜索框轮播词（/reading/bookapi/search/cue/v:version/）。
 func (a *AppApi) CommunitySearchCue(cookie string, login bool) (map[string]any, error) {
 	loginFlag := "0"

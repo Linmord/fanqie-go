@@ -159,11 +159,18 @@ type CommunityHighlightTag struct {
 	TotalCount int64  `json:"totalCount"`
 }
 
+// CommunityRichContent 是话题富文本的结构化结果：html 为 skeleton.data，images 为 materials 图片。
+type CommunityRichContent struct {
+	HTML   string   `json:"html"`
+	Images []string `json:"images"`
+}
+
 // CommunityTopicDetailTopic 是话题详情主体。
 type CommunityTopicDetailTopic struct {
 	ID            string                  `json:"id"`
 	Title         string                  `json:"title"`
 	Content       string                  `json:"content"`
+	RichContent   CommunityRichContent    `json:"richContent"`
 	Cover         string                  `json:"cover"`
 	CommentCount  int64                   `json:"commentCount"`
 	DiggCount     int64                   `json:"diggCount"`
@@ -203,6 +210,8 @@ type CommunityTopicDetailResult struct {
 }
 
 // CommunityHotSearchItem 是热搜榜条目。
+// 上游真实字段：tag_title(标题)、data(跳转 schema 或目标 id)、is_hot、tag_id、tag_type；
+// heat_value/discuss_count/update_date 当前上游未返回，保持空/0，不伪造。
 type CommunityHotSearchItem struct {
 	Rank         int    `json:"rank"`
 	Title        string `json:"title"`
@@ -210,6 +219,11 @@ type CommunityHotSearchItem struct {
 	DiscussCount int64  `json:"discussCount"`
 	IsOfficial   bool   `json:"isOfficial"`
 	Schema       string `json:"schema"`
+	URL          string `json:"url,omitempty"`
+	IsHot        bool   `json:"isHot,omitempty"`
+	TagID        string `json:"tagId,omitempty"`
+	TagType      int    `json:"tagType,omitempty"`
+	Data         string `json:"data,omitempty"`
 }
 
 // CommunityHotSearchResult 是 communityHotSearch 的返回结构。
@@ -224,6 +238,17 @@ type CommunityHotSearchResult struct {
 type CommunitySearchCueResult struct {
 	Cues             []string `json:"cues"`
 	RotateIntervalMs int64    `json:"rotateIntervalMs"`
+}
+
+// CommunitySearchResult 是 communitySearch 的返回结构。
+// 上游暂无 total，字段省略；失败时返回 items=[] 与明确的 message 降级。
+type CommunitySearchResult struct {
+	Query      string          `json:"query"`
+	Items      []CommunityCard `json:"items"`
+	HasMore    bool            `json:"hasMore"`
+	NextOffset int64           `json:"nextOffset"`
+	Total      int64           `json:"total,omitempty"`
+	Message    string          `json:"message,omitempty"`
 }
 
 // ---- 脱敏与通用小工具 ----
@@ -601,11 +626,86 @@ func communityHotTopicFromMap(td map[string]any) (CommunityHotTopic, bool) {
 	return item, true
 }
 
+// communityCardIsShell 判断是否为缺少任何有效内容的空书单/话题壳卡片。
+func communityCardIsShell(c CommunityCard) bool {
+	if c.Type != "booklist" && c.Type != "topic" {
+		return false
+	}
+	return strings.TrimSpace(c.Title) == "" &&
+		strings.TrimSpace(c.Text) == "" &&
+		strings.TrimSpace(c.AuthorName) == "" &&
+		strings.TrimSpace(c.AuthorAvatar) == "" &&
+		strings.TrimSpace(c.Cover) == "" &&
+		len(c.Images) == 0 &&
+		len(c.Books) == 0 &&
+		len(c.Tags) == 0 &&
+		c.Time == 0 &&
+		c.ReplyCount == 0 &&
+		c.DiggCount == 0 &&
+		c.CollectCount == 0
+}
+
+// communityCardRichness 用于同一 id 卡片冲突时保留信息更丰富的一张。
+func communityCardRichness(c CommunityCard) int {
+	score := 0
+	if strings.TrimSpace(c.Title) != "" {
+		score += 3
+	}
+	if strings.TrimSpace(c.Text) != "" {
+		score += 3
+	}
+	if strings.TrimSpace(c.AuthorName) != "" {
+		score += 1
+	}
+	if strings.TrimSpace(c.AuthorAvatar) != "" {
+		score += 1
+	}
+	if strings.TrimSpace(c.Cover) != "" {
+		score += 2
+	}
+	if len(c.Images) > 0 {
+		score += 2
+	}
+	if len(c.Books) > 0 {
+		score += 4
+	}
+	if len(c.Tags) > 0 {
+		score += 1
+	}
+	if c.Time > 0 {
+		score += 1
+	}
+	if c.ReplyCount > 0 || c.DiggCount > 0 || c.CollectCount > 0 {
+		score += 1
+	}
+	if strings.TrimSpace(c.Schema) != "" || strings.TrimSpace(c.URL) != "" {
+		score += 1
+	}
+	if strings.TrimSpace(c.ForumID) != "" || strings.TrimSpace(c.ForumTitle) != "" {
+		score += 1
+	}
+	return score
+}
+
+func communityCardTypeRank(t string) int {
+	switch t {
+	case "post":
+		return 3
+	case "topic":
+		return 2
+	case "booklist":
+		return 1
+	default:
+		return 0
+	}
+}
+
 type communityFeedCollector struct {
 	hotTopics      []CommunityHotTopic
 	items          []CommunityCard
 	seenTopics     map[string]bool
 	seenCards      map[string]bool
+	cardIndex      map[string]int
 	showTypes      map[int64]int
 	firstCellID    string
 	firstCellSubID string
@@ -638,13 +738,31 @@ func (c *communityFeedCollector) addHotTopic(td map[string]any) {
 }
 
 func (c *communityFeedCollector) addCard(card CommunityCard) {
-	if card.ID == "" && card.Title == "" && card.Text == "" && card.Cover == "" && len(card.Books) == 0 {
+	if card.ID == "" && strings.TrimSpace(card.Title) == "" && strings.TrimSpace(card.Text) == "" &&
+		strings.TrimSpace(card.AuthorName) == "" && strings.TrimSpace(card.Cover) == "" &&
+		len(card.Images) == 0 && len(card.Books) == 0 && len(card.Tags) == 0 {
 		return
 	}
-	key := card.Type + "|" + card.ID
-	if card.ID == "" {
-		key += "|" + card.Title
+	if communityCardIsShell(card) {
+		return
 	}
+	if card.ID != "" {
+		if c.cardIndex == nil {
+			c.cardIndex = map[string]int{}
+		}
+		if idx, ok := c.cardIndex[card.ID]; ok {
+			existing := c.items[idx]
+			newScore, oldScore := communityCardRichness(card), communityCardRichness(existing)
+			if newScore > oldScore || (newScore == oldScore && communityCardTypeRank(card.Type) > communityCardTypeRank(existing.Type)) {
+				c.items[idx] = card
+			}
+			return
+		}
+		c.cardIndex[card.ID] = len(c.items)
+		c.items = append(c.items, card)
+		return
+	}
+	key := card.Type + "|" + card.Title + "|" + card.Text + "|" + card.Cover
 	if c.seenCards == nil {
 		c.seenCards = map[string]bool{}
 	}
@@ -1160,6 +1278,40 @@ func communityHighlightTags(vals ...any) []CommunityHighlightTag {
 	return out
 }
 
+// parseCommunityRichContent 从话题 content JSON 中提取 skeleton.data 与 materials 图片。
+// 解析不到时返回 {html:"", images:[]}，绝不把原始 JSON 当作富文本回填。
+func parseCommunityRichContent(raw any) CommunityRichContent {
+	out := CommunityRichContent{Images: []string{}}
+	var cm map[string]any
+	switch t := raw.(type) {
+	case map[string]any:
+		cm = t
+	case string:
+		cm = mParseJSONMap(t)
+	}
+	if cm == nil {
+		return out
+	}
+	if sk := mMap(cm["skeleton"]); sk != nil {
+		out.HTML = mStr(sk["data"])
+	}
+	for _, it := range mSlice(cm["materials"]) {
+		mm := mMap(it)
+		if mm == nil {
+			continue
+		}
+		dm := mMap(mm["data"])
+		if dm == nil {
+			dm = mm
+		}
+		u := mHTTPURL(mStr(dm["web_url"]), mStr(dm["expand_web_url"]), mStr(dm["url"]))
+		if u != "" {
+			out.Images = appendUnique(out.Images, u)
+		}
+	}
+	return out
+}
+
 func parseCommunityTopicDetail(content, desc map[string]any) (*CommunityTopicDetailTopic, string) {
 	primary := content
 	fallback := desc
@@ -1209,7 +1361,9 @@ func parseCommunityTopicDetail(content, desc map[string]any) (*CommunityTopicDet
 	if id == "" && title == "" {
 		return nil, ""
 	}
-	contentText := mFirst(mStr(get("content", "topic_content", "pure_content", "pureContent")))
+	rawContent := get("content", "topic_content", "pure_content", "pureContent")
+	richContent := parseCommunityRichContent(rawContent)
+	contentText := mStr(rawContent)
 	// content 可能是 JSON 富文本
 	if contentText != "" && mParseJSONMap(contentText) != nil {
 		_, ct, _, _ := mContent(contentText)
@@ -1244,6 +1398,7 @@ func parseCommunityTopicDetail(content, desc map[string]any) (*CommunityTopicDet
 		ID:            id,
 		Title:         title,
 		Content:       contentText,
+		RichContent:   richContent,
 		Cover:         cover,
 		CommentCount:  getInt("comment_count", "commentCount"),
 		DiggCount:     getInt("digg_count", "diggCount"),
@@ -1507,9 +1662,17 @@ func communityHotSearchList(payload map[string]any) []any {
 
 // CommunityHotSearch 尝试探测社区热搜榜；拿不到真实榜单时返回 available=false。
 func (s *Service) CommunityHotSearch() CommunityHotSearchResult {
-	fallback := communityUnavailableHotSearch()
 	payload, err := s.api.CommunityHotSearch(account.GetCookieHeader())
 	if err != nil || payload == nil {
+		return communityUnavailableHotSearch()
+	}
+	return normalizeCommunityHotSearch(payload)
+}
+
+// normalizeCommunityHotSearch 解析真实热搜响应字段（缺省字段保持空/0，不伪造）。
+func normalizeCommunityHotSearch(payload map[string]any) CommunityHotSearchResult {
+	fallback := communityUnavailableHotSearch()
+	if payload == nil {
 		return fallback
 	}
 	updateDate := mFirst(
@@ -1546,6 +1709,19 @@ func (s *Service) CommunityHotSearch() CommunityHotSearchResult {
 			mStr(m["schema"]), mStr(m["tag_url"]), mStr(m["url"]), mStr(m["jump_schema"]),
 			mStr(m["lynx_url"]), mStr(m["jump_url"]),
 		)
+		url := mFirst(mStr(m["url"]), mStr(m["jump_url"]), mStr(m["tag_url"]), mStr(m["schema"]))
+		data := strings.TrimSpace(mStr(mFirstAny(m["data"], m["data_str"], m["dataStr"])))
+		if data != "" && strings.Contains(data, "://") {
+			if schema == "" {
+				schema = data
+			}
+			if url == "" {
+				url = data
+			}
+		}
+		isHot := mBool(mFirstAny(m["is_hot"], m["isHot"]))
+		tagID := mStr(mFirstAny(m["tag_id"], m["tagId"]))
+		tagType := int(mInt(mFirstAny(m["tag_type"], m["tagType"])))
 		items = append(items, CommunityHotSearchItem{
 			Rank:         rank,
 			Title:        title,
@@ -1553,6 +1729,11 @@ func (s *Service) CommunityHotSearch() CommunityHotSearchResult {
 			DiscussCount: discuss,
 			IsOfficial:   isOfficial,
 			Schema:       schema,
+			URL:          url,
+			IsHot:        isHot,
+			TagID:        tagID,
+			TagType:      tagType,
+			Data:         data,
 		})
 		if len(items) >= 50 {
 			break
@@ -1623,6 +1804,163 @@ func (s *Service) CommunitySearchCue(login bool) CommunitySearchCueResult {
 		}
 	}
 	return out
+}
+
+// ---- 社区搜索 ----
+
+func communityCardFromForumSearch(forum map[string]any, hlText string) CommunityCard {
+	if forum == nil {
+		return CommunityCard{}
+	}
+	id := mFirst(mStr(forum["forum_id"]), mStr(forum["id"]), mStr(forum["relative_id"]))
+	title := mFirst(mStr(forum["title"]), mStr(forum["forum_name"]), mStr(forum["name"]), hlText)
+	text := mFirst(mStr(forum["desc"]), mStr(forum["description"]), mStr(forum["intro"]), mStr(forum["summary"]))
+	cover := mHTTPURL(mCoverURL(forum["cover"]), mStr(forum["cover"]), mStr(forum["cover_url"]), mStr(forum["icon"]))
+	author := mFirst(mStr(forum["author_name"]), mStr(forum["authorName"]))
+	schema := mStr(forum["schema"])
+	url := mFirst(mStr(forum["url"]), mStr(forum["jump_url"]), schema)
+	card := CommunityCard{
+		Type:       "forum",
+		ID:         id,
+		Title:      title,
+		Text:       text,
+		AuthorName: author,
+		Cover:      cover,
+		ReplyCount: mInt(mFirstAny(forum["post_count"], forum["total_count"])),
+		ForumID:    id,
+		ForumTitle: title,
+		Schema:     schema,
+		URL:        url,
+	}
+	if ui := mMap(forum["user_info"]); ui != nil {
+		card.AuthorName = mFirst(card.AuthorName, mStr(ui["nickname"]), mStr(ui["name"]))
+		card.AuthorAvatar = mHTTPURL(mCoverURL(ui["avatar"]), mStr(ui["avatar"]), mStr(ui["avatar_url"]))
+	}
+	return card
+}
+
+func communityCardFromTopicSearch(topic map[string]any, hlText string) CommunityCard {
+	if topic == nil {
+		return CommunityCard{}
+	}
+	id := mFirst(mStr(topic["topic_id"]), mStr(topic["id"]))
+	title := mFirst(mStr(topic["title"]), mStr(topic["topic_title"]), hlText)
+	text := mFirst(mStr(topic["desc"]), mStr(topic["description"]), mStr(topic["pure_content"]), mStr(topic["summary"]))
+	if text == "" && topic["content"] != nil {
+		_, ct, _, _ := mContent(topic["content"])
+		text = ct
+	}
+	cover := mHTTPURL(mCoverURL(topic["topic_cover"]), mStr(topic["topic_cover"]), mStr(topic["cover"]))
+	card := CommunityCard{
+		Type:         "topic",
+		ID:           id,
+		Title:        title,
+		Text:         text,
+		AuthorName:   mStr(topic["author_name"]),
+		Cover:        cover,
+		ReplyCount:   mInt(mFirstAny(topic["comment_count"], topic["post_count"])),
+		DiggCount:    mInt(topic["digg_count"]),
+		CollectCount: mInt(topic["favorite_count"]),
+		Time:         mSeconds(mFirstAny(topic["create_time"], topic["createTime"])),
+		Tags:         communityTagList(topic["tags"], topic["topic_tags"]),
+		Books:        parseCommunityBooks(mFirstAny(topic["book_rank_list"], topic["book_list"], topic["book_card"])),
+	}
+	if fm := mMap(topic["forum"]); fm != nil {
+		if f := communityParseForum(fm); f != nil {
+			card.ForumID = f.ID
+			card.ForumTitle = f.Title
+		}
+	}
+	if card.Tags == nil {
+		card.Tags = []string{}
+	}
+	if card.Books == nil {
+		card.Books = []CommunityBookCard{}
+	}
+	return card
+}
+
+func communityCardFromSearchItem(item map[string]any) CommunityCard {
+	if item == nil {
+		return CommunityCard{}
+	}
+	hl := mMap(item["search_high_light"])
+	hlText := mFirst(mStr(hl["text"]), mStr(hl["rich_text"]))
+	if post := mMap(item["post"]); post != nil {
+		return communityCardFromPost(post)
+	}
+	if post := mMap(item["post_data"]); post != nil {
+		return communityCardFromPost(post)
+	}
+	if topic := mMap(item["topic"]); topic != nil {
+		return communityCardFromTopicSearch(topic, hlText)
+	}
+	if forum := mMap(item["forum"]); forum != nil {
+		return communityCardFromForumSearch(forum, hlText)
+	}
+	if mStr(item["post_id"]) != "" {
+		return communityCardFromPost(item)
+	}
+	if mStr(item["topic_id"]) != "" {
+		return communityCardFromTopicSearch(item, hlText)
+	}
+	return CommunityCard{}
+}
+
+// normalizeCommunitySearch 解析 /reading/ugc/search/v 的 data。
+func normalizeCommunitySearch(data map[string]any, query string, offset int64) CommunitySearchResult {
+	out := CommunitySearchResult{Query: query, Items: []CommunityCard{}, HasMore: false, NextOffset: 0}
+	if data == nil {
+		out.Message = "社区搜索暂不可用"
+		return out
+	}
+	collector := &communityFeedCollector{}
+	for _, raw := range mSlice(data["data_list"]) {
+		if m := mMap(raw); m != nil {
+			collector.addCard(communityCardFromSearchItem(m))
+		}
+	}
+	if collector.items != nil {
+		out.Items = collector.items
+	}
+	out.HasMore = mBool(data["has_more"])
+	out.NextOffset = mInt(mFirstAny(data["next_offset"], data["nextOffset"]))
+	if out.NextOffset < 0 {
+		out.NextOffset = 0
+	}
+	if out.HasMore && out.NextOffset <= offset {
+		out.HasMore = false
+	}
+	return out
+}
+
+// CommunitySearch 搜索社区圈子/话题/帖子；上游失败时稳定降级为空列表 + message。
+func (s *Service) CommunitySearch(query string, offset int64, limit int) CommunitySearchResult {
+	query = strings.TrimSpace(query)
+	out := CommunitySearchResult{Query: query, Items: []CommunityCard{}, HasMore: false, NextOffset: 0}
+	if query == "" {
+		out.Message = "搜索关键词不能为空"
+		return out
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	data, err := s.api.CommunitySearch(account.GetCookieHeader(), appapi.CommunitySearchReq{
+		Query:  query,
+		Offset: offset,
+		Limit:  limit,
+	})
+	if err != nil || data == nil {
+		out.Message = "社区搜索暂不可用"
+		return out
+	}
+	return normalizeCommunitySearch(data, query, offset)
 }
 
 // 保证 encoding/json 在仅解析 map 的场景也被引用（UseNumber 兼容）
