@@ -1895,16 +1895,38 @@ func communityCardFromForumSearch(forum map[string]any, hlText string) Community
 	return card
 }
 
+// communityTopicPlainText 过滤编辑器空 skeleton/原始 JSON 文本，保留真实纯文本。
+// 典型脏数据：{"materials":[],"skeleton":{"data":"","type":"html"}}。
+func communityTopicPlainText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, `{"materials"`) || strings.HasPrefix(lower, `{"skeleton"`) {
+		return ""
+	}
+	if strings.HasPrefix(s, "{") {
+		if m := mParseJSONMap(s); m != nil {
+			sk := mMap(m["skeleton"])
+			if sk != nil && strings.TrimSpace(mStr(sk["data"])) == "" && len(mSlice(m["materials"])) == 0 {
+				return ""
+			}
+		}
+	}
+	return s
+}
+
 func communityCardFromTopicSearch(topic map[string]any, hlText string) CommunityCard {
 	if topic == nil {
 		return CommunityCard{}
 	}
 	id := mFirst(mStr(topic["topic_id"]), mStr(topic["id"]))
 	title := mFirst(mStr(topic["title"]), mStr(topic["topic_title"]), hlText)
-	text := mFirst(mStr(topic["desc"]), mStr(topic["description"]), mStr(topic["pure_content"]), mStr(topic["topic_content"]), mStr(topic["summary"]))
+	text := communityTopicPlainText(mFirst(mStr(topic["desc"]), mStr(topic["description"]), mStr(topic["pure_content"]), mStr(topic["topic_content"]), mStr(topic["summary"])))
 	if text == "" && topic["content"] != nil {
 		_, ct, _, _ := mContent(topic["content"])
-		text = ct
+		text = communityTopicPlainText(ct)
 	}
 	cover := mHTTPURL(mCoverURL(topic["topic_cover"]), mStr(topic["topic_cover"]), mStr(topic["cover"]))
 	schema := mFirst(mStr(topic["topic_schema"]), mStr(topic["schema"]), mStr(topic["url"]))

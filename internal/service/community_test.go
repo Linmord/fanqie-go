@@ -591,3 +591,37 @@ func TestCommunityTopicRichContent(t *testing.T) {
 		t.Fatalf("empty richContent must be empty object with [] images: %+v", empty)
 	}
 }
+
+func TestCommunityTopicSearchFiltersEmptySkeletonJSON(t *testing.T) {
+	emptyJSON := `{"materials":[],"skeleton":{"data":"","type":"html"}}`
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"empty skeleton materials", emptyJSON, ""},
+		{"empty skeleton only", `{"skeleton":{"data":"   ","type":"html"}}`, ""},
+		{"leading space prefix", `   {"materials":[],"skeleton":{"data":"","type":"html"}}   `, ""},
+		{"other keys empty skeleton", `{"foo":"bar","materials":[],"skeleton":{"data":""}}`, ""},
+		{"plain text preserved", "真实话题简介", "真实话题简介"},
+		{"plain text with braces preserved", "{不是 JSON 的话题简介", "{不是 JSON 的话题简介"},
+	}
+	for _, tc := range cases {
+		if got := communityTopicPlainText(tc.raw); got != tc.want {
+			t.Fatalf("%s: communityTopicPlainText(%q)=%q, want %q", tc.name, tc.raw, got, tc.want)
+		}
+	}
+	card := communityCardFromTopicSearch(fixtureObj(t, `{"topic_id":"7300000000000000999","topic_title":"匿名话题","topic_content":"{\"materials\":[],\"skeleton\":{\"data\":\"\",\"type\":\"html\"}}","topic_cover":"https://example.test/t.jpg"}`), "")
+	if card.Type != "topic" || card.ID != "7300000000000000999" || card.Text != "" {
+		t.Fatalf("empty skeleton topic_content must not leak into text: %+v", card)
+	}
+	plain := communityCardFromTopicSearch(fixtureObj(t, `{"topic_id":"7300000000000001000","topic_title":"匿名话题2","topic_content":"真实纯文本简介"}`), "")
+	if plain.Text != "真实纯文本简介" {
+		t.Fatalf("plain topic_content must be preserved: %+v", plain)
+	}
+	// desc 优先于 topic_content；topic_content 为脏数据时仍保留真实 desc
+	desc := communityCardFromTopicSearch(fixtureObj(t, `{"topic_id":"7300000000000001001","topic_title":"匿名话题3","desc":"真实副标题","topic_content":"{\"materials\":[],\"skeleton\":{\"data\":\"\",\"type\":\"html\"}}"}`), "")
+	if desc.Text != "真实副标题" {
+		t.Fatalf("real desc must survive dirty topic_content: %+v", desc)
+	}
+}
