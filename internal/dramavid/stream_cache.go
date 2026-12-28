@@ -51,6 +51,7 @@ type streamKeyState struct {
 	dir               string
 	total             int64
 	finalPath         string // 首次创建时固化，之后只读
+	declaredHeight    int    // 上游为该档声明的视频高度，转正校验时用于放宽误标档下限
 	present           map[int64]int64
 	bytes             int64
 	lastAccess        time.Time
@@ -137,7 +138,15 @@ func (c *StreamCache) Flush() {
 }
 
 func streamStateKey(key, finalPath string, total int64) string {
-	return key + "\x00" + finalPath + "\x00" + strconv.FormatInt(total, 10)
+	return streamStateKeyWithDeclaredHeight(key, finalPath, total, 0)
+}
+
+func streamStateKeyWithDeclaredHeight(key, finalPath string, total int64, declaredHeight int) string {
+	base := key + "\x00" + finalPath + "\x00" + strconv.FormatInt(total, 10)
+	if declaredHeight > 0 {
+		return base + "\x00h=" + strconv.Itoa(declaredHeight)
+	}
+	return base
 }
 
 func (c *StreamCache) keyDir(stateKey string) string {
@@ -169,7 +178,11 @@ func (c *StreamCache) blockPath(st *streamKeyState, index int64) string {
 }
 
 func (c *StreamCache) stateLocked(key string, total int64, finalPath string) *streamKeyState {
-	mapKey := streamStateKey(key, finalPath, total)
+	return c.stateLockedWithDeclaredHeight(key, total, finalPath, 0)
+}
+
+func (c *StreamCache) stateLockedWithDeclaredHeight(key string, total int64, finalPath string, declaredHeight int) *streamKeyState {
+	mapKey := streamStateKeyWithDeclaredHeight(key, finalPath, total, declaredHeight)
 	if st, ok := c.keys[mapKey]; ok {
 		// 同一内部键（key + finalPath + total）永远对应同一 state，finalPath 创建后只读。
 		st.lastAccess = c.now()
@@ -178,13 +191,14 @@ func (c *StreamCache) stateLocked(key string, total int64, finalPath string) *st
 	// finalPath/total 不同即换独立状态与独立目录，避免不同来源字节混写到同一目录/成品。
 	c.genSeq++
 	st := &streamKeyState{
-		key:       key,
-		mapKey:    mapKey,
-		gen:       c.genSeq,
-		dir:       c.keyDir(mapKey),
-		total:     total,
-		finalPath: finalPath,
-		present:   make(map[int64]int64),
+		key:            key,
+		mapKey:         mapKey,
+		gen:            c.genSeq,
+		dir:            c.keyDir(mapKey),
+		total:          total,
+		finalPath:      finalPath,
+		declaredHeight: declaredHeight,
+		present:        make(map[int64]int64),
 	}
 	c.keys[mapKey] = st
 	c.scanBlocksLocked(st)
@@ -260,6 +274,12 @@ func (c *StreamCache) shouldCompleteLocked(st *streamKeyState) bool {
 // ReadBlock 返回 key 对应的第 index 个 block。命中本地直接返回；未命中调用 fetch 拉取，
 // 写盘在后台异步完成，本函数在拿到数据后立刻返回，不等待磁盘写完。
 func (c *StreamCache) ReadBlock(ctx context.Context, key string, index, total int64, finalPath string, fetch BlockFetcher) ([]byte, error) {
+	return c.ReadBlockWithDeclaredHeight(ctx, key, index, total, finalPath, 0, fetch)
+}
+
+// ReadBlockWithDeclaredHeight 与 ReadBlock 相同，但把上游声明高度带入分片状态，
+// 使得全部 block 拼装转正时能按上游声明放行误标档（如 1080p 标签声明 720）。
+func (c *StreamCache) ReadBlockWithDeclaredHeight(ctx context.Context, key string, index, total int64, finalPath string, declaredHeight int, fetch BlockFetcher) ([]byte, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, errors.New("流式缓存 key 不能为空")
 	}
@@ -275,12 +295,12 @@ func (c *StreamCache) ReadBlock(ctx context.Context, key string, index, total in
 	start := index * c.blockSize
 	need := c.blockLen(index, total)
 	end := start + need - 1
-	stateKey := streamStateKey(key, finalPath, total)
+	stateKey := streamStateKeyWithDeclaredHeight(key, finalPath, total, declaredHeight)
 	flightKey := stateKey + "|" + strconv.FormatInt(index, 10)
 
 	for {
 		c.mu.Lock()
-		st := c.stateLocked(key, total, finalPath)
+		st := c.stateLockedWithDeclaredHeight(key, total, finalPath, declaredHeight)
 		st.active++
 		path := c.blockPath(st, index)
 		if size, ok := st.present[index]; ok && size == need {
@@ -481,12 +501,14 @@ func (c *StreamCache) finalizeKey(mapKey string, st *streamKeyState) {
 	var total int64
 	var dir string
 	var gen uint64
+	var declaredHeight int
 	c.mu.Lock()
 	if c.keys[mapKey] == st && st.gen > 0 {
 		finalPath = st.finalPath
 		total = st.total
 		dir = st.dir
 		gen = st.gen
+		declaredHeight = st.declaredHeight
 	}
 	c.mu.Unlock()
 
@@ -567,7 +589,7 @@ func (c *StreamCache) finalizeKey(mapKey string, st *streamKeyState) {
 		fail(errors.New("转正前分片完整性或代数校验失败"))
 		return
 	}
-	if err := FinalizeArtifact(tmpName, finalPath, ArtifactQualityLabel(finalPath)); err != nil {
+	if err := FinalizeArtifactWithDeclaredHeight(tmpName, finalPath, ArtifactQualityLabel(finalPath), declaredHeight); err != nil {
 		fail(err)
 		return
 	}

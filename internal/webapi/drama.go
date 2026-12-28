@@ -1523,7 +1523,7 @@ func dramaCachedVariantKeysPref(videoID, quality string, hevcNative bool) []stri
 // 兼容旧无后缀成品和各清晰度独立成品；元数据缺失时，自动档会再扫一次同集
 // 已存在的 `<videoID>_*.mp4`，避免已缓存却仍被当成未下载。
 var (
-	dramaLocalPath        = dramavid.LocalPath
+	dramaLocalPath        = dramavid.LocalPathExisting
 	dramaLocalPathVariant = dramavid.LocalPathVariant
 	dramaLocalH264Variant = dramavid.LocalPathH264Variant
 )
@@ -1535,24 +1535,57 @@ func CachedDramaVariantPath(dir, videoID, quality string) (string, bool) {
 // validateCachedDramaQuality 按候选成品自身的标签校验真实视频高度，只有候选
 // 自身声明了显式数字档位却高度不足/损坏时才隔离；合法低档成品在请求更高档位时
 // 不会被改名或误删。无后缀旧成品按默认档位（请求档位）校验，文件不存在一律失败。
-func validateCachedDramaQuality(path, quality string) bool {
+// 若落盘元数据里上游自己声明的高度低于标签名义高度（如 1080p 档声明 720），
+// 校验下限放宽到声明高度，使上游自标错档的成品可以命中而不是被隔离。
+func validateCachedDramaQuality(path, quality, videoID string) bool {
 	label := dramavid.ArtifactQualityLabel(path)
 	if label == "" {
 		label = quality
 	}
+	declaredHeight := DramaDeclaredHeight(videoID, label)
 	if dramavid.QualityHeight(label) <= 0 {
-		if _, err := os.Stat(path); err != nil {
+		if err := dramavid.ValidateArtifactPath(path); err != nil {
+			if _, statErr := os.Stat(path); statErr == nil {
+				_, _ = dramavid.QuarantineArtifact(path)
+			}
 			return false
 		}
 		return true
 	}
-	if err := dramavid.ValidateArtifactQuality(path, label); err != nil {
+	if err := dramavid.ValidateArtifactQualityWithDeclaredHeight(path, label, declaredHeight); err != nil {
 		if _, statErr := os.Stat(path); statErr == nil {
 			_, _ = dramavid.QuarantineArtifact(path)
 		}
 		return false
 	}
 	return true
+}
+
+// DramaDeclaredHeight 读取已落盘的清晰度元数据，返回上游给该标签声明的视频高度。
+// 同标签只要有一条声明缺失/非正就返回 0（按未知走严格校验），否则取最小正高度。
+func DramaDeclaredHeight(videoID, quality string) int {
+	label := strings.ToLower(strings.TrimSpace(quality))
+	if label == "" {
+		return 0
+	}
+	found := false
+	minHeight := 0
+	for _, m := range LocalDramaResolutionMeta(videoID) {
+		if strings.ToLower(strings.TrimSpace(m.Label)) != label {
+			continue
+		}
+		found = true
+		if m.Height <= 0 {
+			return 0
+		}
+		if minHeight == 0 || m.Height < minHeight {
+			minHeight = m.Height
+		}
+	}
+	if !found {
+		return 0
+	}
+	return minHeight
 }
 
 func CachedDramaVariantPathWithPref(dir, videoID, quality string, hevcNative bool) (string, bool) {
@@ -1565,7 +1598,7 @@ func CachedDramaVariantPathWithPref(dir, videoID, quality string, hevcNative boo
 		if !ok {
 			continue
 		}
-		if !validateCachedDramaQuality(path, quality) {
+		if !validateCachedDramaQuality(path, quality, videoID) {
 			continue
 		}
 		return path, true
@@ -1590,7 +1623,7 @@ func CachedDramaH264PathWithPref(dir, videoID, quality string, hevcNative bool) 
 		if !ok {
 			continue
 		}
-		if !validateCachedDramaQuality(path, quality) {
+		if !validateCachedDramaQuality(path, quality, videoID) {
 			continue
 		}
 		return path, true
@@ -1642,7 +1675,7 @@ func CachedDramaVariantPaths(dir string, videoIDs []string, quality string) map[
 					if !ok {
 						continue
 					}
-					if !validateCachedDramaQuality(path, quality) {
+					if !validateCachedDramaQuality(path, quality, id) {
 						continue
 					}
 					found = path
@@ -2269,6 +2302,11 @@ type DramaSource struct {
 	VideoID string
 	Quality string
 	URL     string
+	Backup  string
+	// Width/Height 是上游为该档位声明的视频宽高（可能低于标签名义高度，
+	// 例如 label=1080p 但声明 1280x720）。
+	Width   int
+	Height  int
 	SpadeA  string
 	Kid     string
 	Codec   string
@@ -2308,10 +2346,16 @@ func GetDramaSourceWithPref(api *appapi.AppApi, videoID, quality, cookie string,
 	if want := strings.TrimSpace(quality); want != "" && !strings.EqualFold(strings.TrimSpace(play.quality), want) {
 		return DramaSource{}, permanentDramaError(fmt.Sprintf("片源不提供指定清晰度 %s", want), nil)
 	}
+	if nominal := dramavid.QualityHeight(play.quality); nominal > 0 && play.height > 0 && play.height < nominal {
+		log.Printf("短剧 %s %s 档上游声明 %dx%d（低于名义 %dp），按上游声明高度放行", videoID, play.quality, play.width, play.height, nominal)
+	}
 	return DramaSource{
 		VideoID:  videoID,
 		Quality:  play.quality,
 		URL:      play.url,
+		Backup:   play.backup,
+		Width:    play.width,
+		Height:   play.height,
 		SpadeA:   play.spadeA,
 		Kid:      play.kid,
 		Codec:    play.codec,

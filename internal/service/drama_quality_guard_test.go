@@ -146,6 +146,47 @@ func TestPrepareDramaDownloadAutoKeepsRealSourceLabel(t *testing.T) {
 	}
 }
 
+func TestPrepareDramaDownloadPropagatesDeclaredHeight(t *testing.T) {
+	cases := []struct {
+		name         string
+		sourceHeight int
+		wantHeight   int
+	}{
+		{"mislabeled-1080p-declared-720", 720, 720},
+		{"unknown-declared-height", 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newDramaQualityTestEnv(t, "1080p")
+			var gotSrc dramavid.Source
+			env.s.dramaSourceFetch = func(videoID, quality string, hevcNative bool) (webapi.DramaSource, error) {
+				env.fetchCalls.Add(1)
+				return webapi.DramaSource{
+					VideoID: videoID,
+					Quality: "1080p",
+					Width:   1280,
+					Height:  tc.sourceHeight,
+					URL:     "https://cdn.example/ep.mp4",
+				}, nil
+			}
+			env.s.dramaDownloadOnce = func(dir string, src dramavid.Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error) {
+				gotSrc = src
+				env.downloadCalls.Add(1)
+				progress(100, 2048, 2048)
+				return writeFakeDramaEnc(dir, 1)
+			}
+			env.s.prepareDramaDownload(env.key, env.runID)
+			st := env.state()
+			if st.state != "waiting_transcode" || st.actualQuality != "1080p" {
+				t.Fatalf("上游自标 1080p 档应通过直连守卫: state=%q actual=%q err=%q", st.state, st.actualQuality, st.err)
+			}
+			if gotSrc.DeclaredHeight != tc.wantHeight || gotSrc.Quality != "1080p" {
+				t.Fatalf("Source.DeclaredHeight = %d Quality=%q，想要 %d/1080p", gotSrc.DeclaredHeight, gotSrc.Quality, tc.wantHeight)
+			}
+		})
+	}
+}
+
 func TestCachedDramaFilesExcludesDirty1080p(t *testing.T) {
 	prevRoot := filepath.Dir(fcutil.DataDir())
 	fcutil.SetRoot(t.TempDir())

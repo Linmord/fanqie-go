@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
@@ -38,10 +39,62 @@ var streamRangeClient = &http.Client{
 const streamRangeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
 
 // FetchRange 从上游按闭区间 [start, end] 拉取字节，并返回文件总长度。
+// 对 CDN 瞬时 403/5xx/空响应做短期重试（不引入外部依赖）。
 func FetchRange(ctx context.Context, url string, start, end int64) ([]byte, int64, error) {
 	if start < 0 || end < start {
 		return nil, 0, errors.New("无效的 Range")
 	}
+	var lastErr error
+	for attempt := 0; attempt <= len(rangeFetchRetryDelays); attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, 0, ctx.Err()
+			case <-time.After(rangeFetchRetryDelays[attempt-1]):
+			}
+		}
+		body, total, err := fetchRangeOnce(ctx, url, start, end)
+		if err == nil {
+			return body, total, nil
+		}
+		lastErr = err
+		if !retryableRangeError(err) {
+			return nil, 0, err
+		}
+	}
+	return nil, 0, lastErr
+}
+
+var rangeFetchRetryDelays = []time.Duration{150 * time.Millisecond, 400 * time.Millisecond}
+
+type rangeHTTPError struct{ status int }
+
+func (e *rangeHTTPError) Error() string {
+	return fmt.Sprintf("CDN 返回 HTTP %d", e.status)
+}
+
+func retryableRangeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var he *rangeHTTPError
+	if errors.As(err, &he) {
+		return he.status == http.StatusForbidden || he.status >= 500
+	}
+	if strings.Contains(err.Error(), "空") {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+func fetchRangeOnce(ctx context.Context, url string, start, end int64) ([]byte, int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, 0, err
@@ -92,7 +145,7 @@ func FetchRange(ctx context.Context, url string, start, end int64) ([]byte, int6
 	case http.StatusRequestedRangeNotSatisfiable:
 		return nil, 0, errors.New("CDN 拒绝了该 Range")
 	default:
-		return nil, 0, fmt.Errorf("CDN 返回 HTTP %d", resp.StatusCode)
+		return nil, 0, &rangeHTTPError{status: resp.StatusCode}
 	}
 }
 
@@ -130,7 +183,14 @@ var (
 // LoadMoov 读取并缓存 MP4 的 moov（支持 faststart 与尾部 moov）。缓存按完整 URL 命中，
 // 直链刷新后自然换 key；20 分钟内同 URL 不重复拉头部。
 func LoadMoov(ctx context.Context, url string, force bool) (MoovInfo, error) {
+	return LoadMoovWithBackup(ctx, url, "", force)
+}
+
+// LoadMoovWithBackup 与 LoadMoov 相同；主地址在重试后仍失败且提供 backup 时，
+// 改用备用 URL 拉取，缓存仍按主 URL 记录，后续同主 URL 直接命中。
+func LoadMoovWithBackup(ctx context.Context, url, backup string, force bool) (MoovInfo, error) {
 	url = strings.TrimSpace(url)
+	backup = strings.TrimSpace(backup)
 	if url == "" {
 		return MoovInfo{}, errors.New("片源地址为空")
 	}
@@ -143,7 +203,23 @@ func LoadMoov(ctx context.Context, url string, force bool) (MoovInfo, error) {
 		}
 		moovCacheMu.Unlock()
 	}
-	head, total, err := FetchRange(ctx, url, 0, moovHeadSize-1)
+	info, err := loadMoovFrom(ctx, url, url, now)
+	if err == nil {
+		return info, nil
+	}
+	if backup == "" || backup == url {
+		return MoovInfo{}, err
+	}
+	log.Printf("短剧 moov 主地址拉取失败，切换备用地址重试: %s", err)
+	info, berr := loadMoovFrom(ctx, url, backup, time.Now())
+	if berr != nil {
+		return MoovInfo{}, fmt.Errorf("主地址失败（%v），备用地址也失败：%w", err, berr)
+	}
+	return info, nil
+}
+
+func loadMoovFrom(ctx context.Context, cacheKey, fetchURL string, now time.Time) (MoovInfo, error) {
+	head, total, err := FetchRange(ctx, fetchURL, 0, moovHeadSize-1)
 	if err != nil {
 		return MoovInfo{}, err
 	}
@@ -162,7 +238,7 @@ func LoadMoov(ctx context.Context, url string, force bool) (MoovInfo, error) {
 			if end >= uint64(total) {
 				end = uint64(total) - 1
 			}
-			hdr, _, err = FetchRange(ctx, url, int64(at), int64(end))
+			hdr, _, err = FetchRange(ctx, fetchURL, int64(at), int64(end))
 			if err != nil {
 				return MoovInfo{}, err
 			}
@@ -190,7 +266,7 @@ func LoadMoov(ctx context.Context, url string, force bool) (MoovInfo, error) {
 			if at+size <= uint64(len(head)) {
 				moov = append([]byte(nil), head[at:at+size]...)
 			} else {
-				moov, _, err = FetchRange(ctx, url, int64(at), int64(at+size-1))
+				moov, _, err = FetchRange(ctx, fetchURL, int64(at), int64(at+size-1))
 				if err != nil {
 					return MoovInfo{}, err
 				}
@@ -198,7 +274,7 @@ func LoadMoov(ctx context.Context, url string, force bool) (MoovInfo, error) {
 					return MoovInfo{}, errors.New("moov 盒子读取不完整")
 				}
 			}
-			info := MoovInfo{URL: url, Moov: moov, Base: at, Total: total, loadedAt: now}
+			info := MoovInfo{URL: cacheKey, Moov: moov, Base: at, Total: total, loadedAt: now}
 			storeMoov(info)
 			return info, nil
 		}
@@ -237,8 +313,19 @@ func PrefetchMoov(ctx context.Context, url string) error {
 	return err
 }
 
+// PrefetchMoovWithBackup 预热 moov 缓存，主地址失败时可切备用地址。
+func PrefetchMoovWithBackup(ctx context.Context, url, backup string) error {
+	_, err := LoadMoovWithBackup(ctx, url, backup, false)
+	return err
+}
+
 // LoadCencSource 返回 moov + CENC 解密计划；两者分别按 URL 缓存，预热与正式播放共享。
 func LoadCencSource(ctx context.Context, url string, force bool) (CencSourceInfo, error) {
+	return LoadCencSourceWithBackup(ctx, url, "", force)
+}
+
+// LoadCencSourceWithBackup 与 LoadCencSource 相同；主地址拉取 moov/plan 失败时可用 backup 重试。
+func LoadCencSourceWithBackup(ctx context.Context, url, backup string, force bool) (CencSourceInfo, error) {
 	url = strings.TrimSpace(url)
 	if url == "" {
 		return CencSourceInfo{}, errors.New("片源地址为空")
@@ -252,7 +339,7 @@ func LoadCencSource(ctx context.Context, url string, force bool) (CencSourceInfo
 		}
 		cencPlanMu.Unlock()
 	}
-	mi, err := LoadMoov(ctx, url, force)
+	mi, err := LoadMoovWithBackup(ctx, url, backup, force)
 	if err != nil {
 		return CencSourceInfo{}, err
 	}
@@ -288,5 +375,11 @@ func LoadCencSource(ctx context.Context, url string, force bool) (CencSourceInfo
 // PrefetchCenc 预热 moov 与 CENCPlan 缓存。
 func PrefetchCenc(ctx context.Context, url string) error {
 	_, err := LoadCencSource(ctx, url, false)
+	return err
+}
+
+// PrefetchCencWithBackup 预热 moov 与 CENCPlan 缓存，主地址失败时可切备用地址。
+func PrefetchCencWithBackup(ctx context.Context, url, backup string) error {
+	_, err := LoadCencSourceWithBackup(ctx, url, backup, false)
 	return err
 }

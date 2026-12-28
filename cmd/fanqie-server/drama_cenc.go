@@ -26,6 +26,7 @@ const (
 
 type dramaCencEntry struct {
 	url      string
+	backup   string
 	total    int64
 	moov     []byte
 	plan     *dramavid.CENCPlan
@@ -75,7 +76,7 @@ func loadDramaCencEntry(ctx context.Context, videoID, quality string, src webapi
 			return hit, nil
 		}
 	}
-	info, err := dramavid.LoadCencSource(ctx, src.URL, force)
+	info, err := dramavid.LoadCencSourceWithBackup(ctx, src.URL, src.Backup, force)
 	if err != nil {
 		return dramaCencEntry{}, err
 	}
@@ -84,6 +85,7 @@ func loadDramaCencEntry(ctx context.Context, videoID, quality string, src webapi
 	}
 	entry := dramaCencEntry{
 		url:      src.URL,
+		backup:   strings.TrimSpace(src.Backup),
 		total:    info.Total,
 		moov:     append([]byte(nil), info.Moov...),
 		plan:     info.Plan,
@@ -225,7 +227,27 @@ func parseDramaCencRange(header string, total int64) (start, end int64, partial,
 }
 
 func fetchDramaCencChunk(ctx context.Context, entry dramaCencEntry, start, end int64) ([]byte, error) {
-	buf, total, err := fetchDramaUpstreamRange(ctx, entry.url, start, end)
+	urls := []string{entry.url}
+	if backup := strings.TrimSpace(entry.backup); backup != "" && backup != entry.url {
+		urls = append(urls, backup)
+	}
+	var (
+		buf   []byte
+		total int64
+		err   error
+	)
+	for i, u := range urls {
+		if i > 0 {
+			log.Printf("短剧 CENC 分块主地址拉取失败，切换备用地址重试: %v", err)
+		}
+		buf, total, err = fetchDramaUpstreamRange(ctx, u, start, end)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +435,7 @@ func (g *gateway) serveDramaCencBlocks(w http.ResponseWriter, r *http.Request, p
 		return fetchDramaCencChunk(ctx, entryForFetch, blockStart, blockEnd)
 	}
 	loadBlock := func(index int64) ([]byte, error) {
-		return cache.ReadBlock(r.Context(), p.cacheKey(), index, p.entry.total, p.finalPath(), fetchBlock)
+		return cache.ReadBlockWithDeclaredHeight(r.Context(), p.cacheKey(), index, p.entry.total, p.finalPath(), p.src.Height, fetchBlock)
 	}
 
 	buf, err := loadBlock(firstBlock)

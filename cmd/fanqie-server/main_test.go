@@ -297,13 +297,16 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"listAccounts", "switchAccount", "removeAccount", "cancelLogin",
 		"getCloudShelf", "addToCloudShelf", "removeFromCloudShelf", "updateCloudProgress",
 		"addVideoToCloudShelf", "removeVideoFromCloudShelf", "updateVideoCloudProgress",
-		"commentEmojis", "audioPlayInfo", "audioTimepoints", "bookDetail",
+		"commentEmojis", "audioPlayInfo", "audioTimepoints", "preheatAudio", "bookDetail",
 		"history", "rankBoards", "rankBoard",
 		"dramaProbe", "dramaProbeBatch", "dramaSeasons", "dramaResolutions",
 		"deviceRegistration", "renewDevice", "setDeviceIdentity", "updateDeviceProfile",
 		"offlineList", "offlineStatus", "offlineDownload", "offlineCancel", "offlineRemove",
 		"checkUpdate",
 		"appVersion",
+		"messageCenter", "messageList", "imGroups", "imMessages",
+		"plazaFeed", "plazaMore", "postDetail", "postComments",
+		"circleList", "circleFeed",
 	}
 	for _, name := range nativeWant {
 		if _, ok := g.methods[name]; !ok {
