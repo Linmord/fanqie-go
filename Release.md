@@ -1,6 +1,6 @@
 # 番茄桌面 2.0.8 发布说明与审阅稿
 
-> 状态：`v2.0.8` 发布准备稿（release/2.0.8 → 主分支 PR 待审阅；未合并、未打 tag）
+> 状态：`v2.0.8` 已正式发布，发布记录与验收结果已归档
 > 更新日期：2026-12-29
 > 目标版本：`v2.0.8`
 > 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），两仓文案逐字节一致
@@ -48,16 +48,24 @@
 
 - 前端（`fanqie-desktop-enhanced` `release/2.0.8`）：`npm run typecheck` 退出码 0；`npm test` 393/393 通过、0 失败（duration_ms 2437.1258）；`npm run build:web` 退出码 0（✓ built in 15.07s，仅 Vite >500 kB chunk 体积提示）。
 - 网关（`fanqie-go` `release/2.0.8`）：`go test ./internal/... ./cmd/fanqie-server/... -count=1` 全部通过（含 `internal/appapi` 1.173s、`internal/service` 2.850s、`internal/webapi` 0.632s、`cmd/fanqie-server` 1.342s；`audiofetch`/`netstate` 无测试文件）；`go vet ./internal/... ./cmd/fanqie-server/...` 退出码 0 无输出。
-- 待 PR 合并后打 `v2.0.8` tag 触发全平台构建与 Release。
+- 发布 PR 合并后已打 `v2.0.8` tag，全平台发布工作流 run 52406575558 12/12 成功。
 
 ## 5. 回滚
 
 - 无不可逆数据格式变更；本版新增均为只读接口与页面，可直接回退到 `v2.0.7` 产物。
 
-## 6. 发布状态
+## 6. 实际发布信息
 
-- 待完成：合并本发布 PR、打 `v2.0.8` tag、触发发布工作流并归档实际发布信息。
-- 发布后补充：双仓 Release URL、各平台资产与 SHA256SUMS 校验、run 号、version.json 同步提交、tag 指向。
+- 公开仓库 Release：https://github.com/Linmord/fanqie-desktop-enhanced/releases/tag/v2.0.8
+- 网关仓库 Release：https://github.com/Linmord/fanqie-go/releases/tag/v2.0.8
+- 双仓均包含 11 个资产：4 个桌面端（Windows x64、macOS Apple Silicon、macOS Intel、Linux x64）、6 个服务端（Windows x64/arm64、macOS Apple Silicon/Intel、Linux x64/arm64）与 `SHA256SUMS.txt`。
+- 发布时间：gateway 仓 2026-12-28T23:22:07Z、公开仓 2026-12-28T23:22:08Z；均为非草稿、Latest。
+- 合并：`Linmord/fanqie-go` PR #19 合并提交 `55ce951f232d1a5c6071b43b3369cb3114f299c5`（2026-12-28T23:13:40Z）；`Linmord/fanqie-desktop-enhanced` PR #2 合并提交 `f22031564dc458f21b9b9886b09ff4e5e2a93a2e`（2026-12-28T23:13:44Z）。
+- tag：`v2.0.8` 指向 `55ce951`（`fanqie-go` master，tag 对象 `11b385cbaef6fd0259ef64494bcecdc1b54a0152`）；前端 `main` 发布提交 `f220315`，随后工作流自动同步 `version.json` 提交 `d0979f4`。
+- 全平台发布工作流：[run 52406575558](https://github.com/Linmord/fanqie-go/actions/runs/52406575558) 成功：12 个 job 全部 success（准备草稿、6 平台编译/上传、发布 Release、同步 version.json）。
+- 校验：两仓 `SHA256SUMS.txt` 逐字节一致（sha256 `6c58727cbe63d80345c1efff1cea43ca885961d9496b1bc01f4bfb9e01ab704f`，1006 字节，10 条摘要）；10 个二进制逐条与两仓 GitHub asset digest 一致（10/10）；两仓 Release 均 11 资产且摘要一致。
+- 版本数据：`version.json` 已同步为 `{"version":"2.0.8","notes":"2.0.8 新增只读社区广场、真实搜索与热搜榜、话题/帖子详情、圈子发现与信息流、消息中心和群聊分享/图片消息浏览，并修复广场空壳卡片、播放清晰度与进度条体验等问题。"}`。
+- 审核：PR 评审通过（P0/P1/P2=0）、安全检查通过（P0/P1=0，无阻断）、发行说明由番茄管家代审（发行说明 bot WorkBuddy 额度耗尽）；CI 两仓均通过。
 
 ---
 
