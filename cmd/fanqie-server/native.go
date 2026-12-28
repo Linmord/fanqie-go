@@ -96,6 +96,16 @@ func pickB(p map[string]any, keys ...string) bool {
 	return false
 }
 
+// pickAny 按顺序取第一个存在的原始值（用于 map 入参的数值/嵌套字段）。
+func pickAny(p map[string]any, keys ...string) any {
+	for _, k := range keys {
+		if v, ok := p[k]; ok && v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
 // pickF 按顺序取第一个存在的浮点参数。
 func pickF(p map[string]any, keys ...string) float64 {
 	for _, k := range keys {
@@ -948,6 +958,62 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			pickN(p, "limit"),
 			pickB(p, "refresh"),
 		)
+	}
+
+	// ---- 社区广场（只读） ----
+	m["communityFeed"] = func(p map[string]any) (any, error) {
+		var cursor *service.CommunityFeedCursor
+		if cm, ok := p["cursor"].(map[string]any); ok {
+			cursor = &service.CommunityFeedCursor{
+				Offset:      int64(fcutil.Num(pickAny(cm, "offset"))),
+				SessionID:   pickS(cm, "sessionId", "session_id"),
+				CellID:      pickS(cm, "cellId", "cell_id"),
+				CellSubID:   pickS(cm, "cellSubId", "cell_sub_id"),
+				VersionTag:  pickS(cm, "versionTag", "version_tag"),
+				AlgoType:    int64(fcutil.Num(pickAny(cm, "algoType", "algo_type"))),
+				BookstoreID: pickS(cm, "bookstoreId", "bookstore_id"),
+			}
+		}
+		return svc.CommunityFeed(pickS(p, "tab"), cursor, pickB(p, "refresh"))
+	}
+	m["communityPostDetail"] = func(p map[string]any) (any, error) {
+		postID := pickS(p, "postId", "post_id")
+		if postID == "" {
+			return nil, errors.New("postId 不能为空")
+		}
+		return svc.CommunityPostDetail(
+			postID,
+			pickS(p, "forumBookId", "forum_book_id"),
+			pickS(p, "relativeId", "relative_id"),
+			pickS(p, "relativeType", "relative_type"),
+			pickS(p, "sourceType", "source_type"),
+		)
+	}
+	m["communityTopicDetail"] = func(p map[string]any) (any, error) {
+		topicID := pickS(p, "topicId", "topic_id")
+		if topicID == "" {
+			return nil, errors.New("topicId 不能为空")
+		}
+		return svc.CommunityTopicDetail(topicID)
+	}
+	m["communityTopicFeed"] = func(p map[string]any) (any, error) {
+		topicID := pickS(p, "topicId", "topic_id")
+		if topicID == "" {
+			return nil, errors.New("topicId 不能为空")
+		}
+		return svc.CommunityTopicFeed(
+			topicID,
+			pickS(p, "tagId", "tag_id"),
+			int64(pickN(p, "offset")),
+			pickN(p, "count"),
+			pickS(p, "sessionId", "session_id"),
+		)
+	}
+	m["communityHotSearch"] = func(map[string]any) (any, error) {
+		return svc.CommunityHotSearch(), nil
+	}
+	m["communitySearchCue"] = func(p map[string]any) (any, error) {
+		return svc.CommunitySearchCue(pickB(p, "login")), nil
 	}
 
 	return m

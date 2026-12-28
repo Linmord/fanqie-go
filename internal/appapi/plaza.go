@@ -67,40 +67,11 @@ func (a *AppApi) plazaFeedWithFallback(cookie string, data map[string]any) (map[
 }
 
 func (a *AppApi) plazaGetJSON(path string, extra [][2]string, cookie string) (map[string]any, error) {
-	rd, err := a.ready()
+	payload, err := a.plazaGetPayload(path, extra, cookie)
 	if err != nil {
 		return nil, err
 	}
-	res, err := v2SendAsCookieHeaders(MSG_HOST, path, &rd.Device, extra, nil, msgTimeout, v2CommentVer, cookie, [][2]string{
-		{"Accept", "application/json"},
-	})
-	if err != nil {
-		return nil, err
-	}
-	if res == nil {
-		return nil, errors.New("广场接口无响应")
-	}
-	if res.Status != http.StatusOK {
-		return nil, httpStatusError("广场接口", res.Status)
-	}
-	body := bytes.TrimSpace(decodeRespBody(res))
-	if len(body) == 0 {
-		return nil, errors.New("广场接口返回空响应")
-	}
-	if !bodyLooksJSON(body) {
-		return nil, errPlazaProto
-	}
-	payload, err := parseJSONObjectBytes(body)
-	if err != nil {
-		return nil, fmt.Errorf("广场接口响应解析失败: %w", err)
-	}
-	if err := apiCodeError("广场接口", payload); err != nil {
-		return nil, err
-	}
-	if data := asMap(payload["data"]); data != nil {
-		return data, nil
-	}
-	return map[string]any{}, nil
+	return plazaPayloadData(payload), nil
 }
 
 func (a *AppApi) plazaPostJSON(path string, reqBody []byte, cookie string) (map[string]any, error) {
