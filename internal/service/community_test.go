@@ -483,40 +483,59 @@ func TestCommunityFeedShellFilterAndCrossTypeDedupe(t *testing.T) {
 }
 
 func TestCommunityHotSearchRealFieldMapping(t *testing.T) {
-	result := normalizeCommunityHotSearch(fixtureObj(t, `{"data":[
-		{"tag_title":"热词甲","is_hot":1,"tag_id":"","tag_type":3,"data":"dragon1967://search?q=x"},
-		{"tag_title":"热词乙","is_hot":0,"tag_id":"88","tag_type":1,"data":"7300000000000000001"}
-	]}`))
-	if !result.Available || len(result.Items) != 2 {
+	result := normalizeCommunityHotSearch(fixtureObj(t, `{"data":[{"show_type":164,"extra":{"type":"community_hot_query_board","update_text":"榜单更新于 2026年12月29日"},"topic_data":[
+		{"title":"匿名话题甲","heat_text":"12345","url":"dragon1967://topic?id=1","label":"爆","topic_desc":{"topic_id":"7300000000000000001","comment_count":123,"is_operation_insert":false,"card_tips":"123讨论","topic_cover":"https://example.test/c.jpg"}},
+		{"title":"匿名活动","heat_text":"官方活动","topic_desc":{"topic_id":"2","comment_count":0,"is_operation_insert":true,"card_tips":"官方活动描述","topic_schema":"https://example.test/a"}}
+	]}]}`))
+	if !result.Available || result.Kind != "community" || len(result.Items) != 2 || result.UpdateDate != "2026年12月29日" {
 		t.Fatalf("hot search parse failed: %+v", result)
 	}
 	first := result.Items[0]
-	if first.Rank != 1 || first.Title != "热词甲" || !first.IsHot || first.TagType != 3 || first.Data == "" {
+	if first.Rank != 1 || first.Title != "匿名话题甲" || first.HeatValue != "12345" || first.DiscussCount != 123 ||
+		first.IsOfficial || first.Label != "爆" || first.Schema != "dragon1967://topic?id=1" || first.URL != first.Schema ||
+		first.TopicID != "7300000000000000001" || first.Cover == "" || first.Description != "" {
 		t.Fatalf("unexpected first hot-search mapping: %+v", first)
 	}
-	if first.Schema != "dragon1967://search?q=x" || first.URL != first.Schema {
-		t.Fatalf("schema data not mapped: %+v", first)
-	}
-	if first.HeatValue != "" || first.DiscussCount != 0 || first.IsOfficial {
-		t.Fatalf("missing heat/discuss/official fields must stay empty/zero: %+v", first)
-	}
 	second := result.Items[1]
-	if second.Rank != 2 || second.Title != "热词乙" || second.IsHot || second.TagID != "88" || second.TagType != 1 {
-		t.Fatalf("unexpected second hot-search mapping: %+v", second)
-	}
-	if second.Data != "7300000000000000001" || second.Schema != "" || second.URL != "" {
-		t.Fatalf("plain id data must not become schema/url: %+v", second)
+	if second.Rank != 2 || !second.IsOfficial || second.Description != "官方活动描述" || second.HeatValue != "" ||
+		second.Schema != "https://example.test/a" || second.URL != second.Schema {
+		t.Fatalf("unexpected official hot-search mapping: %+v", second)
 	}
 	fb := normalizeCommunityHotSearch(nil)
 	if fb.Items == nil || fb.Available || fb.Message != "社区热搜榜接口待确认" || len(fb.Items) != 0 {
 		t.Fatalf("nil payload must fallback: %+v", fb)
+	}
+	// 泛书热搜（无社区榜单 cell）不得冒充社区热搜榜
+	generic := normalizeCommunityHotSearch(fixtureObj(t, `{"data":[{"tag_title":"泛书热词","is_hot":1,"data":"dragon1967://search?q=x"}]}`))
+	if generic.Available || len(generic.Items) != 0 {
+		t.Fatalf("generic book hot search must not be treated as community board: %+v", generic)
+	}
+}
+
+func TestCommunityCardFieldsBookGroupAndTopicSearch(t *testing.T) {
+	g := fixtureObj(t, `{"id":"7300000000000000010","booklist_id":"7300000000000000010","booklist_type":2,"title":"匿名书荒卡","desc":"匿名副标题","icon_url":"https://example.test/i.jpg","category_tags":["书荒"],"user_suffix_text":["1.2万条推书帖"],"user_info":{"nickname":"甲","avatar":"https://example.test/a.jpg"},"book_list":[{"book_id":"7001","book_name":"书一"}]}`)
+	card := communityCardFromBookGroup(g)
+	if card.Type != "topic" || card.ID != "7300000000000000010" || card.Title != "匿名书荒卡" || card.Text != "匿名副标题" ||
+		card.PostCount != 12000 || card.Cover == "" || card.AuthorName != "甲" || len(card.Books) != 1 || len(card.Tags) == 0 {
+		t.Fatalf("unexpected book-group card fields: %+v", card)
+	}
+	tp := fixtureObj(t, `{"topic_id":"7300000000000000020","topic_title":"匿名搜索话题","topic_content":"匿名简介","topic_cover":"https://example.test/t.jpg","topic_schema":"dragon1967://topic?id=20","comment_count":88,"post_count":12,"tag_topic_tag":"书荒","highlight_tags":[{"tag_name":"热议"}]}`)
+	sc := communityCardFromTopicSearch(tp, "匿名搜索话题")
+	if sc.Type != "topic" || sc.ID != "7300000000000000020" || sc.PostCount != 12 || sc.DiscussCount != 88 ||
+		sc.Schema == "" || sc.URL != sc.Schema || sc.Text != "匿名简介" || len(sc.Tags) < 2 || sc.Tags[0] != "书荒" {
+		t.Fatalf("unexpected topic search card fields: %+v", sc)
+	}
+	// 帖子 tags/rec_tags 第一项进入卡片 tags
+	post := communityCardFromPost(fixtureObj(t, `{"post_id":"7300000000000000030","title":"匿名帖","content":"x","rec_tags":[{"tag_name":"话题标签"}]}`))
+	if len(post.Tags) == 0 || post.Tags[0] != "话题标签" {
+		t.Fatalf("post rec_tags not mapped: %+v", post.Tags)
 	}
 }
 
 func TestCommunitySearchNormalizeAndDegrade(t *testing.T) {
 	data := fixtureObj(t, `{"has_more":true,"next_offset":20,"data_list":[
 		{"data_type":5,"search_high_light":{"text":"匿名圈子","rich_text":"<em>匿名</em>"},"forum":{"forum_id":"7300000000000000123","forum_name":"匿名圈子","title":"匿名圈子","cover":"https://example.test/f.jpg","author_name":"圈主","schema":"dragon1967://forum?id=7300000000000000123","post_count":12,"total_count":20}},
-		{"data_type":6,"search_high_light":{"text":"匿名话题"},"topic":{"topic_id":"7300000000000000456","title":"匿名话题","desc":"话题简介","comment_count":7,"topic_cover":"https://example.test/t.jpg"}},
+		{"data_type":6,"search_high_light":{"text":"匿名话题"},"topic":{"topic_id":"7300000000000000456","title":"匿名话题","desc":"话题简介","comment_count":7,"post_count":12,"topic_cover":"https://example.test/t.jpg","topic_schema":"dragon1967://topic?id=456","tag_topic_tag":"书荒","highlight_tags":[{"tag_name":"热议"}]}},
 		{"data_type":5,"forum":{"forum_id":"","forum_name":""}}
 	]}`)
 	out := normalizeCommunitySearch(data, "我的年度故事有点东西", 0)
@@ -531,7 +550,9 @@ func TestCommunitySearchNormalizeAndDegrade(t *testing.T) {
 	}
 	topicCard := out.Items[1]
 	if topicCard.Type != "topic" || topicCard.ID != "7300000000000000456" || topicCard.Title != "匿名话题" ||
-		topicCard.Text != "话题简介" || topicCard.ReplyCount != 7 || topicCard.Tags == nil || topicCard.Books == nil {
+		topicCard.Text != "话题简介" || topicCard.ReplyCount != 7 || topicCard.PostCount != 12 || topicCard.DiscussCount != 7 ||
+		topicCard.Schema != "dragon1967://topic?id=456" || topicCard.URL != topicCard.Schema ||
+		len(topicCard.Tags) < 2 || topicCard.Tags[0] != "书荒" || topicCard.Books == nil {
 		t.Fatalf("unexpected topic search card: %+v", topicCard)
 	}
 	guarded := normalizeCommunitySearch(data, "q", 20)

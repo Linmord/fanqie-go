@@ -424,12 +424,15 @@ func (a *AppApi) CommunityTopicComments(cookie string, req CommunityTopicComment
 
 // CommunityHotSearch 尝试探测社区热搜榜候选接口（唯一未确认接口）。
 func (a *AppApi) CommunityHotSearch(cookie string) (map[string]any, error) {
+	// 社区热搜榜真实来源：search/rank_list show_type=164（对应 642 热议话题 cell_url 中的 Lynx 模板）。
 	extra := [][2]string{
-		{"search_source", "59"},
+		{"show_type", "164"},
+		{"from_page", "ugc_plaza"},
+		{"from_search_ranking_type", "hot_topic_query_board"},
+		{"search_source", "55"},
 		{"from", "community_square"},
-		{"limit", "20"},
 	}
-	payload, _, err := a.communityGetVersioned("/reading/bookapi/search/hot-search/v:version/", extra, cookie, nil)
+	payload, _, err := a.communityGetVersioned("/reading/bookapi/search/rank_list/v:version/", extra, cookie, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -503,9 +506,11 @@ func (a *AppApi) communityPostVersioned(template string, reqBody []byte, cookie 
 
 // CommunitySearchReq 是社区搜索请求参数。
 type CommunitySearchReq struct {
-	Query  string
-	Offset int64
-	Limit  int
+	Query        string
+	Offset       int64
+	Limit        int
+	RelativeType int
+	SourceType   int
 }
 
 // CommunitySearch 调用 UGC 社区搜索（/reading/ugc/search/v:version/），返回 data 对象。
@@ -525,6 +530,12 @@ func (a *AppApi) CommunitySearch(cookie string, req CommunitySearchReq) (map[str
 		"query":  strings.TrimSpace(req.Query),
 		"count":  limit,
 		"offset": offset,
+	}
+	if req.RelativeType > 0 {
+		bodyMap["relative_type"] = req.RelativeType
+	}
+	if req.SourceType > 0 {
+		bodyMap["source_type"] = req.SourceType
 	}
 	raw, err := json.Marshal(bodyMap)
 	if err != nil {

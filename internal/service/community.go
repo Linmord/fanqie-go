@@ -63,6 +63,8 @@ type CommunityCard struct {
 	ReplyCount   int64               `json:"replyCount"`
 	DiggCount    int64               `json:"diggCount"`
 	CollectCount int64               `json:"collectCount"`
+	PostCount    int64               `json:"post_count,omitempty"`
+	DiscussCount int64               `json:"discuss_count,omitempty"`
 	Time         int64               `json:"time"`
 	Tags         []string            `json:"tags"`
 	Books        []CommunityBookCard `json:"books"`
@@ -215,12 +217,16 @@ type CommunityTopicDetailResult struct {
 type CommunityHotSearchItem struct {
 	Rank         int    `json:"rank"`
 	Title        string `json:"title"`
+	Description  string `json:"description,omitempty"`
 	HeatValue    string `json:"heatValue"`
 	DiscussCount int64  `json:"discussCount"`
 	IsOfficial   bool   `json:"isOfficial"`
+	IsHot        bool   `json:"isHot,omitempty"`
+	Label        string `json:"label,omitempty"`
 	Schema       string `json:"schema"`
 	URL          string `json:"url,omitempty"`
-	IsHot        bool   `json:"isHot,omitempty"`
+	TopicID      string `json:"topicId,omitempty"`
+	Cover        string `json:"cover,omitempty"`
 	TagID        string `json:"tagId,omitempty"`
 	TagType      int    `json:"tagType,omitempty"`
 	Data         string `json:"data,omitempty"`
@@ -229,6 +235,7 @@ type CommunityHotSearchItem struct {
 // CommunityHotSearchResult 是 communityHotSearch 的返回结构。
 type CommunityHotSearchResult struct {
 	Available  bool                     `json:"available"`
+	Kind       string                   `json:"kind,omitempty"`
 	Items      []CommunityHotSearchItem `json:"items"`
 	UpdateDate string                   `json:"updateDate"`
 	Message    string                   `json:"message"`
@@ -545,6 +552,40 @@ func communityCardFromPost(p map[string]any) CommunityCard {
 	}
 }
 
+var communityCountTextPattern = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s*(万|亿)?`)
+
+// communityPostCountFromSuffix 解析 user_suffix_text 中的「N条推书帖」数量；缺失返回 0。
+func communityPostCountFromSuffix(vals ...any) int64 {
+	for _, v := range vals {
+		for _, s := range append(mStringList(v), mStr(v)) {
+			s = strings.TrimSpace(s)
+			if s == "" || !strings.Contains(s, "推书帖") {
+				continue
+			}
+			m := communityCountTextPattern.FindStringSubmatch(s)
+			if len(m) < 2 {
+				continue
+			}
+			f, err := strconv.ParseFloat(m[1], 64)
+			if err != nil {
+				continue
+			}
+			if len(m) > 2 {
+				switch m[2] {
+				case "万":
+					f *= 10000
+				case "亿":
+					f *= 100000000
+				}
+			}
+			if f > 0 {
+				return int64(f)
+			}
+		}
+	}
+	return 0
+}
+
 func communityCardFromBookGroup(g map[string]any) CommunityCard {
 	empty := CommunityCard{Type: "booklist", Images: []string{}, Tags: []string{}, Books: []CommunityBookCard{}}
 	if g == nil {
@@ -585,8 +626,10 @@ func communityCardFromBookGroup(g map[string]any) CommunityCard {
 		ReplyCount:   mInt(mFirstAny(g["reply_cnt"], g["reply_count"], g["discussion_count"])),
 		DiggCount:    mInt(mFirstAny(g["digg_cnt"], g["digg_count"])),
 		CollectCount: mInt(mFirstAny(g["favorite_cnt"], g["favorite_count"], g["collect_count"])),
+		PostCount:    mFirstInt64(mFirstAny(g["post_count"], g["postCount"], g["topic_post_count"]), communityPostCountFromSuffix(g["user_suffix_text"], g["userSuffixText"])),
+		DiscussCount: mInt(mFirstAny(g["comment_count"], g["commentCount"], g["discuss_count"], g["discussion_count"])),
 		Time:         mSeconds(mFirstAny(g["create_time"], g["timestamp"], g["create_timestamp"])),
-		Tags:         communityTagList(g["category_tags"], g["tags"]),
+		Tags:         communityTagList(g["category_tags"], g["tags"], g["tag_topic_tag"], g["server_topic_tags"], g["highlight_tags"]),
 		Books:        parseCommunityBooks(g["book_list"], g["books"], g["book_info"], g["book_info_list"]),
 		ForumID:      mStr(g["forum_id"]),
 		Schema:       schema,
@@ -1167,7 +1210,7 @@ func normalizeCommunityPostDetail(data map[string]any, postID string) (*Communit
 			ForumID:      mFirst(mStr(tm["forum_id"]), mStr(data["forum_id"])),
 		}
 	}
-	tags := communityTagList(data["tags"], data["topic_tags"])
+	tags := communityTagList(data["tags"], data["rec_tags"], data["topic_tags"])
 	if tags == nil {
 		tags = []string{}
 	}
@@ -1191,6 +1234,13 @@ func normalizeCommunityPostDetail(data map[string]any, postID string) (*Communit
 		Tags:         tags,
 	}
 	return post, true
+}
+
+func mFirstInt64(v any, fallback int64) int64 {
+	if n := mInt(v); n > 0 {
+		return n
+	}
+	return fallback
 }
 
 func communityIntParam(s string, def int) int {
@@ -1669,71 +1719,71 @@ func (s *Service) CommunityHotSearch() CommunityHotSearchResult {
 	return normalizeCommunityHotSearch(payload)
 }
 
-// normalizeCommunityHotSearch 解析真实热搜响应字段（缺省字段保持空/0，不伪造）。
+// normalizeCommunityHotSearch 解析真实社区热搜榜（search/rank_list show_type=164）。
+// 仅识别 extra.type=community_hot_query_board 或 show_type=164 且带 topic_data 的真实榜单；
+// 泛书热搜或缺失字段保持空/0，不伪造。
 func normalizeCommunityHotSearch(payload map[string]any) CommunityHotSearchResult {
 	fallback := communityUnavailableHotSearch()
 	if payload == nil {
 		return fallback
 	}
-	updateDate := mFirst(
-		mStr(payload["update_date"]), mStr(payload["updateDate"]), mStr(payload["date"]),
-		mStr(mMap(payload["data"])["update_date"]),
-	)
-	rawItems := communityHotSearchList(payload)
+	var board map[string]any
+	for _, raw := range mSlice(payload["data"]) {
+		cm := mMap(raw)
+		if cm == nil {
+			continue
+		}
+		extra := mMap(cm["extra"])
+		isCommunity := strings.TrimSpace(mStr(extra["type"])) == "community_hot_query_board"
+		if !isCommunity && mInt(cm["show_type"]) == 164 && len(mSlice(cm["topic_data"])) > 0 {
+			isCommunity = true
+		}
+		if isCommunity && len(mSlice(cm["topic_data"])) > 0 {
+			board = cm
+			break
+		}
+	}
+	if board == nil {
+		return fallback
+	}
+	extra := mMap(board["extra"])
+	updateDate := strings.TrimSpace(mStr(extra["update_text"]))
+	updateDate = strings.TrimSpace(strings.TrimPrefix(updateDate, "榜单更新于"))
 	items := []CommunityHotSearchItem{}
-	seen := map[string]bool{}
-	for _, raw := range rawItems {
-		m := mMap(raw)
-		if m == nil {
+	for i, raw := range mSlice(board["topic_data"]) {
+		td := mMap(raw)
+		if td == nil {
 			continue
 		}
-		title := mFirst(
-			mStr(m["tag_title"]), mStr(m["tagTitle"]), mStr(m["display_text"]),
-			mStr(m["title"]), mStr(m["word"]), mStr(m["name"]),
-		)
-		if title == "" || seen[title] {
+		desc := mMap(td["topic_desc"])
+		title := mFirst(mStr(td["title"]), mStr(desc["topic_title"]), mStr(desc["title"]))
+		if title == "" {
 			continue
 		}
-		seen[title] = true
-		rank := int(mInt(mFirstAny(m["rank"], m["rank_no"], m["rankNo"])))
-		if rank <= 0 {
-			rank = len(items) + 1
+		isOfficial := mBool(mFirstAny(desc["is_operation_insert"], desc["isOperationInsert"]))
+		heat := strings.TrimSpace(mStr(td["heat_text"]))
+		if heat == "官方活动" {
+			heat = ""
 		}
-		heat := mFirst(
-			mStr(m["heat_value"]), mStr(m["heatValue"]), mStr(m["hot_value"]), mStr(m["hot_score"]),
-			mStr(m["heat_text"]), mStr(m["hot_text"]), mStr(m["score"]), mStr(m["display_heat"]),
-		)
-		discuss := mInt(mFirstAny(m["discuss_count"], m["discussion_count"], m["comment_count"], m["talk_count"]))
-		isOfficial := mBool(mFirstAny(m["is_official"], m["isOfficial"]))
-		schema := mFirst(
-			mStr(m["schema"]), mStr(m["tag_url"]), mStr(m["url"]), mStr(m["jump_schema"]),
-			mStr(m["lynx_url"]), mStr(m["jump_url"]),
-		)
-		url := mFirst(mStr(m["url"]), mStr(m["jump_url"]), mStr(m["tag_url"]), mStr(m["schema"]))
-		data := strings.TrimSpace(mStr(mFirstAny(m["data"], m["data_str"], m["dataStr"])))
-		if data != "" && strings.Contains(data, "://") {
-			if schema == "" {
-				schema = data
-			}
-			if url == "" {
-				url = data
-			}
+		description := ""
+		if isOfficial {
+			description = mStr(desc["card_tips"])
 		}
-		isHot := mBool(mFirstAny(m["is_hot"], m["isHot"]))
-		tagID := mStr(mFirstAny(m["tag_id"], m["tagId"]))
-		tagType := int(mInt(mFirstAny(m["tag_type"], m["tagType"])))
+		schema := mFirst(mStr(td["url"]), mStr(desc["topic_schema"]), mStr(desc["schema"]))
+		cover := mFirst(mStr(td["picture"]), mStr(desc["topic_cover"]))
 		items = append(items, CommunityHotSearchItem{
-			Rank:         rank,
+			Rank:         i + 1,
 			Title:        title,
+			Description:  description,
 			HeatValue:    heat,
-			DiscussCount: discuss,
+			DiscussCount: mInt(desc["comment_count"]),
 			IsOfficial:   isOfficial,
+			IsHot:        mBool(mFirstAny(td["is_hot"], desc["is_hot_topic"])),
+			Label:        mStr(td["label"]),
 			Schema:       schema,
-			URL:          url,
-			IsHot:        isHot,
-			TagID:        tagID,
-			TagType:      tagType,
-			Data:         data,
+			URL:          schema,
+			TopicID:      mStr(desc["topic_id"]),
+			Cover:        cover,
 		})
 		if len(items) >= 50 {
 			break
@@ -1742,7 +1792,13 @@ func normalizeCommunityHotSearch(payload map[string]any) CommunityHotSearchResul
 	if len(items) == 0 {
 		return fallback
 	}
-	return CommunityHotSearchResult{Available: true, Items: items, UpdateDate: updateDate, Message: ""}
+	return CommunityHotSearchResult{
+		Available:  true,
+		Kind:       "community",
+		Items:      items,
+		UpdateDate: updateDate,
+		Message:    "",
+	}
 }
 
 // ---- 搜索框轮播词 ----
@@ -1845,25 +1901,31 @@ func communityCardFromTopicSearch(topic map[string]any, hlText string) Community
 	}
 	id := mFirst(mStr(topic["topic_id"]), mStr(topic["id"]))
 	title := mFirst(mStr(topic["title"]), mStr(topic["topic_title"]), hlText)
-	text := mFirst(mStr(topic["desc"]), mStr(topic["description"]), mStr(topic["pure_content"]), mStr(topic["summary"]))
+	text := mFirst(mStr(topic["desc"]), mStr(topic["description"]), mStr(topic["pure_content"]), mStr(topic["topic_content"]), mStr(topic["summary"]))
 	if text == "" && topic["content"] != nil {
 		_, ct, _, _ := mContent(topic["content"])
 		text = ct
 	}
 	cover := mHTTPURL(mCoverURL(topic["topic_cover"]), mStr(topic["topic_cover"]), mStr(topic["cover"]))
+	schema := mFirst(mStr(topic["topic_schema"]), mStr(topic["schema"]), mStr(topic["url"]))
+	postCount := mFirstInt64(mFirstAny(topic["post_count"], topic["postCount"], topic["topic_post_count"]), communityPostCountFromSuffix(topic["user_suffix_text"]))
 	card := CommunityCard{
 		Type:         "topic",
 		ID:           id,
 		Title:        title,
 		Text:         text,
-		AuthorName:   mStr(topic["author_name"]),
+		AuthorName:   mFirst(mStr(topic["author_name"]), mStr(topic["authorName"])),
 		Cover:        cover,
 		ReplyCount:   mInt(mFirstAny(topic["comment_count"], topic["post_count"])),
-		DiggCount:    mInt(topic["digg_count"]),
-		CollectCount: mInt(topic["favorite_count"]),
+		DiggCount:    mInt(mFirstAny(topic["digg_count"], topic["diggCount"])),
+		CollectCount: mInt(mFirstAny(topic["favorite_count"], topic["favoriteCount"])),
+		PostCount:    postCount,
+		DiscussCount: mInt(mFirstAny(topic["comment_count"], topic["discuss_count"], topic["discussCount"])),
 		Time:         mSeconds(mFirstAny(topic["create_time"], topic["createTime"])),
-		Tags:         communityTagList(topic["tags"], topic["topic_tags"]),
+		Tags:         communityTagList(topic["tags"], topic["topic_tags"], topic["tag_topic_tag"], topic["server_topic_tags"], topic["highlight_tags"]),
 		Books:        parseCommunityBooks(mFirstAny(topic["book_rank_list"], topic["book_list"], topic["book_card"])),
+		Schema:       schema,
+		URL:          schema,
 	}
 	if fm := mMap(topic["forum"]); fm != nil {
 		if f := communityParseForum(fm); f != nil {
@@ -1934,7 +1996,7 @@ func normalizeCommunitySearch(data map[string]any, query string, offset int64) C
 	return out
 }
 
-// CommunitySearch 搜索社区圈子/话题/帖子；上游失败时稳定降级为空列表 + message。
+// CommunitySearch 搜索社区话题/帖子；真实链路无结果时回落旧圈子搜索并注明。
 func (s *Service) CommunitySearch(query string, offset int64, limit int) CommunitySearchResult {
 	query = strings.TrimSpace(query)
 	out := CommunitySearchResult{Query: query, Items: []CommunityCard{}, HasMore: false, NextOffset: 0}
@@ -1951,16 +2013,28 @@ func (s *Service) CommunitySearch(query string, offset int64, limit int) Communi
 	if limit > 50 {
 		limit = 50
 	}
-	data, err := s.api.CommunitySearch(account.GetCookieHeader(), appapi.CommunitySearchReq{
-		Query:  query,
-		Offset: offset,
-		Limit:  limit,
-	})
-	if err != nil || data == nil {
-		out.Message = "社区搜索暂不可用"
-		return out
+	cookie := account.GetCookieHeader()
+	// 真实社区话题搜索：POST /reading/ugc/search/v:version/ relative_type=6 source_type=15。
+	if data, err := s.api.CommunitySearch(cookie, appapi.CommunitySearchReq{
+		Query: query, Offset: offset, Limit: limit, RelativeType: 6, SourceType: 15,
+	}); err == nil && data != nil {
+		res := normalizeCommunitySearch(data, query, offset)
+		if len(res.Items) > 0 {
+			return res
+		}
 	}
-	return normalizeCommunitySearch(data, query, offset)
+	// 兜底：旧圈子搜索（不传 relative_type）。
+	if data, err := s.api.CommunitySearch(cookie, appapi.CommunitySearchReq{
+		Query: query, Offset: offset, Limit: limit,
+	}); err == nil && data != nil {
+		res := normalizeCommunitySearch(data, query, offset)
+		if len(res.Items) > 0 {
+			res.Message = "已回退为圈子搜索结果"
+			return res
+		}
+	}
+	out.Message = "社区搜索暂不可用"
+	return out
 }
 
 // 保证 encoding/json 在仅解析 map 的场景也被引用（UseNumber 兼容）
