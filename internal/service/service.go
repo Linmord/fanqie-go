@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -71,6 +73,7 @@ type Service struct {
 	dramaWarmHook       func(videoID, quality string, src webapi.DramaSource)
 	dramaSourceFetch    func(videoID, quality string, hevcNative bool) (webapi.DramaSource, error)
 	dramaDownloadOnce   func(dir string, src dramavid.Source, run uint64, logf func(string, ...any), progress func(percent int, loaded, total int64)) (string, error)
+	dramaTranscodeOnce  func(dir, encPath string, src dramavid.Source, logf func(string, ...any), progress func(percent int, bytes, total int64)) (string, error)
 	dramaEnrichMu       sync.Mutex
 	dramaEnrichTried    map[string]bool
 	dramaEnrichPending  int
@@ -2454,9 +2457,7 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attempts = attempt
 		if !s.dramaRunActive(key, runID) {
-			if encPath != "" {
-				_ = os.Remove(encPath)
-			}
+			cleanupDramaTempFile(encPath)
 			return
 		}
 		if attempt > 1 {
@@ -2465,6 +2466,7 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 			// 重试等待期间保持 downloading 非最终状态，不提前 markDramaDownloadError。
 			s.updateDramaDownload(key, runID, "downloading", "downloading", 1, 0, 0)
 			if !s.sleepDramaRetry(key, runID, delay) {
+				cleanupDramaTempFile(encPath)
 				return
 			}
 			// 每次重试都重新取址，避免复用已经过期/被限流的直链。
@@ -2506,9 +2508,7 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 			break
 		}
 		lastErr = err
-		if encPath != "" {
-			_ = os.Remove(encPath)
-		}
+		cleanupDramaTempFile(encPath)
 		if !isTransientDramaFailure(err) {
 			break
 		}
@@ -2518,9 +2518,7 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 		return
 	}
 	if !s.dramaRunActive(key, runID) {
-		if encPath != "" {
-			_ = os.Remove(encPath)
-		}
+		cleanupDramaTempFile(encPath)
 		return
 	}
 	var size int64
@@ -2529,9 +2527,7 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 	}
 	if size <= 0 {
 		s.markDramaDownloadError(key, runID, errors.New("下载完成但片源文件为空"))
-		if encPath != "" {
-			_ = os.Remove(encPath)
-		}
+		cleanupDramaTempFile(encPath)
 		return
 	}
 	s.updateDramaDownload(key, runID, "waiting_transcode", "waiting_transcode", 55, size, size)
@@ -2547,9 +2543,7 @@ func (s *Service) prepareDramaDownload(key string, runID uint64) {
 		s.dramaDownloads[key] = cur
 	} else {
 		s.dramaDownloadMu.Unlock()
-		if encPath != "" {
-			_ = os.Remove(encPath)
-		}
+		cleanupDramaTempFile(encPath)
 		return
 	}
 	s.dramaDownloadMu.Unlock()
@@ -2608,7 +2602,7 @@ func (s *Service) transcodeDramaDownload(key string, runID uint64) {
 		Quality:        quality,
 		DeclaredHeight: src.Height,
 	}
-	out, err := dramavid.TranscodeEncrypted(
+	out, err := s.transcodeDramaOnce(
 		dramaCacheDir(),
 		encPath,
 		srcStruct,
@@ -2624,6 +2618,7 @@ func (s *Service) transcodeDramaDownload(key string, runID uint64) {
 		s.dramaDownloadMu.Lock()
 		if cur, ok := s.dramaDownloads[key]; ok && (cur.cancel || cur.runID != runID) {
 			s.dramaDownloadMu.Unlock()
+			cleanupDramaTempFile(out)
 			return
 		}
 		s.dramaDownloadMu.Unlock()
@@ -2635,29 +2630,34 @@ func (s *Service) transcodeDramaDownload(key string, runID uint64) {
 		size = info.Size()
 	}
 	s.dramaDownloadMu.Lock()
-	if cur, ok := s.dramaDownloads[key]; ok && cur.runID == runID && !cur.cancel {
-		cur.state = "done"
-		cur.stage = "done"
-		cur.percent = 100
-		cur.bytes = size
-		cur.totalBytes = size
-		if size > cur.downloadedBytes {
-			cur.downloadedBytes = size
-		}
-		cur.speedBps = 0
-		cur.percentRate = 0
-		cur.etaSec = 0
-		cur.err = ""
-		cur.endedAt = time.Now().UnixMilli()
-		cur.updatedAt = cur.endedAt
-		s.dramaDownloads[key] = cur
+	cur, ok := s.dramaDownloads[key]
+	if !ok || cur.runID != runID || cur.cancel {
+		s.dramaDownloadMu.Unlock()
+		// 转码期间被取消/替换：不能把刚生成的成品留在磁盘上复活。
+		cleanupDramaTempFile(out)
+		return
 	}
+	cur.state = "done"
+	cur.stage = "done"
+	cur.percent = 100
+	cur.bytes = size
+	cur.totalBytes = size
+	if size > cur.downloadedBytes {
+		cur.downloadedBytes = size
+	}
+	cur.speedBps = 0
+	cur.percentRate = 0
+	cur.etaSec = 0
+	cur.err = ""
+	cur.endedAt = time.Now().UnixMilli()
+	cur.updatedAt = cur.endedAt
+	s.dramaDownloads[key] = cur
 	s.dramaDownloadMu.Unlock()
 }
 
 func (s *Service) cleanupDramaEncrypted(st dramaDownloadState) {
 	if st.encPath != "" {
-		_ = os.Remove(st.encPath)
+		cleanupDramaTempFile(st.encPath)
 		return
 	}
 	quality := st.actualQuality
@@ -2670,8 +2670,24 @@ func (s *Service) cleanupDramaEncrypted(st dramaDownloadState) {
 		SeriesID: offline.DramaSeriesID(st.videoID),
 	})
 	if enc != "" {
-		_ = os.Remove(enc)
+		cleanupDramaTempFile(enc)
 	}
+}
+
+// cleanupDramaTempFile 删除下载/转码产生的临时或已取消成品，并在父目录为空时顺手清掉
+// 该剧/分集子目录（绝不删除 drama 根目录或 _items 本身）。
+func cleanupDramaTempFile(path string) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return
+	}
+	_ = os.Remove(path)
+	dir := filepath.Dir(path)
+	cleanDir := filepath.Clean(dir)
+	if cleanDir == filepath.Clean(dramaCacheDir()) || filepath.Base(cleanDir) == "_items" {
+		return
+	}
+	_ = os.Remove(cleanDir)
 }
 
 func (s *Service) updateDramaDownload(key string, runID uint64, state, stage string, percent int, loaded, total int64) {
@@ -2812,6 +2828,13 @@ func (s *Service) DramaDownloadStatus(videoID string, quality ...string) (any, e
 	return s.dramaDownloadSnapshot(videoID, q), nil
 }
 
+func (s *Service) transcodeDramaOnce(dir, encPath string, src dramavid.Source, logf func(string, ...any), progress func(percent int, bytes, total int64)) (string, error) {
+	if s.dramaTranscodeOnce != nil {
+		return s.dramaTranscodeOnce(dir, encPath, src, logf, progress)
+	}
+	return dramavid.TranscodeEncrypted(dir, encPath, src, logf, progress)
+}
+
 func (s *Service) DramaDownloadStatuses(videoIDs []string, quality string) any {
 	out := make([]any, 0, len(videoIDs))
 	seen := make(map[string]bool, len(videoIDs))
@@ -2824,6 +2847,121 @@ func (s *Service) DramaDownloadStatuses(videoIDs []string, quality string) any {
 		out = append(out, s.dramaDownloadSnapshot(id, quality))
 	}
 	return map[string]any{"items": out}
+}
+
+// dramaFolderOpener 是打开文件夹的注入点：单测替换为 fake，避免在开发/测试机弹出 Explorer。
+var dramaFolderOpener = defaultDramaFolderOpener
+
+// dramaOpenFolderCommand 构造打开目录的命令与参数数组（不经 shell 拼接）。
+func dramaOpenFolderCommand(goos, dir string) (string, []string) {
+	switch goos {
+	case "windows":
+		return "explorer", []string{dir}
+	case "darwin":
+		return "open", []string{dir}
+	default:
+		return "xdg-open", []string{dir}
+	}
+}
+
+func defaultDramaFolderOpener(dir string) error {
+	name, args := dramaOpenFolderCommand(runtime.GOOS, dir)
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+// DramaOpenFolder 打开某部短剧的本机缓存目录（不存在则先创建）。
+func (s *Service) DramaOpenFolder(seriesID string) (any, error) {
+	dir, err := offline.DramaSeriesDir(seriesID)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建短剧文件夹失败: %w", err)
+	}
+	if err := dramaFolderOpener(dir); err != nil {
+		return nil, fmt.Errorf("打开文件夹失败: %w", err)
+	}
+	return map[string]any{"ok": true, "dir": dir}, nil
+}
+
+// cancelDramaDownloadsForVideoIDs 取消指定分集的所有清晰度在途下载（含排队/转码），
+// 阻止 worker 在取消后继续重试或把文件写回来。
+func (s *Service) cancelDramaDownloadsForVideoIDs(videoIDs []string) int {
+	if len(videoIDs) == 0 {
+		return 0
+	}
+	set := make(map[string]bool, len(videoIDs))
+	for _, raw := range videoIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			set[id] = true
+		}
+	}
+	if len(set) == 0 {
+		return 0
+	}
+	now := time.Now().UnixMilli()
+	canceled := 0
+	s.dramaDownloadMu.Lock()
+	for key, st := range s.dramaDownloads {
+		if !set[strings.TrimSpace(st.videoID)] {
+			continue
+		}
+		if st.cancel {
+			continue
+		}
+		st.cancel = true
+		if st.state != "done" {
+			st.state = "canceled"
+			st.stage = "canceled"
+			st.speedBps = 0
+			st.etaSec = 0
+			st.endedAt = now
+			st.updatedAt = now
+		}
+		s.dramaDownloads[key] = st
+		canceled++
+	}
+	s.dramaDownloadMu.Unlock()
+	return canceled
+}
+
+// DramaDeleteFiles 删除某部短剧的本机文件：先取消全部在途下载/转码，再清理系列目录、
+// 平铺画质变体与临时文件、清晰度元数据及 manifest 映射。
+func (s *Service) DramaDeleteFiles(seriesID string, videoIDs []string) (any, error) {
+	seriesID = strings.TrimSpace(seriesID)
+	if !offline.ValidDramaID(seriesID) {
+		return nil, errors.New("seriesId 不合法")
+	}
+	extra := make([]string, 0, len(videoIDs))
+	for _, raw := range videoIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if !offline.ValidDramaID(id) {
+			return nil, errors.New("videoId 不合法")
+		}
+		extra = append(extra, id)
+	}
+	targets := offline.DramaDeleteVideoIDs(seriesID, extra)
+	s.cancelDramaDownloadsForVideoIDs(targets)
+	res, err := offline.DeleteDramaSeriesFiles(seriesID, extra)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":           res.FailedCount == 0,
+		"removedFiles": res.RemovedFiles,
+		"freedBytes":   res.FreedBytes,
+		"failedCount":  res.FailedCount,
+	}, nil
 }
 
 // Recommend 首页推荐。

@@ -411,3 +411,118 @@ func TestRemoveDramaSeriesDeletesFilesAndManifest(t *testing.T) {
 		t.Fatalf("manifest 误删其他分集：%#v", manifest)
 	}
 }
+
+func TestValidDramaIDRejectsTraversalAndSeparators(t *testing.T) {
+	for _, bad := range []string{"", " ", ".", "..", "../foo", "a/b", `a\b`, "a.b", "series id", "a:b", "a?b"} {
+		if ValidDramaID(bad) {
+			t.Fatalf("ValidDramaID(%q) 应为 false", bad)
+		}
+	}
+	for _, good := range []string{"123", "series-1", "series_2", "AbC-9_x"} {
+		if !ValidDramaID(good) {
+			t.Fatalf("ValidDramaID(%q) 应为 true", good)
+		}
+	}
+	if _, err := DeleteDramaSeriesFiles("../escape", nil); err == nil {
+		t.Fatal("删除接口必须拒绝路径穿越 seriesId")
+	}
+	if _, err := DramaSeriesDir("../escape"); err == nil {
+		t.Fatal("目录解析必须拒绝路径穿越 seriesId")
+	}
+}
+
+func TestDeleteDramaSeriesFilesCleansVariantsTempAndManifest(t *testing.T) {
+	resetOffline(t)
+	const seriesID = "series-del"
+	if err := RecordDramaEpisode("vid-1", DramaMeta{
+		SeriesID: seriesID, Title: "要删除的短剧", EpisodeCount: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordDramaEpisode("vid-keep", DramaMeta{
+		SeriesID: "series-keep", Title: "要保留的短剧", EpisodeCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	keepFiles := []string{
+		"series-keep/vid-keep.mp4",
+		"vid-keep_1080p.mp4",
+		"_items/vid-keep/vid-keep.mp4",
+	}
+	for _, rel := range keepFiles {
+		writeDramaTestFile(t, rel, 40)
+	}
+	// 前缀陷阱：vid=vid-2 不得误删 vid-20 / vid-2x 等文件与目录。
+	trapFiles := []string{
+		"vid-20.mp4",
+		"vid-21_1080p.mp4",
+		"vid-2x.mp4",
+		"_items/vid-20/vid-20.mp4",
+		"_qualities/vid-20.json",
+	}
+	for _, rel := range trapFiles {
+		writeDramaTestFile(t, rel, 30)
+	}
+
+	targetFiles := []string{
+		"series-del/vid-1.mp4",
+		"series-del/vid-1_1080p.mp4",
+		"series-del/vid-1_1080p.h264.mp4",
+		"series-del/vid-1.h264.mp4",
+		"series-del/vid-1.part.mp4",
+		"series-del/vid-1.12.enc.part",
+		"vid-2_1080p.mp4",
+		"vid-2.h264.mp4",
+		"vid-2.part.mp4",
+		"vid-2.7.enc.part",
+		"_items/vid-2/vid-2.mp4",
+		"_items/vid-2_720p/vid-2_720p.mp4",
+		"_qualities/vid-2.json",
+	}
+	for _, rel := range targetFiles {
+		writeDramaTestFile(t, rel, 10)
+	}
+
+	res, err := DeleteDramaSeriesFiles(seriesID, []string{"vid-2"})
+	if err != nil {
+		t.Fatalf("删除短剧文件失败：%v", err)
+	}
+	if res.FailedCount != 0 {
+		t.Fatalf("不应有删除失败：%+v", res)
+	}
+	if res.RemovedFiles != len(targetFiles) {
+		t.Fatalf("removedFiles = %d，想要 %d（%+v）", res.RemovedFiles, len(targetFiles), res)
+	}
+	if res.FreedBytes != int64(len(targetFiles)*10) {
+		t.Fatalf("freedBytes = %d，想要 %d", res.FreedBytes, len(targetFiles)*10)
+	}
+	for _, rel := range targetFiles {
+		if _, err := os.Stat(filepath.Join(dramaDir(), rel)); !os.IsNotExist(err) {
+			t.Fatalf("目标文件应被删除：%s (err=%v)", rel, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dramaDir(), seriesID)); !os.IsNotExist(err) {
+		t.Fatalf("系列子目录应被整体删除：%v", err)
+	}
+	for _, rel := range append(append([]string{}, keepFiles...), trapFiles...) {
+		if _, err := os.Stat(filepath.Join(dramaDir(), rel)); err != nil {
+			t.Fatalf("不应误删文件 %s：%v", rel, err)
+		}
+	}
+
+	text, err := os.ReadFile(dramaManifestPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]DramaMeta
+	if err := json.Unmarshal(text, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manifest["vid-1"]; ok {
+		t.Fatalf("manifest 仍留着已删除短剧的分集：%#v", manifest)
+	}
+	if _, ok := manifest["vid-keep"]; !ok {
+		t.Fatalf("manifest 误删其他短剧的分集：%#v", manifest)
+	}
+}

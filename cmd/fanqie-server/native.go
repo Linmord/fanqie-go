@@ -462,6 +462,12 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["dramaDownloadCancel"] = func(p map[string]any) (any, error) {
 		return svc.CancelDramaDownload(pickS(p, "videoId", "video_id"), pickS(p, "quality"))
 	}
+	m["dramaOpenFolder"] = func(p map[string]any) (any, error) {
+		return svc.DramaOpenFolder(pickS(p, "seriesId", "series_id"))
+	}
+	m["dramaDeleteFiles"] = func(p map[string]any) (any, error) {
+		return svc.DramaDeleteFiles(pickS(p, "seriesId", "series_id"), pickStrings(p, "videoIds", "video_ids"))
+	}
 	m["ranking"] = func(p map[string]any) (any, error) {
 		rankID := pickS(p, "rankId", "rank_id")
 		if rankID == "" {
