@@ -1007,12 +1007,28 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		if topicID == "" {
 			return nil, errors.New("topicId 不能为空")
 		}
-		return svc.CommunityTopicFeed(
+		return svc.CommunityTopicFeedWithHints(
 			topicID,
 			pickS(p, "tagId", "tag_id"),
 			int64(pickN(p, "offset")),
 			pickN(p, "count"),
 			pickS(p, "sessionId", "session_id"),
+			pickS(p, "kind"),
+			pickS(p, "tagName", "tag_name"),
+			int64(pickN(p, "topicType", "topic_type")),
+		)
+	}
+	m["communityCommentDetail"] = func(p map[string]any) (any, error) {
+		commentID := pickS(p, "commentId", "comment_id")
+		if commentID == "" {
+			return nil, errors.New("commentId 不能为空")
+		}
+		return svc.CommunityCommentDetail(
+			commentID,
+			pickS(p, "groupId", "group_id", "topicId", "topic_id"),
+			pickS(p, "bookId", "book_id"),
+			pickS(p, "serviceId", "service_id"),
+			pickS(p, "sourceType", "source_type"),
 		)
 	}
 	m["communityHotSearch"] = func(map[string]any) (any, error) {

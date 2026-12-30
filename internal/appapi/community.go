@@ -422,6 +422,125 @@ func (a *AppApi) CommunityTopicComments(cookie string, req CommunityTopicComment
 	return plazaPayloadData(payload), nil
 }
 
+// CommunityReplyTopicReq 是单条评论详情（评论 + 回复列表）请求参数。
+type CommunityReplyTopicReq struct {
+	CommentID   string
+	GroupID     string
+	BookID      string
+	ServiceID   string
+	ForumID     string
+	ForumBookID string
+	Source      string
+	SourceType  string
+	Offset      int64
+	Count       int
+}
+
+// CommunityReplyTopic 拉取单条评论详情与回复（/reading/ugc/reply/topic/v:version/）。
+// 对应 App 话题评论详情页（TopicCommentReplyListView）使用的 GetCommentReplyRequest。
+func (a *AppApi) CommunityReplyTopic(cookie string, req CommunityReplyTopicReq) (map[string]any, error) {
+	commentID := strings.TrimSpace(req.CommentID)
+	if commentID == "" {
+		return nil, fmt.Errorf("缺少评论 ID")
+	}
+	serviceID := strings.TrimSpace(req.ServiceID)
+	if serviceID == "" {
+		serviceID = "6"
+	}
+	sourceType := strings.TrimSpace(req.SourceType)
+	if sourceType == "" {
+		sourceType = "20"
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 20
+	}
+	if count > 50 {
+		count = 50
+	}
+	offset := req.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	extra := [][2]string{
+		{"comment_id", commentID},
+		{"group_id", strings.TrimSpace(req.GroupID)},
+		{"book_id", strings.TrimSpace(req.BookID)},
+		{"service_id", serviceID},
+		{"offset", strconv.FormatInt(offset, 10)},
+		{"count", strconv.Itoa(count)},
+		{"source_type", sourceType},
+	}
+	if v := strings.TrimSpace(req.Source); v != "" {
+		extra = append(extra, [2]string{"source", v})
+	}
+	if v := strings.TrimSpace(req.ForumID); v != "" {
+		extra = append(extra, [2]string{"forum_id", v})
+	}
+	if v := strings.TrimSpace(req.ForumBookID); v != "" {
+		extra = append(extra, [2]string{"forum_book_id", v})
+	}
+	payload, _, err := a.communityGetVersioned("/reading/ugc/reply/topic/v:version/", extra, cookie, communityTopicDataOK("comment,reply_list"))
+	if err != nil {
+		return nil, err
+	}
+	return plazaPayloadData(payload), nil
+}
+
+// CommunityTopicTagListReq 是 TagTopic（topic_type=16，年度书单/话题标签）帖子流请求参数。
+// 上游接口为 POST /reading/ugc/topic_tag/list/v:version/，响应 data 为 TopicMixedData。
+type CommunityTopicTagListReq struct {
+	TopicID     string
+	TagTopicTag string
+	Sort        string
+	Offset      int64
+	Count       int
+	SessionID   string
+}
+
+// CommunityTopicTagList 拉取 TagTopic 话题的混合帖子流（POST /reading/ugc/topic_tag/list/v:version/）。
+func (a *AppApi) CommunityTopicTagList(cookie string, req CommunityTopicTagListReq) (map[string]any, error) {
+	topicID := strings.TrimSpace(req.TopicID)
+	if topicID == "" {
+		return nil, fmt.Errorf("缺少话题 ID")
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 20
+	}
+	if count > 50 {
+		count = 50
+	}
+	offset := req.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	sortOrder := strings.TrimSpace(req.Sort)
+	if sortOrder == "" {
+		sortOrder = "smart_hot"
+	}
+	body := map[string]any{
+		"topic_id":    topicID,
+		"offset":      map[string]int{"offset": int(offset)},
+		"count":       count,
+		"sort":        sortOrder,
+		"session_id":  strings.TrimSpace(req.SessionID),
+		"source_type": 20,
+	}
+	if tag := strings.TrimSpace(req.TagTopicTag); tag != "" {
+		body["tag_topic_tag"] = tag
+	}
+	reqBody, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("构造话题列表请求失败: %w", err)
+	}
+	payload, _, err := a.communityPostVersioned("/reading/ugc/topic_tag/list/v:version/", reqBody, cookie)
+	if err != nil {
+		return nil, err
+	}
+	return plazaPayloadData(payload), nil
+}
+
 // CommunityHotSearch 尝试探测社区热搜榜候选接口（唯一未确认接口）。
 func (a *AppApi) CommunityHotSearch(cookie string) (map[string]any, error) {
 	// 社区热搜榜真实来源：search/rank_list show_type=164（对应 642 热议话题 cell_url 中的 Lynx 模板）。
