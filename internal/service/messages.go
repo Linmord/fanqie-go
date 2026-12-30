@@ -229,6 +229,28 @@ func mHTTPURL(vals ...string) string {
 	return ""
 }
 
+// mIsPlaceholderCoverURL 判断是否为上游统一的默认占位封面（橙色 # 图），
+// 这类 URL 不代表帖子/话题真实封面，应让前端回退到文字封面或真实图片。
+func mIsPlaceholderCoverURL(u string) bool {
+	l := strings.ToLower(strings.TrimSpace(u))
+	if l == "" {
+		return true
+	}
+	return strings.Contains(l, "img_unlimited_topic_v1") ||
+		strings.Contains(l, "img_unlimited_topic")
+}
+
+// mRealCoverURL 返回第一个非占位、合法的 http(s) 封面地址。
+func mRealCoverURL(vals ...string) string {
+	for _, v := range vals {
+		u := mHTTPURL(v)
+		if u != "" && !mIsPlaceholderCoverURL(u) {
+			return u
+		}
+	}
+	return ""
+}
+
 func mSeconds(v any) int64 {
 	n := mInt(v)
 	if n <= 0 {
@@ -318,13 +340,17 @@ func mContent(v any) (title, text, cover string, images []string) {
 	if text == "" && title == "" {
 		title = mStr(cm["title"])
 	}
-	cover = mHTTPURL(
+	cover = mRealCoverURL(
 		mStr(cm["img"]), mStr(cm["image"]), mStr(cm["cover"]), mStr(cm["cover_url"]),
 		mStr(cm["icon"]), mStr(cm["icon_url"]), mStr(cm["image_url"]),
 	)
 	for _, k := range []string{"images", "image_list", "pic_list", "picture_data", "image_data_list", "image_data"} {
 		if arr := cm[k]; arr != nil {
-			images = append(images, mStringList(arr)...)
+			for _, u := range mStringList(arr) {
+				if !mIsPlaceholderCoverURL(u) {
+					images = append(images, u)
+				}
+			}
 		}
 	}
 	// 嵌套 materials
@@ -342,7 +368,7 @@ func mContent(v any) (title, text, cover string, images []string) {
 			if tx := mStr(dm["text"]); tx != "" {
 				parts = append(parts, tx)
 			}
-			if u := mHTTPURL(mStr(dm["web_url"]), mStr(dm["expand_web_url"]), mStr(dm["dynamic_url"]), mStr(dm["web_uri"]), mStr(dm["url"])); u != "" {
+			if u := mHTTPURL(mStr(dm["web_url"]), mStr(dm["expand_web_url"]), mStr(dm["dynamic_url"]), mStr(dm["web_uri"]), mStr(dm["url"])); u != "" && !mIsPlaceholderCoverURL(u) {
 				images = appendUnique(images, u)
 			}
 		}
@@ -351,7 +377,12 @@ func mContent(v any) (title, text, cover string, images []string) {
 		}
 	}
 	if cover == "" && len(images) > 0 {
-		cover = images[0]
+		for _, u := range images {
+			if real := mRealCoverURL(u); real != "" {
+				cover = real
+				break
+			}
+		}
 	}
 	return
 }

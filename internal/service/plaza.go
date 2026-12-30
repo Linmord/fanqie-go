@@ -212,9 +212,10 @@ func normalizeBookGroup(g map[string]any) FeedItem {
 	title := mFirst(mStr(g["title"]), mStr(g["name"]))
 	text := mFirst(mStr(g["desc"]), mStr(g["description"]), mStr(g["pure_content"]), mStr(g["content"]))
 	authorName, authorAvatar := mUserInfo(g, "user_info", "author", "creator")
-	cover := mHTTPURL(
-		mStr(g["cover"]), mStr(g["cover_url"]), mStr(g["icon_url"]), mStr(g["icon"]),
-		mCoverURL(g["icon"]), parsedCoverFrom(g["content"]),
+	cover := mRealCoverURL(
+		mStr(g["cover"]), mStr(g["cover_url"]), mStr(g["rectangle_cover_url"]),
+		parsedCoverFrom(g["content"]), mStr(g["icon_url"]), mStr(g["icon"]),
+		mCoverURL(g["icon"]),
 	)
 	books := mExtractBooks(g["book_list"], g["books"])
 	return FeedItem{
