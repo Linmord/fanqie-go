@@ -278,6 +278,61 @@ func dramaCommentDeleteBody(commentID string, serviceID int) map[string]any {
 	}
 }
 
+// dramaCommentDiggBody 组装短剧评论/回复点赞（取消点赞）请求体。
+// 依据 APK 1.5.49 反编译（io2.a -> jk2.m0 -> CommentApiService.doActionRxJava）：
+// 走新版 /novel/commentapi/comment/do_action/v1/，action_type 8=Agree / 9=CancelAgree，
+// object_type 2=Comment，object_id 为评论 id，comment_type 为评论的 service_id（2/3/4），
+// business_param.shark_param 带 comment_type=playlet_comment。
+// 注意：该参数组合尚未经真机抓包确认，真机联调时若接口报参数错误需以此为准核对。
+func dramaCommentDiggBody(commentID string, serviceID int, like bool) map[string]any {
+	actionType := 9 // UgcActionType.CancelAgree
+	if like {
+		actionType = 8 // UgcActionType.Agree
+	}
+	return map[string]any{
+		"action_type":  actionType,
+		"object_id":    commentID,
+		"object_type":  2, // UgcActionObjectType.Comment
+		"comment_type": serviceID,
+		"business_param": map[string]any{
+			"shark_param": dramaSharkParam(),
+		},
+	}
+}
+
+// DramaCommentDigg 给短剧评论/回复点赞或取消点赞。
+// 上游对重复点赞返回 CommentApiERR.RepeatDiggError(103010)，官方客户端按成功处理，
+// 这里同样吞掉重复点赞错误，保证界面与幂等结果一致。
+func (a *AppApi) DramaCommentDigg(commentID string, serviceID int, like bool, cookie string) error {
+	id := strings.TrimSpace(commentID)
+	if id == "" {
+		return errors.New("评论 ID 不能为空")
+	}
+	if serviceID < 2 || serviceID > 4 {
+		return errors.New("评论类型不正确")
+	}
+	body := dramaCommentDiggBody(id, serviceID, like)
+	_, err := a.commentCall("/comment/do_action/v1/", marshalBody(body), true, COMMENT_BASE, cookie)
+	if err != nil && like && isCommentDuplicateDiggError(err) {
+		return nil
+	}
+	return err
+}
+
+// isCommentDuplicateDiggError 识别「已经点过赞」：APP 评论接口的 RepeatDiggError(103010)
+// 以及可能返回的重复点赞文案。
+func isCommentDuplicateDiggError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *commentAPIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == 103010
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "重复点赞") || strings.Contains(msg, "已经点过赞")
+}
+
 // DramaDanmakuAdd 发一条弹幕。offsetMS 是相对本集开头的毫秒数。
 func (a *AppApi) DramaDanmakuAdd(videoID, seriesID, text string, offsetMS int64, cookie string) (any, error) {
 	if strings.TrimSpace(videoID) == "" {
