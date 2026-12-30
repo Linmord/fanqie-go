@@ -7,6 +7,7 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -79,8 +80,12 @@ type pipManager struct {
 	hwnd     uintptr
 	visible  bool
 	lastSeen string
+	aspect   float64
 	done     chan struct{}
 }
+
+// pipResizeGen 用于取消上一次尚未退出轮询的缩放循环（极快重复按下时避免两个循环抢窗口）。
+var pipResizeGen atomic.Uint64
 
 var pipMgr = &pipManager{}
 
@@ -93,7 +98,7 @@ const pipBridgeJS = `
     window.external = { invoke: function (s) { return window.chrome.webview.postMessage(s); } };
   }
   var RPC = window._rpc = window._rpc || { nextSeq: 1 };
-  ['goPipReport', 'goPipDrag', 'goPipResize', 'goPipCloseSelf'].forEach(function (name) {
+  ['goPipReport', 'goPipDrag', 'goPipResize', 'goPipResizeFrom', 'goPipCloseSelf'].forEach(function (name) {
     if (typeof window[name] === 'function') return;
     window[name] = function () {
       var seq = RPC.nextSeq++;
@@ -169,6 +174,12 @@ func (m *pipManager) open(url string, width, height int) bool {
 	}
 	m.visible = true
 	m.lastSeen = ""
+	m.aspect = 0
+	if width > 0 && height > 0 {
+		if ratio := float64(width) / float64(height); validPipAspect(ratio) {
+			m.aspect = ratio
+		}
+	}
 	done := make(chan struct{})
 	m.done = done
 	m.mu.Unlock()
@@ -211,7 +222,15 @@ func (m *pipManager) run(url string, width, height int, done chan struct{}) {
 		return "ok"
 	})
 	_ = pip.Bind("goPipResize", func() string {
-		pipBeginResize(hwnd)
+		go pipBeginResizeFrom(hwnd, "se", 0)
+		return "ok"
+	})
+	_ = pip.Bind("goPipResizeFrom", func(edge string, ratio ...float64) string {
+		r := 0.0
+		if len(ratio) > 0 {
+			r = ratio[0]
+		}
+		go pipBeginResizeFrom(hwnd, edge, r)
 		return "ok"
 	})
 	_ = pip.Bind("goPipCloseSelf", func() string {
@@ -248,6 +267,7 @@ func (m *pipManager) run(url string, width, height int, done chan struct{}) {
 	}
 	state := m.lastSeen
 	m.visible = false
+	m.aspect = 0
 	m.mu.Unlock()
 
 	pipHookMu.Lock()
@@ -488,7 +508,48 @@ func pipBeginMove(hwnd uintptr) {
 	}
 }
 
-func pipBeginResize(hwnd uintptr) {
+func (m *pipManager) aspectRatio() float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.aspect
+}
+
+func (m *pipManager) setAspectRatio(ratio float64) {
+	if !validPipAspect(ratio) {
+		return
+	}
+	m.mu.Lock()
+	m.aspect = ratio
+	m.mu.Unlock()
+}
+
+func pipWorkAreaRect(hwnd uintptr) pipResizeRect {
+	if mon, _, _ := procMonitorFrom.Call(hwnd, uintptr(fqMonitorDefault)); mon != 0 {
+		mi := fqMonitorInfo{size: uint32(unsafe.Sizeof(fqMonitorInfo{}))}
+		if ok, _, _ := procMonitorInfo.Call(mon, uintptr(unsafe.Pointer(&mi))); ok != 0 && mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
+			return pipResizeRect{left: mi.rcWork.left, top: mi.rcWork.top, right: mi.rcWork.right, bottom: mi.rcWork.bottom}
+		}
+	}
+	cx, _, _ := pipGetSystemMetrics.Call(0)
+	cy, _, _ := pipGetSystemMetrics.Call(1)
+	w, h := int32(cx), int32(cy)
+	if w <= 0 {
+		w = 1920
+	}
+	if h <= 0 {
+		h = 1080
+	}
+	return pipResizeRect{left: 0, top: 0, right: w, bottom: h}
+}
+
+// pipBeginResizeFrom 在独立 goroutine 里轮询鼠标位移并 SetWindowPos，避免阻塞 WebView 消息循环。
+// 任意角/边都固定对边或对角作为锚点，按 ratio 等比缩放。
+func pipBeginResizeFrom(hwnd uintptr, edgeName string, ratio float64) {
+	edge, ok := parsePipResizeEdge(edgeName)
+	if !ok || hwnd == 0 {
+		return
+	}
+	gen := pipResizeGen.Add(1)
 	var start, cur pipPoint
 	if ok, _, _ := pipGetCursorPos.Call(uintptr(unsafe.Pointer(&start))); ok == 0 {
 		return
@@ -497,44 +558,55 @@ func pipBeginResize(hwnd uintptr) {
 	if ok, _, _ := pipGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); ok == 0 {
 		return
 	}
-	workRight, workBottom := 4096, 4096
-	if mon, _, _ := procMonitorFrom.Call(hwnd, uintptr(fqMonitorDefault)); mon != 0 {
-		mi := fqMonitorInfo{size: uint32(unsafe.Sizeof(fqMonitorInfo{}))}
-		if ok, _, _ := procMonitorInfo.Call(mon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
-			workRight, workBottom = int(mi.rcWork.right), int(mi.rcWork.bottom)
-		}
+	startRect := pipResizeRect{left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom}
+	if startRect.width() <= 0 || startRect.height() <= 0 {
+		return
 	}
-	maxW := workRight - int(rc.left) - 24
-	maxH := workBottom - int(rc.top) - 24
+	if !validPipAspect(ratio) {
+		ratio = pipMgr.aspectRatio()
+	}
+	if !validPipAspect(ratio) {
+		ratio = float64(startRect.width()) / float64(startRect.height())
+	}
+	if !validPipAspect(ratio) {
+		ratio = 16.0 / 9.0
+	}
+	pipMgr.setAspectRatio(ratio)
+	work := pipWorkAreaRect(hwnd)
+	last := startRect
 	for {
+		if pipResizeGen.Load() != gen {
+			return
+		}
+		if alive, _, _ := pipIsWindow.Call(hwnd); alive == 0 {
+			return
+		}
 		state, _, _ := pipGetAsyncKeyState.Call(pipVKLeftButton)
 		if state&0x8000 == 0 {
 			break
 		}
 		pipGetCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
-		w := int(rc.right-rc.left) + int(cur.x-start.x)
-		h := int(rc.bottom-rc.top) + int(cur.y-start.y)
-		if w < 280 {
-			w = 280
-		}
-		if h < 160 {
-			h = 160
-		}
-		if maxW > 280 && w > maxW {
-			w = maxW
-		}
-		if maxH > 160 && h > maxH {
-			h = maxH
-		}
-		pipSetWindowPos.Call(
-			hwnd,
-			0,
-			0,
-			0,
-			uintptr(int64(int32(w))),
-			uintptr(int64(int32(h))),
-			uintptr(pipSWPNoMove|pipSWPNoZOrder|pipSWPNoActivate),
+		next := computePipResizeRect(
+			startRect,
+			edge,
+			int(cur.x-start.x),
+			int(cur.y-start.y),
+			ratio,
+			work,
+			pipResizeMargin,
 		)
-		time.Sleep(12 * time.Millisecond)
+		if next != last {
+			pipSetWindowPos.Call(
+				hwnd,
+				0,
+				uintptr(int64(next.left)),
+				uintptr(int64(next.top)),
+				uintptr(int64(next.width())),
+				uintptr(int64(next.height())),
+				uintptr(pipSWPNoZOrder|pipSWPNoActivate),
+			)
+			last = next
+		}
+		time.Sleep(8 * time.Millisecond)
 	}
 }
