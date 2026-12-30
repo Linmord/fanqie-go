@@ -524,7 +524,8 @@ func communityCardFromPost(p map[string]any) CommunityCard {
 	authorName, authorAvatar := mUserInfo(p, "user_info", "author_info", "author")
 	cover := mRealCoverURL(
 		mCoverURL(p["cover_url"]), mCoverURL(p["cover"]), mCoverURL(p["cover_info"]),
-		mCoverURL(p["cover_vertical"]), parsedCover,
+		mCoverURL(p["cover_vertical"]), mCoverURL(p["rectangle_cover_url"]), parsedCover,
+		mCoverURL(p["post_cover"]),
 	)
 	if cover == "" && len(images) > 0 {
 		cover = images[0]
@@ -1377,6 +1378,85 @@ func parseCommunityRichContent(raw any) CommunityRichContent {
 	return out
 }
 
+const communityTopicTypeTagTopic int64 = 16
+
+type communityTopicMeta struct {
+	Title        string
+	TopicType    int64
+	CommentCount int64
+}
+
+func communityTopicTypeFromData(content, desc map[string]any) int64 {
+	topicType := mInt(content["topic_type"])
+	if topicType == 0 {
+		topicType = mInt(desc["topic_type"])
+	}
+	return topicType
+}
+
+func communityTopicMetaFromData(content, desc map[string]any) communityTopicMeta {
+	title := mFirst(
+		mStr(content["title"]), mStr(content["topic_title"]),
+		mStr(desc["title"]), mStr(desc["topic_title"]),
+	)
+	count := mInt(content["comment_count"])
+	if count == 0 {
+		count = mInt(desc["comment_count"])
+	}
+	return communityTopicMeta{
+		Title:        title,
+		TopicType:    communityTopicTypeFromData(content, desc),
+		CommentCount: count,
+	}
+}
+
+const communityTopicMetaMax = 128
+
+func (s *Service) rememberCommunityTopicMeta(topicID string, meta communityTopicMeta) {
+	topicID = strings.TrimSpace(topicID)
+	if topicID == "" || (meta.Title == "" && meta.TopicType == 0) {
+		return
+	}
+	s.topicMetaMu.Lock()
+	defer s.topicMetaMu.Unlock()
+	if s.topicMetaCache == nil {
+		s.topicMetaCache = make(map[string]communityTopicMeta)
+	}
+	if _, ok := s.topicMetaCache[topicID]; !ok && len(s.topicMetaCache) >= communityTopicMetaMax {
+		s.topicMetaCache = make(map[string]communityTopicMeta)
+	}
+	s.topicMetaCache[topicID] = meta
+}
+
+func (s *Service) lookupCommunityTopicMeta(topicID string) (communityTopicMeta, bool) {
+	s.topicMetaMu.Lock()
+	defer s.topicMetaMu.Unlock()
+	meta, ok := s.topicMetaCache[strings.TrimSpace(topicID)]
+	return meta, ok
+}
+
+func (s *Service) resolveCommunityTopicMeta(cookie, topicID string) communityTopicMeta {
+	if meta, ok := s.lookupCommunityTopicMeta(topicID); ok {
+		return meta
+	}
+	contentData, cerr := s.api.CommunityTopicContent(cookie, topicID)
+	var descData map[string]any
+	needDesc := cerr != nil || contentData == nil
+	if !needDesc {
+		if mInt(contentData["topic_type"]) == 0 || mFirst(mStr(contentData["title"]), mStr(contentData["topic_title"])) == "" {
+			needDesc = true
+		}
+	}
+	if needDesc {
+		descData, _ = s.api.CommunityTopicDesc(cookie, topicID)
+	}
+	meta := communityTopicMetaFromData(contentData, descData)
+	if meta.Title != "" || meta.TopicType != 0 {
+		s.rememberCommunityTopicMeta(topicID, meta)
+	}
+	return meta
+}
+
 func parseCommunityTopicDetail(content, desc map[string]any) (*CommunityTopicDetailTopic, string) {
 	primary := content
 	fallback := desc
@@ -1436,9 +1516,15 @@ func parseCommunityTopicDetail(content, desc map[string]any) (*CommunityTopicDet
 			contentText = ct
 		}
 	}
-	cover := mHTTPURL(
-		mCoverURL(get("topic_cover", "cover", "pic_url")),
-		mStr(get("topic_cover", "cover", "pic_url")),
+	// 详情封面与列表卡片共用真实封面规则：优先 rectangle_cover_url，过滤
+	// img_unlimited_topic* 默认占位图；没有真实封面时返回空，由前端走兜底图标。
+	cover := mRealCoverURL(
+		mCoverURL(get("rectangle_cover_url")),
+		mCoverURL(get("rectangle_cover")),
+		mCoverURL(get("topic_cover")),
+		mCoverURL(get("cover")),
+		mCoverURL(get("cover_url")),
+		mCoverURL(get("pic_url")),
 	)
 	forumID := mFirst(mStr(get("forum_id")), mStr(get("forumId")))
 	var forum *CommunityForum
@@ -1519,6 +1605,11 @@ func (s *Service) CommunityTopicDetail(topicID string) (*CommunityTopicDetailRes
 	if rank.Books == nil {
 		rank.Books = []CommunityBookCard{}
 	}
+	s.rememberCommunityTopicMeta(topicID, communityTopicMeta{
+		Title:        topic.Title,
+		TopicType:    communityTopicTypeFromData(contentData, descData),
+		CommentCount: topic.CommentCount,
+	})
 	feed, ferr := s.fetchCommunityTopicFeed(cookie, topicID, "1", 0, 20, "")
 	if ferr != nil || feed == nil {
 		feed = &CommunityTopicFeedResult{
@@ -1650,6 +1741,75 @@ func normalizeCommunityTopicCommentPage(data map[string]any, tagID string, reqOf
 	return out
 }
 
+func communityCardFromTopicTagItem(it map[string]any) (CommunityCard, bool) {
+	if it == nil {
+		return CommunityCard{}, false
+	}
+	if post := mMap(it["post_data"]); post != nil {
+		return communityCardFromPost(post), true
+	}
+	if comment := mMap(it["comment"]); comment != nil {
+		return communityCardFromNovelComment(comment), true
+	}
+	if topic := mMap(it["topic"]); topic != nil {
+		return communityCardFromTopicSearch(topic, ""), true
+	}
+	if forum := mMap(it["forum"]); forum != nil {
+		return communityCardFromForumSearch(forum, ""), true
+	}
+	return CommunityCard{}, false
+}
+
+// normalizeCommunityTopicTagPage 解析 POST /reading/ugc/topic_tag/list 的 TopicMixedData。
+// 上游结构：{data: [CompatiableData...], has_more, offset: {offset:N,...}, session_id, topic}。
+// 注意不能按封面过滤整条帖子：封面为空/占位的帖子仍照常保留。
+func normalizeCommunityTopicTagPage(data map[string]any, tagID string, reqOffset int64, inSession string) *CommunityTopicFeedResult {
+	out := &CommunityTopicFeedResult{
+		Items:       []CommunityCard{},
+		ActiveTagID: tagID,
+		Cursor:      CommunityTopicCursor{Offset: reqOffset, SessionID: inSession, NextOffset: reqOffset},
+	}
+	if data == nil {
+		return out
+	}
+	for _, it := range mSlice(data["data"]) {
+		m := mMap(it)
+		if m == nil {
+			continue
+		}
+		if card, ok := communityCardFromTopicTagItem(m); ok {
+			out.Items = append(out.Items, card)
+		}
+	}
+	out.Total = mInt(data["comment_cnt"])
+	if out.Total == 0 {
+		out.Total = mInt(data["total"])
+	}
+	respSession := mFirst(mStr(data["session_id"]), inSession)
+	if len(out.Items) == 0 {
+		out.HasMore = false
+		out.Cursor = CommunityTopicCursor{Offset: reqOffset, SessionID: respSession, NextOffset: reqOffset}
+		return out
+	}
+	next := int64(0)
+	if offMap := mMap(data["offset"]); offMap != nil {
+		next = mInt(offMap["offset"])
+		if next == 0 {
+			next = mInt(offMap["post_next_offset"])
+		}
+	}
+	if next == 0 {
+		next = reqOffset + int64(len(out.Items))
+	}
+	if mBool(data["has_more"]) && next > reqOffset {
+		out.HasMore = true
+	} else {
+		out.HasMore = false
+	}
+	out.Cursor = CommunityTopicCursor{Offset: next, SessionID: respSession, NextOffset: next}
+	return out
+}
+
 func (s *Service) fetchCommunityTopicFeed(cookie, topicID, tagID string, offset int64, count int, sessionID string) (*CommunityTopicFeedResult, error) {
 	tagID = strings.TrimSpace(tagID)
 	if tagID == "" {
@@ -1664,6 +1824,25 @@ func (s *Service) fetchCommunityTopicFeed(cookie, topicID, tagID string, offset 
 	}
 	if count > 50 {
 		count = 50
+	}
+	meta := s.resolveCommunityTopicMeta(cookie, topicID)
+	if meta.TopicType == communityTopicTypeTagTopic {
+		data, err := s.api.CommunityTopicTagList(cookie, appapi.CommunityTopicTagListReq{
+			TopicID:     topicID,
+			TagTopicTag: meta.Title,
+			Sort:        sortOrder,
+			Offset:      offset,
+			Count:       count,
+			SessionID:   strings.TrimSpace(sessionID),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("加载话题内容失败：%s", safeErrText(err))
+		}
+		out := normalizeCommunityTopicTagPage(data, tagID, offset, strings.TrimSpace(sessionID))
+		if out.Total == 0 && meta.CommentCount > 0 {
+			out.Total = meta.CommentCount
+		}
+		return out, nil
 	}
 	data, err := s.api.CommunityTopicComments(cookie, appapi.CommunityTopicCommentReq{
 		TopicID:   topicID,

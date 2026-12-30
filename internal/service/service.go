@@ -81,6 +81,8 @@ type Service struct {
 	msgCenterCache      *messageCenterCacheEntry
 	convInfoMu          sync.Mutex
 	convInfoCache       map[string]convInfoCacheEntry
+	topicMetaMu         sync.Mutex
+	topicMetaCache      map[string]communityTopicMeta
 }
 
 type audioNarrationProvider interface {

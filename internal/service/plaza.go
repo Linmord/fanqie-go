@@ -100,7 +100,7 @@ func mCoverURL(v any) string {
 	case string:
 		return strings.TrimSpace(t)
 	case map[string]any:
-		return mHTTPURL(mStr(t["url"]), mStr(t["cover"]), mStr(t["cover_url"]), mStr(t["thumb_url"]), mStr(t["image_url"]))
+		return mHTTPURL(mStr(t["url"]), mStr(t["cover"]), mStr(t["cover_url"]), mStr(t["thumb_url"]), mStr(t["image_url"]), mStr(t["expand_web_url"]), mStr(t["web_url"]))
 	}
 	return ""
 }
