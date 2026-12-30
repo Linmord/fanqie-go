@@ -506,17 +506,23 @@ func communityCardFromPost(p map[string]any) CommunityCard {
 	parsedTitle, parsedText, parsedCover, parsedImages := mContent(p["content"])
 	images := []string{}
 	for _, s := range parsedImages {
+		if mIsPlaceholderCoverURL(s) {
+			continue
+		}
 		images = appendUnique(images, s)
 	}
 	for _, k := range []string{"images", "image_data_list", "image_data", "pic_list"} {
 		for _, s := range mStringList(p[k]) {
+			if mIsPlaceholderCoverURL(s) {
+				continue
+			}
 			images = appendUnique(images, s)
 		}
 	}
 	title := mFirst(mStr(p["title"]), parsedTitle)
 	text := mFirst(mStr(p["pure_content"]), mStr(p["post_abstract"]), parsedText)
 	authorName, authorAvatar := mUserInfo(p, "user_info", "author_info", "author")
-	cover := mHTTPURL(
+	cover := mRealCoverURL(
 		mCoverURL(p["cover_url"]), mCoverURL(p["cover"]), mCoverURL(p["cover_info"]),
 		mCoverURL(p["cover_vertical"]), parsedCover,
 	)
@@ -598,15 +604,24 @@ func communityCardFromBookGroup(g map[string]any) CommunityCard {
 	parsedTitle, parsedText, parsedCover, parsedImages := mContent(g["content"])
 	images := []string{}
 	for _, s := range parsedImages {
+		if mIsPlaceholderCoverURL(s) {
+			continue
+		}
 		images = appendUnique(images, s)
 	}
 	for _, s := range mStringList(g["images"]) {
+		if mIsPlaceholderCoverURL(s) {
+			continue
+		}
 		images = appendUnique(images, s)
 	}
 	authorName, authorAvatar := mUserInfo(g, "user_info", "author", "creator")
-	cover := mHTTPURL(
-		mCoverURL(g["cover"]), mCoverURL(g["cover_url"]), mCoverURL(g["icon_url"]),
-		mCoverURL(g["icon"]), mCoverURL(g["icon_name"]), mStr(g["rectangle_cover_url"]), parsedCover,
+	// 话题书荒卡片上游只给 icon_url（默认橙色 # 占位图），真实封面在
+	// rectangle_cover_url；旧逻辑把 icon_url 排在 rectangle_cover_url 前面导致列表全成占位图。
+	cover := mRealCoverURL(
+		mCoverURL(g["cover"]), mCoverURL(g["cover_url"]),
+		mCoverURL(g["rectangle_cover_url"]), parsedCover,
+		mCoverURL(g["icon_url"]), mCoverURL(g["icon"]), mCoverURL(g["icon_name"]),
 	)
 	if cover == "" && len(images) > 0 {
 		cover = images[0]
@@ -1871,7 +1886,7 @@ func communityCardFromForumSearch(forum map[string]any, hlText string) Community
 	id := mFirst(mStr(forum["forum_id"]), mStr(forum["id"]), mStr(forum["relative_id"]))
 	title := mFirst(mStr(forum["title"]), mStr(forum["forum_name"]), mStr(forum["name"]), hlText)
 	text := mFirst(mStr(forum["desc"]), mStr(forum["description"]), mStr(forum["intro"]), mStr(forum["summary"]))
-	cover := mHTTPURL(mCoverURL(forum["cover"]), mStr(forum["cover"]), mStr(forum["cover_url"]), mStr(forum["icon"]))
+	cover := mRealCoverURL(mCoverURL(forum["cover"]), mStr(forum["cover"]), mStr(forum["cover_url"]), mStr(forum["icon"]))
 	author := mFirst(mStr(forum["author_name"]), mStr(forum["authorName"]))
 	schema := mStr(forum["schema"])
 	url := mFirst(mStr(forum["url"]), mStr(forum["jump_url"]), schema)
@@ -1928,7 +1943,7 @@ func communityCardFromTopicSearch(topic map[string]any, hlText string) Community
 		_, ct, _, _ := mContent(topic["content"])
 		text = communityTopicPlainText(ct)
 	}
-	cover := mHTTPURL(mCoverURL(topic["topic_cover"]), mStr(topic["topic_cover"]), mStr(topic["cover"]))
+	cover := mRealCoverURL(mCoverURL(topic["topic_cover"]), mStr(topic["topic_cover"]), mStr(topic["cover"]), mStr(topic["rectangle_cover_url"]))
 	schema := mFirst(mStr(topic["topic_schema"]), mStr(topic["schema"]), mStr(topic["url"]))
 	postCount := mFirstInt64(mFirstAny(topic["post_count"], topic["postCount"], topic["topic_post_count"]), communityPostCountFromSuffix(topic["user_suffix_text"]))
 	card := CommunityCard{
