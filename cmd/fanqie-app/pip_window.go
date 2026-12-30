@@ -191,6 +191,9 @@ func (m *pipManager) run(url string, width, height int, done chan struct{}) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	defer close(done)
+	// 窗口线程退出（正常关窗/创建失败/异常退出）时推进代次，取消可能残留的缩放循环；
+	// 即使旧 hwnd 被系统复用，旧循环也不会再操作新窗口。
+	defer pipResizeGen.Add(1)
 
 	pip := webview.NewWindow(false, nil)
 	if pip == nil {
@@ -222,7 +225,10 @@ func (m *pipManager) run(url string, width, height int, done chan struct{}) {
 		return "ok"
 	})
 	_ = pip.Bind("goPipResize", func() string {
-		go pipBeginResizeFrom(hwnd, "se", 0)
+		// 代次必须在消息回调里同步递增：若放到 goroutine 内，快速连续 pointerdown
+		// 可能让旧手势拿到更大的代次并顶掉新手势（P2-1）。
+		gen := pipResizeGen.Add(1)
+		go pipBeginResizeFrom(hwnd, "se", 0, gen)
 		return "ok"
 	})
 	_ = pip.Bind("goPipResizeFrom", func(edge string, ratio ...float64) string {
@@ -230,7 +236,8 @@ func (m *pipManager) run(url string, width, height int, done chan struct{}) {
 		if len(ratio) > 0 {
 			r = ratio[0]
 		}
-		go pipBeginResizeFrom(hwnd, edge, r)
+		gen := pipResizeGen.Add(1)
+		go pipBeginResizeFrom(hwnd, edge, r, gen)
 		return "ok"
 	})
 	_ = pip.Bind("goPipCloseSelf", func() string {
@@ -425,40 +432,12 @@ func pipApplyBorderless(hwnd uintptr, width, height int) {
 	if cy, _, _ := pipGetSystemMetrics.Call(1); cy > 0 && workBottom <= workTop {
 		workBottom = int(cy)
 	}
-	sw, sh := workRight-workLeft, workBottom-workTop
-	if width < 200 {
-		width = 200
-	}
-	if height < 120 {
-		height = 120
-	}
-	margin := 32
-	maxW := sw - margin*2
-	maxH := sh - margin*2
-	if maxW < 200 {
-		maxW = sw
-	}
-	if maxH < 120 {
-		maxH = sh
-	}
-	if width > maxW {
-		ratio := float64(maxW) / float64(width)
-		width = maxW
-		height = int(float64(height) * ratio)
-	}
-	if height > maxH {
-		ratio := float64(maxH) / float64(height)
-		height = maxH
-		width = int(float64(width) * ratio)
-	}
-	x := workRight - width - margin
-	y := workBottom - height - margin
-	if x < workLeft {
-		x = workLeft
-	}
-	if y < workTop {
-		y = workTop
-	}
+	work := pipResizeRect{left: int32(workLeft), top: int32(workTop), right: int32(workRight), bottom: int32(workBottom)}
+	// 初始定位与缩放统一使用 pipResizeMargin，按右下角留白放置；
+	// 再配合 computePipResizeRect 的平移夹取，SE 角拉拽可在贴边时向内让位并顺畅放大。
+	initial := computeInitialPipRect(work, width, height, pipResizeMargin)
+	x, y := int(initial.left), int(initial.top)
+	width, height = int(initial.width()), int(initial.height())
 	pipSetWindowPos.Call(
 		hwnd,
 		^uintptr(0),
@@ -514,6 +493,13 @@ func (m *pipManager) aspectRatio() float64 {
 	return m.aspect
 }
 
+// isCurrentHwnd 核对 hwnd 仍是当前活动的 PiP 窗口句柄，避免关窗/重开或句柄复用后误操作。
+func (m *pipManager) isCurrentHwnd(hwnd uintptr) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return hwnd != 0 && m.hwnd == hwnd && m.pip != nil
+}
+
 func (m *pipManager) setAspectRatio(ratio float64) {
 	if !validPipAspect(ratio) {
 		return
@@ -543,13 +529,24 @@ func pipWorkAreaRect(hwnd uintptr) pipResizeRect {
 }
 
 // pipBeginResizeFrom 在独立 goroutine 里轮询鼠标位移并 SetWindowPos，避免阻塞 WebView 消息循环。
-// 任意角/边都固定对边或对角作为锚点，按 ratio 等比缩放。
-func pipBeginResizeFrom(hwnd uintptr, edgeName string, ratio float64) {
-	edge, ok := parsePipResizeEdge(edgeName)
-	if !ok || hwnd == 0 {
+// 任意角/边都固定对边或对角作为锚点，按 ratio 等比缩放。gen 由 Bind 回调同步分配，
+// 本循环只读比较代次；退出时若自己仍是最新代次则推进一次，取消任何残留循环。
+func pipBeginResizeFrom(hwnd uintptr, edgeName string, ratio float64, gen uint64) {
+	if gen == 0 {
 		return
 	}
-	gen := pipResizeGen.Add(1)
+	defer func() {
+		if pipResizeGen.Load() == gen {
+			pipResizeGen.Add(1)
+		}
+	}()
+	edge, ok := parsePipResizeEdge(edgeName)
+	if !ok || hwnd == 0 || !pipMgr.isCurrentHwnd(hwnd) {
+		return
+	}
+	if pipResizeGen.Load() != gen {
+		return
+	}
 	var start, cur pipPoint
 	if ok, _, _ := pipGetCursorPos.Call(uintptr(unsafe.Pointer(&start))); ok == 0 {
 		return
@@ -578,6 +575,9 @@ func pipBeginResizeFrom(hwnd uintptr, edgeName string, ratio float64) {
 		if pipResizeGen.Load() != gen {
 			return
 		}
+		if !pipMgr.isCurrentHwnd(hwnd) {
+			return
+		}
 		if alive, _, _ := pipIsWindow.Call(hwnd); alive == 0 {
 			return
 		}
@@ -596,6 +596,13 @@ func pipBeginResizeFrom(hwnd uintptr, edgeName string, ratio float64) {
 			pipResizeMargin,
 		)
 		if next != last {
+			// SetWindowPos 前再次核对代次与当前窗口句柄，避免旧循环/复用 hwnd 误改新窗口。
+			if pipResizeGen.Load() != gen || !pipMgr.isCurrentHwnd(hwnd) {
+				return
+			}
+			if alive, _, _ := pipIsWindow.Call(hwnd); alive == 0 {
+				return
+			}
 			pipSetWindowPos.Call(
 				hwnd,
 				0,
