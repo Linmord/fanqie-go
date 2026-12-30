@@ -419,6 +419,14 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			int64(pickN(p, "serviceId", "service_id")),
 		)
 	}
+	// dramaCommentDigg(commentId, serviceId, like): 给短剧评论/回复点赞或取消点赞。
+	m["dramaCommentDigg"] = func(p map[string]any) (any, error) {
+		return svc.DramaCommentDigg(
+			pickS(p, "commentId", "comment_id", "id"),
+			int64(pickN(p, "serviceId", "service_id")),
+			pickB(p, "like"),
+		)
+	}
 	// dramaDanmakuAdd(videoId, seriesId, text, offsetMs): post one danmaku.
 	m["dramaDanmakuAdd"] = func(p map[string]any) (any, error) {
 		return svc.DramaDanmakuAdd(

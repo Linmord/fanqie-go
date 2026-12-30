@@ -1572,6 +1572,28 @@ func (s *Service) DramaCommentDelete(commentID string, serviceID int64) (any, er
 	return v, nil
 }
 
+// DramaCommentDigg 给短剧评论/回复点赞或取消点赞。
+// serviceID 是评论自身的 service_id（2/3/4），上游用于定位评论类型。
+func (s *Service) DramaCommentDigg(commentID string, serviceID int64, like bool) (any, error) {
+	id := strings.TrimSpace(commentID)
+	if id == "" {
+		return nil, errors.New("评论 ID 不能为空")
+	}
+	if !dramavid.ValidID(id) {
+		return nil, errors.New("评论 ID 格式不正确")
+	}
+	if serviceID < 2 || serviceID > 4 {
+		return nil, errors.New("评论类型不正确")
+	}
+	if err := s.api.DramaCommentDigg(id, int(serviceID), like, account.GetCookieHeader()); err != nil {
+		if like {
+			return nil, fmt.Errorf("点赞失败: %w", err)
+		}
+		return nil, fmt.Errorf("取消点赞失败: %w", err)
+	}
+	return map[string]any{"ok": true, "liked": like}, nil
+}
+
 // DramaDanmakuAdd 发一条弹幕。offsetMS 是相对本集开头的毫秒数。
 func (s *Service) DramaDanmakuAdd(videoID, seriesID, text string, offsetMS int64) (any, error) {
 	vid := strings.TrimSpace(videoID)

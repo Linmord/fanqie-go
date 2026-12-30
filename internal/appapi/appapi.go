@@ -979,6 +979,15 @@ func (a *AppApi) getAPPOnce(base, path string, extra [][2]string, cookie string)
 // 旧签名会返回 {"Code":110001,"Message":"未知异常"}（注意是大写 Code）。
 var v2CommentVer = v2Ver{Name: "7.3.9.32", Code: "73932"}
 
+// commentAPIError 保留评论接口的业务错误码：展示文案不变，但调用方可以按 code
+// 精确识别幂等错误（如重复点赞 103010）。
+type commentAPIError struct {
+	Code    float64
+	Message string
+}
+
+func (e *commentAPIError) Error() string { return e.Message }
+
 func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie string) (any, error) {
 	rd, err := a.ready()
 	if err != nil {
@@ -1013,9 +1022,9 @@ func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie 
 	}
 	if code != 0 {
 		if msg != "" {
-			return nil, errors.New(msg)
+			return nil, &commentAPIError{Code: code, Message: msg}
 		}
-		return nil, fmt.Errorf("评论接口错误 %s", fcutil.StrOf(at(payload, "code")))
+		return nil, &commentAPIError{Code: code, Message: fmt.Sprintf("评论接口错误 %s", fcutil.StrOf(at(payload, "code")))}
 	}
 	data := at(payload, "data")
 	if !fcutil.Truthy(data) {

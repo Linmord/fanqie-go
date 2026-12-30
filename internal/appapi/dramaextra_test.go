@@ -2,6 +2,7 @@ package appapi
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -274,5 +275,49 @@ func TestFlattenReplyServiceIDFallbackByDataType(t *testing.T) {
 	}
 	if got := fcutil.StrOf(flat["id"]); got != "reply-1" {
 		t.Fatalf("回复 id 应取 reply_id，得到 %q", got)
+	}
+}
+
+func TestDramaCommentDiggBody(t *testing.T) {
+	like := dramaCommentDiggBody("7719672982832300824", 2, true)
+	if like["action_type"] != 8 || like["object_type"] != 2 {
+		t.Fatalf("点赞枚举不符：%#v", like)
+	}
+	if like["object_id"] != "7719672982832300824" || like["comment_type"] != 2 {
+		t.Fatalf("点赞目标字段不符：%#v", like)
+	}
+	bp, _ := like["business_param"].(map[string]any)
+	shark, _ := bp["shark_param"].(map[string]any)
+	if shark == nil || shark["comment_type"] != "playlet_comment" {
+		t.Fatalf("短剧评论 shark_param 缺 comment_type：%#v", like)
+	}
+
+	unlike := dramaCommentDiggBody("7719672982832300824", 4, false)
+	if unlike["action_type"] != 9 || unlike["comment_type"] != 4 {
+		t.Fatalf("取消点赞枚举不符：%#v", unlike)
+	}
+}
+
+func TestDramaCommentDiggValidation(t *testing.T) {
+	if err := (&AppApi{}).DramaCommentDigg(" ", 2, true, ""); err == nil {
+		t.Fatal("空评论 ID 必须被拒绝")
+	}
+	if err := (&AppApi{}).DramaCommentDigg("7719672982832300824", 1, true, ""); err == nil {
+		t.Fatal("非法评论类型必须被拒绝")
+	}
+}
+
+func TestIsCommentDuplicateDiggError(t *testing.T) {
+	if !isCommentDuplicateDiggError(&commentAPIError{Code: 103010, Message: "已点赞"}) {
+		t.Fatal("103010 应识别为重复点赞")
+	}
+	if isCommentDuplicateDiggError(&commentAPIError{Code: 103011, Message: "其他错误"}) {
+		t.Fatal("其他错误码不应识别为重复点赞")
+	}
+	if !isCommentDuplicateDiggError(errors.New("重复点赞")) {
+		t.Fatal("重复点赞文案应识别为幂等成功")
+	}
+	if isCommentDuplicateDiggError(nil) {
+		t.Fatal("nil 不应判为重复点赞")
 	}
 }
