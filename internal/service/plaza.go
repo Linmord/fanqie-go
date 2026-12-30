@@ -749,18 +749,21 @@ func parseCommentItem(entry map[string]any) PostComment {
 	if text == "" {
 		text = mFirst(mStr(common["text"]), mStr(c["text"]))
 	}
+	if text == "" {
+		text = mFirst(communityTextExtsText(c["text_exts"]), communityTextExtsText(common["text_exts"]))
+	}
 	authorName, authorAvatar := mUserInfo(common, "user_info", "author")
 	if authorName == "" {
 		authorName, authorAvatar = mUserInfo(c, "user_info", "author")
 	}
 	stat := mMap(c["stat"])
 	likeCount := mInt(mFirstAny(stat["digg_count"], stat["like_count"], c["digg_count"], c["like_count"]))
-	replyCount := mInt(mFirstAny(stat["reply_count"], c["reply_count"]))
+	replyCount := mInt(mFirstAny(stat["reply_count"], stat["reply_cnt"], c["reply_count"], c["reply_cnt"]))
 	if images == nil {
 		images = []string{}
 	}
 	return PostComment{
-		ID:           mFirst(mStr(c["comment_id"]), mStr(common["comment_id"]), mStr(c["id"])),
+		ID:           mFirst(mStr(c["comment_id"]), mStr(common["comment_id"]), mStr(c["reply_id"]), mStr(c["id"])),
 		Text:         text,
 		AuthorName:   authorName,
 		AuthorAvatar: authorAvatar,

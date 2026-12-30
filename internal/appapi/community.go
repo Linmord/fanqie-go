@@ -422,6 +422,71 @@ func (a *AppApi) CommunityTopicComments(cookie string, req CommunityTopicComment
 	return plazaPayloadData(payload), nil
 }
 
+// CommunityReplyTopicReq 是单条评论详情（评论 + 回复列表）请求参数。
+type CommunityReplyTopicReq struct {
+	CommentID   string
+	GroupID     string
+	BookID      string
+	ServiceID   string
+	ForumID     string
+	ForumBookID string
+	Source      string
+	SourceType  string
+	Offset      int64
+	Count       int
+}
+
+// CommunityReplyTopic 拉取单条评论详情与回复（/reading/ugc/reply/topic/v:version/）。
+// 对应 App 话题评论详情页（TopicCommentReplyListView）使用的 GetCommentReplyRequest。
+func (a *AppApi) CommunityReplyTopic(cookie string, req CommunityReplyTopicReq) (map[string]any, error) {
+	commentID := strings.TrimSpace(req.CommentID)
+	if commentID == "" {
+		return nil, fmt.Errorf("缺少评论 ID")
+	}
+	serviceID := strings.TrimSpace(req.ServiceID)
+	if serviceID == "" {
+		serviceID = "6"
+	}
+	sourceType := strings.TrimSpace(req.SourceType)
+	if sourceType == "" {
+		sourceType = "20"
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 20
+	}
+	if count > 50 {
+		count = 50
+	}
+	offset := req.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	extra := [][2]string{
+		{"comment_id", commentID},
+		{"group_id", strings.TrimSpace(req.GroupID)},
+		{"book_id", strings.TrimSpace(req.BookID)},
+		{"service_id", serviceID},
+		{"offset", strconv.FormatInt(offset, 10)},
+		{"count", strconv.Itoa(count)},
+		{"source_type", sourceType},
+	}
+	if v := strings.TrimSpace(req.Source); v != "" {
+		extra = append(extra, [2]string{"source", v})
+	}
+	if v := strings.TrimSpace(req.ForumID); v != "" {
+		extra = append(extra, [2]string{"forum_id", v})
+	}
+	if v := strings.TrimSpace(req.ForumBookID); v != "" {
+		extra = append(extra, [2]string{"forum_book_id", v})
+	}
+	payload, _, err := a.communityGetVersioned("/reading/ugc/reply/topic/v:version/", extra, cookie, communityTopicDataOK("comment,reply_list"))
+	if err != nil {
+		return nil, err
+	}
+	return plazaPayloadData(payload), nil
+}
+
 // CommunityTopicTagListReq 是 TagTopic（topic_type=16，年度书单/话题标签）帖子流请求参数。
 // 上游接口为 POST /reading/ugc/topic_tag/list/v:version/，响应 data 为 TopicMixedData。
 type CommunityTopicTagListReq struct {

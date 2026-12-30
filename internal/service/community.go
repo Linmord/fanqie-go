@@ -72,6 +72,14 @@ type CommunityCard struct {
 	ForumTitle   string              `json:"forumTitle,omitempty"`
 	Schema       string              `json:"schema,omitempty"`
 	URL          string              `json:"url,omitempty"`
+	// Kind 标注卡片真实详情类型：post/comment/topic/tag/forum/booklist。
+	// comment 卡片的 ID 是评论 ID，必须走评论详情而不能当普通帖子打开。
+	Kind      string `json:"kind,omitempty"`
+	TopicType int64  `json:"topicType,omitempty"`
+	TagName   string `json:"tagName,omitempty"`
+	GroupID   string `json:"groupId,omitempty"`
+	ServiceID int64  `json:"serviceId,omitempty"`
+	BookID    string `json:"bookId,omitempty"`
 }
 
 // CommunityHotTopic 是 642 热议话题条目。
@@ -180,6 +188,9 @@ type CommunityTopicDetailTopic struct {
 	Forum         *CommunityForum         `json:"forum"`
 	Tags          []string                `json:"tags"`
 	HighlightTags []CommunityHighlightTag `json:"highlightTags"`
+	Kind          string                  `json:"kind,omitempty"`
+	TopicType     int64                   `json:"topicType,omitempty"`
+	TagName       string                  `json:"tagName,omitempty"`
 }
 
 // CommunityRankBooks 是书友热读榜。
@@ -202,6 +213,10 @@ type CommunityTopicFeedResult struct {
 	HasMore     bool                 `json:"hasMore"`
 	Total       int64                `json:"total"`
 	ActiveTagID string               `json:"activeTagId"`
+	// Related 仅在标签话题上游确实 0 帖时附带真实相关话题，明确与帖子列表区分。
+	Related []CommunityCard `json:"related,omitempty"`
+	Kind    string          `json:"kind,omitempty"`
+	TagName string          `json:"tagName,omitempty"`
 }
 
 // CommunityTopicDetailResult 是 communityTopicDetail 的返回结构。
@@ -499,7 +514,7 @@ func communityParseForum(f map[string]any) *CommunityForum {
 // ---- feed 卡片解析 ----
 
 func communityCardFromPost(p map[string]any) CommunityCard {
-	empty := CommunityCard{Type: "post", Images: []string{}, Tags: []string{}, Books: []CommunityBookCard{}}
+	empty := CommunityCard{Type: "post", Kind: "post", Images: []string{}, Tags: []string{}, Books: []CommunityBookCard{}}
 	if p == nil {
 		return empty
 	}
@@ -538,6 +553,7 @@ func communityCardFromPost(p map[string]any) CommunityCard {
 	url := mFirst(mStr(p["url"]), schema)
 	return CommunityCard{
 		Type:         "post",
+		Kind:         "post",
 		ID:           mFirst(mStr(p["post_id"]), mStr(p["id"]), mStr(p["relative_id"]), mStr(p["content_id"])),
 		PostType:     mInt(p["post_type"]),
 		Title:        title,
@@ -594,13 +610,15 @@ func communityPostCountFromSuffix(vals ...any) int64 {
 }
 
 func communityCardFromBookGroup(g map[string]any) CommunityCard {
-	empty := CommunityCard{Type: "booklist", Images: []string{}, Tags: []string{}, Books: []CommunityBookCard{}}
+	empty := CommunityCard{Type: "booklist", Kind: "booklist", Images: []string{}, Tags: []string{}, Books: []CommunityBookCard{}}
 	if g == nil {
 		return empty
 	}
 	typ := "booklist"
+	kind := "booklist"
 	if mInt(g["booklist_type"]) == 2 {
 		typ = "topic"
+		kind = "topic"
 	}
 	parsedTitle, parsedText, parsedCover, parsedImages := mContent(g["content"])
 	images := []string{}
@@ -632,6 +650,7 @@ func communityCardFromBookGroup(g map[string]any) CommunityCard {
 	schema := mFirst(mStr(g["schema"]), mStr(g["jump_schema"]))
 	return CommunityCard{
 		Type:         typ,
+		Kind:         kind,
 		ID:           mFirst(mStr(g["id"]), mStr(g["booklist_id"]), mStr(g["topic_id"]), mStr(g["group_id"])),
 		Title:        title,
 		Text:         text,
@@ -1309,6 +1328,111 @@ func (s *Service) CommunityPostDetail(postID, forumBookID, relativeID, relativeT
 	return &CommunityPostDetailResult{Post: *post, Comments: page}, nil
 }
 
+// normalizeCommunityReplyPage 把 /reading/ugc/reply/topic 的 reply_list 映射为评论分页。
+func normalizeCommunityReplyPage(data map[string]any) CommentPage {
+	page := CommentPage{Items: []PostComment{}, Cursor: "", HasMore: false, Total: 0}
+	if data == nil {
+		return page
+	}
+	for _, raw := range mSlice(data["reply_list"]) {
+		if m := mMap(raw); m != nil {
+			page.Items = append(page.Items, parseCommentItem(m))
+		}
+	}
+	total := mInt(data["count"])
+	if total == 0 {
+		total = int64(len(page.Items))
+	}
+	page.Total = total
+	// 首屏一次给足 20 条回复；评论详情页不再用帖子评论游标去拉取，避免误调帖子评论接口。
+	page.HasMore = false
+	return page
+}
+
+// communityPostDetailFromComment 将单条评论(+所属话题)转换为前端帖子详情可渲染的结构。
+func (s *Service) communityPostDetailFromComment(cookie string, c map[string]any, groupID string) CommunityPostDetail {
+	commentID := mFirst(mStr(c["comment_id"]), mStr(c["commentId"]), mStr(c["id"]))
+	groupID = mFirst(strings.TrimSpace(groupID), mStr(c["group_id"]), mStr(c["groupId"]))
+	title, text, images := communityCommentTextAndImages(c)
+	authorName, authorAvatar := mUserInfo(c, "user_info", "author_info", "author")
+	books := parseCommunityBooks(c["book_info_list"], c["book_info"], c["relate_info_list"])
+	if books == nil {
+		books = []CommunityBookCard{}
+	}
+	var topic *CommunityTopicInfo
+	if groupID != "" {
+		meta := s.resolveCommunityTopicMeta(cookie, groupID)
+		topicTitle := meta.Title
+		if topicTitle == "" {
+			topicTitle = mStr(c["topic_title"])
+		}
+		topic = &CommunityTopicInfo{ID: groupID, Title: topicTitle, CommentCount: meta.CommentCount}
+	}
+	postTitle := "书评"
+	if topic != nil && strings.TrimSpace(topic.Title) != "" {
+		postTitle = topic.Title
+	} else if strings.TrimSpace(title) != "" {
+		postTitle = title
+	}
+	if text == "" {
+		text = strings.TrimSpace(title)
+	}
+	tags := communityTagList(c["topic_tags"], c["tags"])
+	if tags == nil {
+		tags = []string{}
+	}
+	if images == nil {
+		images = []string{}
+	}
+	return CommunityPostDetail{
+		ID:           commentID,
+		Title:        postTitle,
+		Text:         text,
+		PureContent:  text,
+		PostType:     mInt(c["comment_type"]),
+		AuthorName:   authorName,
+		AuthorAvatar: authorAvatar,
+		Time:         mSeconds(mFirstAny(c["create_timestamp"], c["create_time"])),
+		ReplyCount:   mInt(mFirstAny(c["reply_count"], c["reply_cnt"])),
+		DiggCount:    mInt(mFirstAny(c["digg_count"], c["digg_cnt"])),
+		CollectCount: mInt(mFirstAny(c["favorite_cnt"], c["favorite_count"])),
+		ForwardCount: mInt(mFirstAny(c["forwarded_count"], c["forward_count"])),
+		Images:       images,
+		Books:        books,
+		Topic:        topic,
+		Tags:         tags,
+	}
+}
+
+// CommunityCommentDetail 读取单条评论（书荒话题推荐卡）的真实详情与回复。
+// 上游评论 ID 不能走普通帖子详情（postdata/detail 会返回 101031 该帖子已被删除），
+// 必须走 /reading/ugc/reply/topic/v:version/。
+func (s *Service) CommunityCommentDetail(commentID, groupID, bookID, serviceID, sourceType string) (*CommunityPostDetailResult, error) {
+	commentID = strings.TrimSpace(commentID)
+	if commentID == "" {
+		return nil, fmt.Errorf("commentId 不能为空")
+	}
+	cookie := account.GetCookieHeader()
+	data, err := s.api.CommunityReplyTopic(cookie, appapi.CommunityReplyTopicReq{
+		CommentID:  commentID,
+		GroupID:    strings.TrimSpace(groupID),
+		BookID:     strings.TrimSpace(bookID),
+		ServiceID:  strings.TrimSpace(serviceID),
+		SourceType: strings.TrimSpace(sourceType),
+		Count:      20,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("加载评论详情失败：%s", safeErrText(err))
+	}
+	cm := mMap(data["comment"])
+	if cm == nil {
+		return nil, fmt.Errorf("评论不存在或已被删除")
+	}
+	post := s.communityPostDetailFromComment(cookie, cm, groupID)
+	page := normalizeCommunityReplyPage(data)
+	return &CommunityPostDetailResult{Post: post, Comments: page}, nil
+}
+
 // ---- 话题详情 / 话题 feed ----
 
 func communityHighlightTags(vals ...any) []CommunityHighlightTag {
@@ -1545,6 +1669,15 @@ func parseCommunityTopicDetail(content, desc map[string]any) (*CommunityTopicDet
 			{TagID: "2", TagName: "最新", TotalCount: 0},
 		}
 	}
+	topicType := getInt("topic_type", "topicType")
+	tagName := mFirst(mStr(get("tag_topic_tag", "tagName")), mStr(get("tag_topic_id", "tagTopicId")))
+	kind := "topic"
+	if topicType == communityTopicTypeTagTopic || tagName != "" {
+		kind = "tag"
+		if tagName == "" {
+			tagName = title
+		}
+	}
 	return &CommunityTopicDetailTopic{
 		ID:            id,
 		Title:         title,
@@ -1557,6 +1690,9 @@ func parseCommunityTopicDetail(content, desc map[string]any) (*CommunityTopicDet
 		Forum:         forum,
 		Tags:          tags,
 		HighlightTags: highlight,
+		Kind:          kind,
+		TopicType:     topicType,
+		TagName:       tagName,
 	}, forumID
 }
 
@@ -1610,7 +1746,11 @@ func (s *Service) CommunityTopicDetail(topicID string) (*CommunityTopicDetailRes
 		TopicType:    communityTopicTypeFromData(contentData, descData),
 		CommentCount: topic.CommentCount,
 	})
-	feed, ferr := s.fetchCommunityTopicFeed(cookie, topicID, "1", 0, 20, "")
+	feed, ferr := s.fetchCommunityTopicFeedHint(cookie, topicID, "1", 0, 20, "", communityTopicFeedHint{
+		Kind:      topic.Kind,
+		TagName:   topic.TagName,
+		TopicType: topic.TopicType,
+	})
 	if ferr != nil || feed == nil {
 		feed = &CommunityTopicFeedResult{
 			Items:       []CommunityCard{},
@@ -1620,11 +1760,83 @@ func (s *Service) CommunityTopicDetail(topicID string) (*CommunityTopicDetailRes
 			ActiveTagID: "1",
 		}
 	}
+	if feed.Kind == "tag" && feed.Total == 0 && len(feed.Items) == 0 {
+		feed.Related = s.relatedTopicCards(topic.TagName, topicID)
+	}
 	return &CommunityTopicDetailResult{
 		Topic:     *topic,
 		RankBooks: rank,
 		Feed:      *feed,
 	}, nil
+}
+
+// communityTextExtsText 拼接 text_exts 中的真实文本（评论富文本正文常落在这里，text 为空）。
+func communityTextExtsText(v any) string {
+	arr := mSlice(v)
+	if len(arr) == 0 {
+		return ""
+	}
+	parts := []string{}
+	for _, it := range arr {
+		var piece string
+		switch t := it.(type) {
+		case string:
+			piece = t
+		default:
+			m := mMap(it)
+			if m == nil {
+				continue
+			}
+			piece = mFirst(mStr(m["text"]), mStr(m["content"]), mStr(m["pure_text"]), mStr(m["title"]))
+		}
+		piece = strings.TrimSpace(piece)
+		if piece != "" {
+			parts = append(parts, piece)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, ""))
+}
+
+// communityCommentTextAndImages 从评论字典中提取正文与图片（text/rich_content/content/text_exts）。
+func communityCommentTextAndImages(c map[string]any) (title, text string, images []string) {
+	images = []string{}
+	if c == nil {
+		return "", "", images
+	}
+	t1, x1, _, i1 := mContent(c["text"])
+	title, text = t1, x1
+	for _, u := range i1 {
+		images = appendUnique(images, u)
+	}
+	if text == "" {
+		if x := communityTextExtsText(c["text_exts"]); x != "" {
+			text = x
+		}
+	}
+	if text == "" && title == "" {
+		t2, x2, _, i2 := mContent(c["rich_content"])
+		title = t2
+		text = x2
+		for _, u := range i2 {
+			images = appendUnique(images, u)
+		}
+	}
+	if text == "" && title == "" && c["content"] != nil {
+		t3, x3, _, i3 := mContent(c["content"])
+		title, text = t3, x3
+		for _, u := range i3 {
+			images = appendUnique(images, u)
+		}
+	}
+	if text == "" {
+		text = strings.TrimSpace(mStr(c["pure_content"]))
+	}
+	for _, k := range []string{"image_data", "image_url", "expand_image_url", "images"} {
+		for _, u := range mStringList(c[k]) {
+			images = appendUnique(images, u)
+		}
+	}
+	return title, strings.TrimSpace(text), images
 }
 
 func communityCardFromNovelComment(c map[string]any) CommunityCard {
@@ -1642,6 +1854,10 @@ func communityCardFromNovelComment(c map[string]any) CommunityCard {
 	if text == "" && title == "" && c["content"] != nil {
 		t3, x3, c3, i3 := mContent(c["content"])
 		title, text, cover, images = t3, x3, firstNonEmpty(cover, c3), i3
+	}
+	textExts := communityTextExtsText(c["text_exts"])
+	if text == "" {
+		text = textExts
 	}
 	ti := mMap(c["topic_info"])
 	if title == "" {
@@ -1670,7 +1886,11 @@ func communityCardFromNovelComment(c map[string]any) CommunityCard {
 	forumID := mFirst(mStr(c["forum_id"]), mStr(ti["forum_id"]))
 	return CommunityCard{
 		Type:         "post",
+		Kind:         "comment",
 		ID:           mFirst(mStr(c["comment_id"]), mStr(c["commentId"]), mStr(c["id"])),
+		GroupID:      mFirst(mStr(c["group_id"]), mStr(c["groupId"]), mStr(ti["topic_id"]), mStr(ti["id"])),
+		ServiceID:    mInt(c["service_id"]),
+		BookID:       mStr(c["book_id"]),
 		Title:        title,
 		Text:         text,
 		AuthorName:   authorName,
@@ -1810,7 +2030,17 @@ func normalizeCommunityTopicTagPage(data map[string]any, tagID string, reqOffset
 	return out
 }
 
+type communityTopicFeedHint struct {
+	Kind      string
+	TagName   string
+	TopicType int64
+}
+
 func (s *Service) fetchCommunityTopicFeed(cookie, topicID, tagID string, offset int64, count int, sessionID string) (*CommunityTopicFeedResult, error) {
+	return s.fetchCommunityTopicFeedHint(cookie, topicID, tagID, offset, count, sessionID, communityTopicFeedHint{})
+}
+
+func (s *Service) fetchCommunityTopicFeedHint(cookie, topicID, tagID string, offset int64, count int, sessionID string, hint communityTopicFeedHint) (*CommunityTopicFeedResult, error) {
 	tagID = strings.TrimSpace(tagID)
 	if tagID == "" {
 		tagID = "1"
@@ -1826,10 +2056,22 @@ func (s *Service) fetchCommunityTopicFeed(cookie, topicID, tagID string, offset 
 		count = 50
 	}
 	meta := s.resolveCommunityTopicMeta(cookie, topicID)
-	if meta.TopicType == communityTopicTypeTagTopic {
+	topicType := meta.TopicType
+	if hint.TopicType > 0 {
+		topicType = hint.TopicType
+	}
+	tagName := strings.TrimSpace(hint.TagName)
+	if tagName == "" && topicType == communityTopicTypeTagTopic {
+		tagName = strings.TrimSpace(meta.Title)
+	}
+	isTag := topicType == communityTopicTypeTagTopic || hint.Kind == "tag"
+	if isTag {
+		if tagName == "" {
+			tagName = strings.TrimSpace(meta.Title)
+		}
 		data, err := s.api.CommunityTopicTagList(cookie, appapi.CommunityTopicTagListReq{
 			TopicID:     topicID,
-			TagTopicTag: meta.Title,
+			TagTopicTag: tagName,
 			Sort:        sortOrder,
 			Offset:      offset,
 			Count:       count,
@@ -1839,6 +2081,8 @@ func (s *Service) fetchCommunityTopicFeed(cookie, topicID, tagID string, offset 
 			return nil, fmt.Errorf("加载话题内容失败：%s", safeErrText(err))
 		}
 		out := normalizeCommunityTopicTagPage(data, tagID, offset, strings.TrimSpace(sessionID))
+		out.Kind = "tag"
+		out.TagName = tagName
 		if out.Total == 0 && meta.CommentCount > 0 {
 			out.Total = meta.CommentCount
 		}
@@ -1855,11 +2099,51 @@ func (s *Service) fetchCommunityTopicFeed(cookie, topicID, tagID string, offset 
 	if err != nil {
 		return nil, fmt.Errorf("加载话题内容失败：%s", safeErrText(err))
 	}
-	return normalizeCommunityTopicCommentPage(data, tagID, offset, strings.TrimSpace(sessionID)), nil
+	out := normalizeCommunityTopicCommentPage(data, tagID, offset, strings.TrimSpace(sessionID))
+	out.Kind = "topic"
+	return out, nil
+}
+
+// relatedTopicCards 仅在标签话题上游无帖时，返回真实搜索到的相关话题（不伪造帖子/讨论数）。
+func (s *Service) relatedTopicCards(tagName, excludeID string) []CommunityCard {
+	tagName = strings.TrimSpace(tagName)
+	if tagName == "" {
+		return nil
+	}
+	search := s.CommunitySearch(tagName, 0, 12)
+	out := []CommunityCard{}
+	seen := map[string]bool{}
+	for _, it := range search.Items {
+		if it.Type != "topic" && it.Kind != "tag" {
+			continue
+		}
+		key := it.ID
+		if key == "" {
+			key = it.Title
+		}
+		if key == "" || key == strings.TrimSpace(excludeID) || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, it)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // CommunityTopicFeed 读取话题下评论/帖子流（支持 tagId/offset/sessionId 翻页）。
 func (s *Service) CommunityTopicFeed(topicID, tagID string, offset int64, count int, sessionID string) (*CommunityTopicFeedResult, error) {
+	return s.CommunityTopicFeedWithHints(topicID, tagID, offset, count, sessionID, "", "", 0)
+}
+
+// CommunityTopicFeedWithHints 允许调用方显式携带详情类型（topic/tag）与标签词，
+// 避免普通讨论帖(topic_type=9)、TagTopic(topic_type=16) 与 hashtag 标签卡走错接口。
+func (s *Service) CommunityTopicFeedWithHints(topicID, tagID string, offset int64, count int, sessionID, kind, tagName string, topicType int64) (*CommunityTopicFeedResult, error) {
 	topicID = strings.TrimSpace(topicID)
 	if topicID == "" {
 		return nil, fmt.Errorf("topicId 不能为空")
@@ -1867,7 +2151,18 @@ func (s *Service) CommunityTopicFeed(topicID, tagID string, offset int64, count 
 	if offset < 0 {
 		offset = 0
 	}
-	return s.fetchCommunityTopicFeed(account.GetCookieHeader(), topicID, tagID, offset, count, strings.TrimSpace(sessionID))
+	out, err := s.fetchCommunityTopicFeedHint(account.GetCookieHeader(), topicID, tagID, offset, count, strings.TrimSpace(sessionID), communityTopicFeedHint{
+		Kind:      strings.TrimSpace(kind),
+		TagName:   strings.TrimSpace(tagName),
+		TopicType: topicType,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out != nil && out.Kind == "tag" && offset == 0 && out.Total == 0 && len(out.Items) == 0 {
+		out.Related = s.relatedTopicCards(out.TagName, topicID)
+	}
+	return out, nil
 }
 
 // ---- 社区热搜榜（未确认接口，探测失败时明确降级） ----
@@ -2071,6 +2366,7 @@ func communityCardFromForumSearch(forum map[string]any, hlText string) Community
 	url := mFirst(mStr(forum["url"]), mStr(forum["jump_url"]), schema)
 	card := CommunityCard{
 		Type:       "forum",
+		Kind:       "forum",
 		ID:         id,
 		Title:      title,
 		Text:       text,
@@ -2125,8 +2421,23 @@ func communityCardFromTopicSearch(topic map[string]any, hlText string) Community
 	cover := mRealCoverURL(mCoverURL(topic["topic_cover"]), mStr(topic["topic_cover"]), mStr(topic["cover"]), mStr(topic["rectangle_cover_url"]))
 	schema := mFirst(mStr(topic["topic_schema"]), mStr(topic["schema"]), mStr(topic["url"]))
 	postCount := mFirstInt64(mFirstAny(topic["post_count"], topic["postCount"], topic["topic_post_count"]), communityPostCountFromSuffix(topic["user_suffix_text"]))
+	topicType := mInt(topic["topic_type"])
+	if topicType == 0 {
+		topicType = mInt(topic["topicType"])
+	}
+	tagName := mStr(topic["tag_topic_tag"])
+	kind := "topic"
+	if topicType == communityTopicTypeTagTopic || tagName != "" {
+		kind = "tag"
+		if tagName == "" {
+			tagName = title
+		}
+	}
 	card := CommunityCard{
 		Type:         "topic",
+		Kind:         kind,
+		TopicType:    topicType,
+		TagName:      tagName,
 		ID:           id,
 		Title:        title,
 		Text:         text,
