@@ -1,3 +1,60 @@
+# 番茄桌面 2.1.0 发布说明与审阅稿
+
+> 状态：`v2.1.0` 发布准备中（代码 PR 已合并，待发布 PR 合并 + 打 tag + release.yml 发布）
+> 更新日期：2026-12-31
+> 目标版本：`v2.1.0`
+> 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），两仓文案逐字节一致
+
+## 1. 基线与范围
+
+| 仓库 | 基线 | 本版范围 |
+| --- | --- | --- |
+| `Linmord/fanqie-desktop-enhanced`（前端 / 公开仓库） | `v2.0.8` 发布提交 `f220315`（`version.json` 同步 `d0979f4`） | 社区广场卡片小红书式重构、书荒真实封面+主题、广场搜索、话题详情（TagTopic/评论详情/图片预览/热读榜）、PiP 四角四边等比缩放、短剧评论点赞；升级版本号到 `2.1.0`，更新 `package.json`、`package-lock.json`、`version.json`、`.github/release-notes.md` 与 README 最新版链接 |
+| `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.8` 发布提交 `55ce951` | `communityCardFromBookGroup` 真实封面优先与占位图过滤、话题详情 TagTopic 分流与 `CommunityReplyTopic`/`communityCommentDetail` RPC、搜索标签话题与关联话题、短剧评论点赞 `dramaCommentDigg` RPC、PiP 缩放几何修复与边界夹取；更新 `.github/public-release-notes.md` 与 `Release.md` |
+
+## 2. 核心变更
+
+### 社区广场（Item 124 / 129 / 131 / 134 / 135）
+- 书荒广场：上游话题卡 `icon_url` 为橙色 # 占位图，现过滤占位并优先真实 `rectangle_cover_url`；同时修复广场卡片硬编码暗色不跟随主题。
+- 广场搜索：未输入时直接使用灰色提示默认词搜索，搜索框改为单胶囊并跟随主题。
+- 话题详情：区分普通话题与 `topic_type=16` 标签话题（TagTopic），接入 `topic_tag/list` 接口并分页；过滤占位封面；浅色主题小字改用 `--accent-text` 满足对比度。
+- 书荒推荐帖/搜索话题/创作图片/热读榜：评论类型卡片按 `kind=comment` 路由到回复详情（修复 101031）；搜索“话题”标签卡进详情展示标签/相关话题；创作图片预览统一走 `/heic-img` 代理并加 `onError` 兜底；热读榜封面固定 3:4 竖版、空简介不再渲染空白容器。
+- 卡片小红书式重构：响应式紧凑多列栅格（1280 约 4 列、1920 约 5 列、2850 约 6 列，单卡 200–240px），3:4 圆角封面、标题 14px 最多 2 行、作者头像/昵称+♡点赞行；放大预览限制在视口内（最大 100vw×100vh、`object-fit: contain`）不再强制铺满；3:4 封面保持比例，低分辨率原图不强行拉满。
+
+### 桌面画中画（Item 125）
+- PiP 小窗支持四角/四边拖拽等比缩放：锁定视频原始宽高比、最小尺寸（短边 140 / 长边 200）、锚点固定与工作区边界夹取；新增 `computeInitialPipRect`/`pipResizeMargin`、代次防护、工具栏层级与旧壳降级。
+
+### 短剧评论点赞（Item 126）
+- 新增 `dramaCommentDigg` RPC（`dramaextra.go`：`do_action/v1`，`action_type` 8/9，`object_type=2`；重复点赞 `103010` 幂等分支由单测 `dramaextra_test.go` 覆盖）；前端乐观更新、失败回滚、防抖；保留回复功能。
+
+## 3. 接口与兼容性
+
+- 新增 RPC：`dramaCommentDigg`（写操作：短剧评论点赞/取消点赞）、`communityCommentDetail`、`communityTopicTagList` 及话题 feed 的标签/关联话题字段。
+- 新增上游接口调用：`POST /reading/ugc/topic_tag/list/v:version/`（TagTopic 列表）、`GET /reading/ugc/reply/topic/v:version/`（评论详情）、评论 `do_action/v1`（点赞）。
+- 其余为查询/展示优化，不涉及数据库迁移与依赖升级；旧客户端可继续使用既有阅读/播放能力。
+
+## 4. 验证记录
+
+- 代码 PR 全部合并：前端 #4(124)、#7(129)、#8(131+134)、#9(135)、#5(125)、#6(126)；后端 #21(124)、#24(131+134)、#22(125)、#23(126)。
+- 合并后在 `release/2.1.0` 上最终验证（2026-12-31）：
+  - 前端 `npm run typecheck` 通过；`npm test` 422 / 422 通过；`npm run build` 通过。
+  - Go `go test -count=1 ./...` 全通过（无 FAIL）；CGO 桌面壳 `go build ./cmd/fanqie-app` 通过。
+  - 合并测试包 v4（`fanqie-desktop.exe`，30,063,616 B，SHA256 `e3851170f7a7c85165a2a5d4183f1f9185542cfe49651f0d2a29bc66a6a640ac`）隔离无头 CDP 86/86 断言通过（1280/1920/2850 三视口 × 浅/深主题），主人真机手测 v4 通过并授权按此发版。
+  - 短剧评论点赞/取消点赞（真实账号写操作）已由主人真机手测验证：2026-12-30 Item 126 手测通过；2026-12-31 v4 包手测通过；重复点赞 `103010` 幂等分支由 Go 单测 `internal/appapi/dramaextra_test.go` 覆盖。
+- 评审：`安全检查`、`PR 评审`、`发行说明` 对各功能 PR 与 release PR 的结论已贴至对应 PR 评论，无 P0/P1 阻塞（细节见各 PR）。
+
+## 5. 回滚
+
+- 桌面端：从上一个正式版 Release 重新下载安装 v2.0.8 对应平台包即可回滚；数据目录（默认系统配置目录，或 `-data-dir` 指定目录）数据格式未变更，可直接被旧版读取。
+- 服务端：回退 `fanqie-go` 到 `v2.0.8` tag 对应镜像/二进制即可；无数据库迁移。
+- 若仅前端展示异常，可回退前端 `main` 到 release 前提交并重新部署静态资源（发布版本 `version.json` 保持可回退）。
+
+## 6. 实际发布信息
+
+- 发布状态：待发布（等待 release PR 合并与 `v2.1.0` tag 触发 `release.yml`，完成后回填实际发布时间、工作流 run、双仓 Release 链接、资产清单与 SHA256SUMS 校验结果）。
+
+---
+
 # 番茄桌面 2.0.8 发布说明与审阅稿
 
 > 状态：`v2.0.8` 已正式发布，发布记录与验收结果已归档
