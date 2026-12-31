@@ -1,6 +1,6 @@
 # 番茄桌面 2.1.0 发布说明与审阅稿
 
-> 状态：`v2.1.0` 发布准备中（代码 PR 已合并，待发布 PR 合并 + 打 tag + release.yml 发布）
+> 状态：`v2.1.0` 已正式发布（双仓 Release 已上线，验收记录已归档）
 > 更新日期：2026-12-31
 > 目标版本：`v2.1.0`
 > 完整对外文案：`.github/public-release-notes.md`（前端仓库同名文件：`.github/release-notes.md`），两仓文案逐字节一致
@@ -13,6 +13,9 @@
 | `Linmord/fanqie-go`（网关 / 桌面壳） | `v2.0.8` 发布提交 `55ce951` | `communityCardFromBookGroup` 真实封面优先与占位图过滤、话题详情 TagTopic 分流与 `CommunityReplyTopic`/`communityCommentDetail` RPC、搜索标签话题与关联话题、短剧评论点赞 `dramaCommentDigg` RPC、PiP 缩放几何修复与边界夹取；更新 `.github/public-release-notes.md` 与 `Release.md` |
 
 ## 2. 核心变更
+
+### 短剧下载管理（延后发布：前端 #3 / 后端 #20）
+- 下载管理任务支持展开查看「下载」与「转码 H.264」两条独立进度，分别显示下载速度与转码剩余时间；支持一键打开该剧的本地文件夹（`dramaOpenFolder`）；删除任务可选择仅移除任务记录或同时删除本机文件（`dramaDeleteFiles`）。
 
 ### 社区广场（Item 124 / 129 / 131 / 134 / 135）
 - 书荒广场：上游话题卡 `icon_url` 为橙色 # 占位图，现过滤占位并优先真实 `rectangle_cover_url`；同时修复广场卡片硬编码暗色不跟随主题。
@@ -35,7 +38,8 @@
 
 ## 4. 验证记录
 
-- 代码 PR 全部合并：前端 #4(124)、#7(129)、#8(131+134)、#9(135)、#5(125)、#6(126)；后端 #21(124)、#24(131+134)、#22(125)、#23(126)。
+- 代码 PR 全部合并：前端 #4(124)、#7(129)、#8(131+134)、#9(135)、#5(125)、#6(126)、#3(短剧下载管理)；后端 #21(124)、#24(131+134)、#22(125)、#23(126)、#20(短剧下载管理)。
+- Release PR 合并：前端 #10（`14af703e0896db8c5b3d543867e34ec3fb2f1dee`）；后端 #25（`92729c5ae92747e20247117cd71b35c905ec7ef3`）。
 - 合并后在 `release/2.1.0` 上最终验证（2026-12-31）：
   - 前端 `npm run typecheck` 通过；`npm test` 422 / 422 通过；`npm run build` 通过。
   - Go `go test -count=1 ./...` 全通过（无 FAIL）；CGO 桌面壳 `go build ./cmd/fanqie-app` 通过。
@@ -51,7 +55,14 @@
 
 ## 6. 实际发布信息
 
-- 发布状态：待发布（等待 release PR 合并与 `v2.1.0` tag 触发 `release.yml`，完成后回填实际发布时间、工作流 run、双仓 Release 链接、资产清单与 SHA256SUMS 校验结果）。
+- 发布状态：已正式发布（2026-12-31 UTC+8）。
+- Tag：`v2.1.0`（annotated tag 对象 `f7012fc2239dff0b742a41102550f105bda26e9d`，指向 `92729c5ae92747e20247117cd71b35c905ec7ef3`）。
+- Release 链接：https://github.com/Linmord/fanqie-go/releases/tag/v2.1.0 · https://github.com/Linmord/fanqie-desktop-enhanced/releases/tag/v2.1.0
+- 工作流：run `52868509003`（`release.yml`，head `92729c5`）；打包/编译 11 个 job 全部成功，末尾「发布双仓 Release」步骤因 GitHub API 对前端 Release 草稿返回 HTTP 500 失败（Go 侧已发布成功，前端草稿未发布）。随后人工用同一 notes 发布前端 Release，并把双仓 Release 说明替换为修订后的 notes（行序修正：第 2 行标题、第 3 行纯文本摘要；补录短剧下载管理 FE #3 / Go #20；收敛评论点赞幂等表述）。
+- 旧误触发 run `52868456033`（head `c1992b13`，误打旧提交 tag）已取消（状态 cancelled，发布 job 未运行，未发布任何 Release）。
+- 资产：双仓各 11 个（4 个桌面产物 + 6 个服务端产物 + `SHA256SUMS.txt`）；`SHA256SUMS.txt` 1006 B，sha256 `cb017ad939d47934b68adce4354e94fecce3b721bb90b9359016030288ceb379`，双仓逐字节一致；下载全部 10 个产物核对 SHA256 10/10 匹配；macOS Apple Silicon 打包 job 日志确认检出 `92729c5` 构建，无旧提交产物。
+- `version.json` 同步：因发布 job 在同步步骤前失败，改为人工提交前端 `main` 更新 `version.json`（`version=2.1.0`，`notes` 为第 3 个非空行的纯文本摘要，不含 `**`）；后续发版由工作流自动同步。
+- 评审回执：发行说明评审提出的 P0（旧 run 取消）与 P1（notes 行序、补录 FE #3/Go #20 覆盖范围）均已落实；两仓 notes 与 Release 说明同步更新。
 
 ---
 
