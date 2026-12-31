@@ -19,13 +19,13 @@
 - 广场搜索：未输入时直接使用灰色提示默认词搜索，搜索框改为单胶囊并跟随主题。
 - 话题详情：区分普通话题与 `topic_type=16` 标签话题（TagTopic），接入 `topic_tag/list` 接口并分页；过滤占位封面；浅色主题小字改用 `--accent-text` 满足对比度。
 - 书荒推荐帖/搜索话题/创作图片/热读榜：评论类型卡片按 `kind=comment` 路由到回复详情（修复 101031）；搜索“话题”标签卡进详情展示标签/相关话题；创作图片预览统一走 `/heic-img` 代理并加 `onError` 兜底；热读榜封面固定 3:4 竖版、空简介不再渲染空白容器。
-- 卡片小红书式重构：响应式紧凑多列栅格（1280 约 4 列、1920 约 5 列、2850 约 6 列，单卡 200–240px），3:4 圆角封面、标题 14px 最多 2 行、作者头像/昵称+♡点赞行；全屏与 lightbox 图片最大 100vw×100vh、`object-fit: contain` 不放大发糊。
+- 卡片小红书式重构：响应式紧凑多列栅格（1280 约 4 列、1920 约 5 列、2850 约 6 列，单卡 200–240px），3:4 圆角封面、标题 14px 最多 2 行、作者头像/昵称+♡点赞行；放大预览限制在视口内（最大 100vw×100vh、`object-fit: contain`）不再强制铺满；3:4 封面保持比例，低分辨率原图不强行拉满。
 
 ### 桌面画中画（Item 125）
 - PiP 小窗支持四角/四边拖拽等比缩放：锁定视频原始宽高比、最小尺寸（短边 140 / 长边 200）、锚点固定与工作区边界夹取；新增 `computeInitialPipRect`/`pipResizeMargin`、代次防护、工具栏层级与旧壳降级。
 
 ### 短剧评论点赞（Item 126）
-- 新增 `dramaCommentDigg` RPC（`dramaextra.go`：`do_action/v1`，`action_type` 8/9，`object_type=2`，重复点赞 `103010` 幂等成功）；前端乐观更新、失败回滚、防抖；保留回复功能。
+- 新增 `dramaCommentDigg` RPC（`dramaextra.go`：`do_action/v1`，`action_type` 8/9，`object_type=2`；重复点赞 `103010` 幂等分支由单测 `dramaextra_test.go` 覆盖）；前端乐观更新、失败回滚、防抖；保留回复功能。
 
 ## 3. 接口与兼容性
 
@@ -39,7 +39,8 @@
 - 合并后在 `release/2.1.0` 上最终验证（2026-12-31）：
   - 前端 `npm run typecheck` 通过；`npm test` 422 / 422 通过；`npm run build` 通过。
   - Go `go test -count=1 ./...` 全通过（无 FAIL）；CGO 桌面壳 `go build ./cmd/fanqie-app` 通过。
-  - 合并测试包 `D:/landfill/dist-test/all-124-127-v4/fanqie-desktop.exe`（30,063,616 B，SHA256 `e3851170f7a7c85165a2a5d4183f1f9185542cfe49651f0d2a29bc66a6a640ac`）隔离无头 CDP 86/86 断言通过（1280/1920/2850 三视口 × 浅/深主题），主人手测 v4 通过并授权按此发版。
+  - 合并测试包 v4（`fanqie-desktop.exe`，30,063,616 B，SHA256 `e3851170f7a7c85165a2a5d4183f1f9185542cfe49651f0d2a29bc66a6a640ac`）隔离无头 CDP 86/86 断言通过（1280/1920/2850 三视口 × 浅/深主题），主人真机手测 v4 通过并授权按此发版。
+  - 短剧评论点赞/取消点赞（真实账号写操作）已由主人真机手测验证：2026-12-30 Item 126 手测通过；2026-12-31 v4 包手测通过；重复点赞 `103010` 幂等分支由 Go 单测 `internal/service/dramaextra_test.go` 覆盖。
 - 评审：`安全检查`、`PR 评审`、`发行说明` 对各功能 PR 与 release PR 的结论已贴至对应 PR 评论，无 P0/P1 阻塞（细节见各 PR）。
 
 ## 5. 回滚
