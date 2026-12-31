@@ -28,11 +28,11 @@
 - PiP 小窗支持四角/四边拖拽等比缩放：锁定视频原始宽高比、最小尺寸（短边 140 / 长边 200）、锚点固定与工作区边界夹取；新增 `computeInitialPipRect`/`pipResizeMargin`、代次防护、工具栏层级与旧壳降级。
 
 ### 短剧评论点赞（Item 126）
-- 新增 `dramaCommentDigg` RPC（`dramaextra.go`：`do_action/v1`，`action_type` 8/9，`object_type=2`；重复点赞 `103010` 幂等分支由单测 `dramaextra_test.go` 覆盖）；前端乐观更新、失败回滚、防抖；保留回复功能。
+- 新增 `dramaCommentDigg` RPC（`dramaextra.go`：`do_action/v1`，`action_type` 8/9，`object_type=2`；重复点赞 `103010` 幂等分支由单测 `dramaextra_test.go` 覆盖）；前端乐观更新、失败回滚、请求在途锁（同一时刻仅一个写请求在途）；保留回复功能。
 
 ## 3. 接口与兼容性
 
-- 新增 RPC：`dramaCommentDigg`（写操作：短剧评论点赞/取消点赞）、`communityCommentDetail`、`communityTopicTagList` 及话题 feed 的标签/关联话题字段。
+- 新增 RPC：`dramaCommentDigg`（写操作：短剧评论点赞/取消点赞）、`communityCommentDetail`；话题 feed 的标签/关联话题字段由 `communityTopicFeed` 参数透传（TagTopic 列表走该 RPC 内部分流，`native.go` 无独立 `communityTopicTagList` 方法）。
 - 新增上游接口调用：`POST /reading/ugc/topic_tag/list/v:version/`（TagTopic 列表）、`GET /reading/ugc/reply/topic/v:version/`（评论详情）、评论 `do_action/v1`（点赞）。
 - 其余为查询/展示优化，不涉及数据库迁移与依赖升级；旧客户端可继续使用既有阅读/播放能力。
 
@@ -45,7 +45,7 @@
   - Go `go test -count=1 ./...` 全通过（无 FAIL）；CGO 桌面壳 `go build ./cmd/fanqie-app` 通过。
   - 合并测试包 v4（`fanqie-desktop.exe`，30,063,616 B，SHA256 `e3851170f7a7c85165a2a5d4183f1f9185542cfe49651f0d2a29bc66a6a640ac`）隔离无头 CDP 86/86 断言通过（1280/1920/2850 三视口 × 浅/深主题），主人真机手测 v4 通过并授权按此发版。
   - 短剧评论点赞/取消点赞（真实账号写操作）已由主人真机手测验证：2026-12-30 Item 126 手测通过；2026-12-31 v4 包手测通过；重复点赞 `103010` 幂等分支由 Go 单测 `internal/appapi/dramaextra_test.go` 覆盖。
-- 评审：`安全检查`、`PR 评审`、`发行说明` 对各功能 PR 与 release PR 的结论已贴至对应 PR 评论，无 P0/P1 阻塞（细节见各 PR）。
+- 评审：`安全检查`、`PR 评审`、`发行说明` 对各功能 PR 与 release PR 的结论已贴至对应 PR 评论；功能 PR 均无 P0/P1 阻塞；release PR 发行说明评审曾提出 P0（旧误触发 run）/P1（notes 行序、补录短剧下载管理覆盖），均已处置并通过复核；其余 P2 文档措辞已按评审建议修订。
 
 ## 5. 回滚
 
