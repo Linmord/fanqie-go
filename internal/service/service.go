@@ -1010,6 +1010,49 @@ func (s *Service) CommentList(itemID, bookID string, paraIndex int64, cursor str
 	return v, nil
 }
 
+// BookReviews 书评列表（只读）；sort 支持 all/latest/likes/long，未知值回退全部。
+// 旧抓包仅确认 sort=1（全部/热门）；latest 映射 TimeDesc=3（UgcSortEnum 确认），
+// likes/long 暂无抓包证据，先回退 sort=1。
+func (s *Service) BookReviews(bookID, sort, cursor string, count int64) (any, error) {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return nil, errors.New("book_id 不能为空")
+	}
+	if count <= 0 {
+		count = 20
+	}
+	if count > 50 {
+		count = 50
+	}
+	v, err := s.api.BookReviews(id, strings.TrimSpace(cursor), bookReviewSortValue(sort), count, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取书评失败: %w", err)
+	}
+	return v, nil
+}
+
+func bookReviewSortValue(sort string) int64 {
+	switch strings.ToLower(strings.TrimSpace(sort)) {
+	case "latest", "new", "time", "time_desc", "3":
+		return 3
+	default:
+		return 1
+	}
+}
+
+// BookReviewSummary 书评摘要：{score,total,scoreCount,dist:[],distAvailable:false}。
+func (s *Service) BookReviewSummary(bookID string) (any, error) {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return nil, errors.New("book_id 不能为空")
+	}
+	v, err := s.api.BookReviewSummary(id, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取书评摘要失败: %w", err)
+	}
+	return v, nil
+}
+
 // CommentReplies 楼中楼回复；cursor 传空表示第一页。
 func (s *Service) CommentReplies(commentID, cursor string) (any, error) {
 	cid := strings.TrimSpace(commentID)

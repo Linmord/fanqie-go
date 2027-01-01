@@ -132,6 +132,14 @@ func newGateway() *gateway {
 			"commentReplies": func(p map[string]any) (any, error) {
 				return svc.CommentReplies(pickS(p, "comment_id", "commentId"), pickS(p, "cursor"))
 			},
+			"bookReviews": func(p map[string]any) (any, error) {
+				return svc.BookReviews(
+					pickS(p, "bookId", "book_id"), pickS(p, "sort"), pickS(p, "cursor"), int64(pickN(p, "count")),
+				)
+			},
+			"bookReviewSummary": func(p map[string]any) (any, error) {
+				return svc.BookReviewSummary(pickS(p, "bookId", "book_id"))
+			},
 			"commentAdd": func(p map[string]any) (any, error) {
 				return svc.CommentAdd(pickS(p, "item_id", "itemId"), pickS(p, "book_id", "bookId"), int64(pickN(p, "para_index", "paraIndex")), pickS(p, "para_text", "paraText"), pickS(p, "text"))
 			},
@@ -700,6 +708,7 @@ var coalesceReadMethods = map[string]struct{}{
 	"search": {}, "bookDetail": {}, "chapters": {}, "chapterContent": {},
 	"categories": {}, "ranking": {}, "recommend": {}, "rankBoards": {}, "rankBoard": {},
 	"commentStats": {}, "commentList": {}, "commentReplies": {}, "commentEmojis": {}, "emojis": {},
+	"bookReviews": {}, "bookReviewSummary": {},
 	"audioTones": {}, "audioOrigin": {}, "audioTimepoints": {}, "narrationCatalog": {},
 	"narrationScript": {}, "narrationCues": {}, "narrationEpisodeLocation": {},
 	"dramaTimePoint": {}, "dramaProbe": {}, "dramaProbeBatch": {}, "dramaPlay": {}, "dramaCommentFeed": {}, "dramaReplyFeed": {},

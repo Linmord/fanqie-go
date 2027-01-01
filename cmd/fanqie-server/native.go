@@ -549,6 +549,16 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["commentReplies"] = func(p map[string]any) (any, error) {
 		return svc.CommentReplies(pickS(p, "commentId", "comment_id"), pickS(p, "cursor"))
 	}
+	// bookReviews(bookId, sort?, cursor?, count?) → {items,cursor,hasMore,total}
+	// bookReviewSummary(bookId) → {score,total,scoreCount,dist,distAvailable}
+	m["bookReviews"] = func(p map[string]any) (any, error) {
+		return svc.BookReviews(
+			pickS(p, "bookId", "book_id"), pickS(p, "sort"), pickS(p, "cursor"), int64(pickN(p, "count")),
+		)
+	}
+	m["bookReviewSummary"] = func(p map[string]any) (any, error) {
+		return svc.BookReviewSummary(pickS(p, "bookId", "book_id"))
+	}
 	m["commentAdd"] = func(p map[string]any) (any, error) {
 		return svc.CommentAdd(
 			pickS(p, "itemId", "item_id"), pickS(p, "bookId", "book_id"),

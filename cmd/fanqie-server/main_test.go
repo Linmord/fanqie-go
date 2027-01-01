@@ -344,6 +344,7 @@ func TestMethodRegistryCoverage(t *testing.T) {
 		"getCloudShelf", "addToCloudShelf", "removeFromCloudShelf", "updateCloudProgress",
 		"addVideoToCloudShelf", "removeVideoFromCloudShelf", "updateVideoCloudProgress",
 		"commentEmojis", "audioPlayInfo", "audioTimepoints", "preheatAudio", "bookDetail",
+		"bookReviews", "bookReviewSummary",
 		"history", "rankBoards", "rankBoard",
 		"dramaProbe", "dramaProbeBatch", "dramaSeasons", "dramaResolutions",
 		"deviceRegistration", "renewDevice", "setDeviceIdentity", "updateDeviceProfile",
@@ -389,6 +390,8 @@ func TestParamGuards(t *testing.T) {
 		{"g7", "audioPlay", map[string]any{}},
 		{"g8", "audioNarration", map[string]any{}},
 		{"g9", "updateVideoCloudProgress", map[string]any{}},
+		{"g10", "bookReviews", map[string]any{}},
+		{"g11", "bookReviewSummary", map[string]any{}},
 	}
 	for _, tc := range cases {
 		send(t, c, map[string]any{"id": tc.id, "method": tc.method, "params": tc.params})

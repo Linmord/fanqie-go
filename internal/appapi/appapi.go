@@ -1027,6 +1027,19 @@ type commentAPIError struct {
 
 func (e *commentAPIError) Error() string { return e.Message }
 
+func commentCodeError(code float64, msg, rawCode string) error {
+	if code == 103006 {
+		return errors.New("番茄登录已失效，请重新登录")
+	}
+	if code == 101015 {
+		return &commentAPIError{Code: code, Message: "内容不可见或未登录（101015）"}
+	}
+	if msg != "" {
+		return &commentAPIError{Code: code, Message: msg}
+	}
+	return &commentAPIError{Code: code, Message: fmt.Sprintf("评论接口错误 %s", rawCode)}
+}
+
 func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie string) (any, error) {
 	rd, err := a.ready()
 	if err != nil {
@@ -1056,14 +1069,8 @@ func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie 
 	if msg == "" {
 		msg = fcutil.StrOf(at(payload, "Message"))
 	}
-	if code == 103006 {
-		return nil, errors.New("番茄登录已失效，请重新登录")
-	}
 	if code != 0 {
-		if msg != "" {
-			return nil, &commentAPIError{Code: code, Message: msg}
-		}
-		return nil, &commentAPIError{Code: code, Message: fmt.Sprintf("评论接口错误 %s", fcutil.StrOf(at(payload, "code")))}
+		return nil, commentCodeError(code, msg, fcutil.StrOf(at(payload, "code")))
 	}
 	data := at(payload, "data")
 	if !fcutil.Truthy(data) {
