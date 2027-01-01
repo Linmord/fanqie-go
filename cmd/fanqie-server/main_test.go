@@ -22,6 +22,7 @@ func newTestServer(t *testing.T, token string) *httptest.Server {
 	isolateSettingsDirs(t)
 	g := newGateway()
 	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", g.handleHealthz)
 	mux.HandleFunc("/ws", g.handleWS(token))
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -84,6 +85,51 @@ func TestTokenRequired(t *testing.T) {
 	defer cancel()
 	if _, _, err := websocket.Dial(ctx, wsURL(srv, "wrong-token"), nil); err == nil {
 		t.Fatal("错误 token 居然握手成功，令牌门禁失效")
+	}
+}
+
+// TestVersion751 验证版本号与 APP 7.5.1 对齐：/healthz、WS hello、appVersion 都报告 7.5.1。
+func TestVersion751(t *testing.T) {
+	if serverVersion != "7.5.1" {
+		t.Fatalf("serverVersion = %q，期望 7.5.1", serverVersion)
+	}
+	srv := newTestServer(t, "tk")
+
+	resp, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("请求 /healthz 失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz 状态码 = %d，期望 200", resp.StatusCode)
+	}
+	var hz struct {
+		OK      bool   `json:"ok"`
+		Version string `json:"version"`
+		Methods int    `json:"methods"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&hz); err != nil {
+		t.Fatalf("解析 /healthz 失败: %v", err)
+	}
+	if !hz.OK || hz.Version != "7.5.1" || hz.Methods == 0 {
+		t.Fatalf("/healthz 结果不符: %+v", hz)
+	}
+
+	c := dial(t, wsURL(srv, "tk"))
+	hello := readMsg(t, c)
+	data, _ := hello["data"].(map[string]any)
+	if data["version"] != "7.5.1" {
+		t.Fatalf("hello version = %v，期望 7.5.1", data["version"])
+	}
+
+	send(t, c, map[string]any{"id": "v", "method": "appVersion"})
+	r := readMsg(t, c)
+	if r["ok"] != true {
+		t.Fatalf("appVersion 应成功，得到 %v", r)
+	}
+	result, _ := r["result"].(map[string]any)
+	if result["version"] != "7.5.1" {
+		t.Fatalf("appVersion version = %v，期望 7.5.1", result["version"])
 	}
 }
 

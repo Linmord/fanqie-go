@@ -48,13 +48,13 @@ import (
 	"fanqie-go/internal/webapi"
 )
 
-// serverVersion 版本号由构建时注入，源码里不留版本：
+// serverVersion 默认与 APP Ver 7.5.1 对齐，本机构建/直接 go build 即报告 7.5.1；
+// 构建时仍可用 ldflags 覆盖：
 //
-//	go build -ldflags "-X main.serverVersion=1.4.1" ./cmd/fanqie-server
+//	go build -ldflags "-X main.serverVersion=7.5.1" ./cmd/fanqie-server
 //
-// CI 用 tag 名注入（v1.4.1 → 1.4.1），本机构建不给就是 dev。
-// 这样发版只需要打 tag，不用再改动代码重新提交。
-var serverVersion = "dev"
+// CI 用 tag 名注入（v7.5.1 → 7.5.1），发版只需要打 tag。
+var serverVersion = "7.5.1"
 
 // methodFunc 是一个 WS 方法：入参为解好的 params，返回可直接 JSON 化的结果。
 type methodFunc func(map[string]any) (any, error)
@@ -67,6 +67,12 @@ type gateway struct {
 	token string
 	// remuxSource 仅用于测试注入 /drama-remux 的片源解析结果。
 	remuxSource func(videoID, quality string, hevcNative bool) (webapi.DramaSource, error)
+}
+
+// handleHealthz 返回网关健康状态与当前版本号。
+func (g *gateway) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, "{\"ok\":true,\"version\":%q,\"methods\":%d}\n", serverVersion, len(g.methods))
 }
 
 func newGateway() *gateway {
@@ -265,10 +271,7 @@ func main() {
 	g := newGateway()
 	g.token = tk
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, "{\"ok\":true,\"version\":%q,\"methods\":%d}\n", serverVersion, len(g.methods))
-	})
+	mux.HandleFunc("/healthz", g.handleHealthz)
 	mux.HandleFunc("/ws", g.handleWS(tk))
 	// 离线漫画的图片：下载时按 md5 落在 <root>/offline/images/<md5>.img，
 	// 这里按 md5 吐回去。文件名本身就是内容哈希，所以可以放心长缓存。

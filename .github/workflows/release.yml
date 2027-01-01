@@ -13,7 +13,7 @@ on:
       version:
         description: "手动构建时的版本号（如 2.0.0），不会创建 Release"
         required: false
-        default: "dev"
+        default: "7.5.1"
 
 permissions:
   contents: write
@@ -120,7 +120,7 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
           else
             VERSION="${{ inputs.version }}"
-            if [ -z "$VERSION" ]; then VERSION="dev"; fi
+            if [ -z "$VERSION" ]; then VERSION="7.5.1"; fi
           fi
           NAME="fanqie-server-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
           go build -trimpath -ldflags "-s -w -X main.serverVersion=${VERSION}" -o "out/${NAME}" ./cmd/fanqie-server
@@ -205,7 +205,7 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
           else
             VERSION="${{ inputs.version }}"
-            if [ -z "$VERSION" ]; then VERSION="dev"; fi
+            if [ -z "$VERSION" ]; then VERSION="7.5.1"; fi
           fi
           mkdir -p cmd/fanqie-app/bin out
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.serverVersion=${VERSION}" \
@@ -297,7 +297,7 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
           else
             VERSION="${{ inputs.version }}"
-            if [ -z "$VERSION" ]; then VERSION="dev"; fi
+            if [ -z "$VERSION" ]; then VERSION="7.5.1"; fi
           fi
           mkdir -p cmd/fanqie-app/bin out
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.serverVersion=${VERSION}" \

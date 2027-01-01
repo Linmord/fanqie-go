@@ -2,7 +2,7 @@
 # 用法：pwsh -File scripts\build-app.ps1
 # 产物：dist\fanqie-desktop.exe
 param(
-    [string]$Version = "dev"
+    [string]$Version = "7.5.1"
 )
 
 $ErrorActionPreference = "Stop"
