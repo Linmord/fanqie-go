@@ -116,36 +116,87 @@ func pickF(p map[string]any, keys ...string) float64 {
 	return 0
 }
 
+// searchPageParam 读取 search 的 page 参数（数字/字符串都容错），负数归零。
+func searchPageParam(p map[string]any) int64 {
+	page := int64(pickN(p, "page"))
+	if page < 0 {
+		page = 0
+	}
+	return page
+}
+
+func rpcInt64(v any) int64 {
+	switch t := v.(type) {
+	case int64:
+		return t
+	case int:
+		return int64(t)
+	default:
+		return int64(fcutil.Num(v))
+	}
+}
+
+// normalizeSearchRPCResult 统一 search RPC 返回 {books,total,hasMore,page}，
+// 兼容 App 结果、网页兜底（result 嵌套）与旧调用方字段。
+func normalizeSearchRPCResult(v any, page int64) map[string]any {
+	if page < 0 {
+		page = 0
+	}
+	res := map[string]any{"books": []any{}, "total": 0, "hasMore": false, "page": page}
+	r, _ := v.(map[string]any)
+	if r == nil {
+		return res
+	}
+	if inner, ok := r["result"].(map[string]any); ok {
+		if b, ok := inner["books"].([]any); ok {
+			res["books"] = b
+		}
+		if t, ok := inner["total"]; ok && t != nil {
+			res["total"] = t
+		}
+		if hm, ok := inner["hasMore"].(bool); ok {
+			res["hasMore"] = hm
+		}
+	}
+	if b, ok := r["books"].([]any); ok {
+		res["books"] = b
+	}
+	if t, ok := r["total"]; ok && t != nil {
+		res["total"] = t
+	}
+	if hm, ok := r["hasMore"].(bool); ok {
+		res["hasMore"] = hm
+	}
+	if p, ok := r["page"]; ok && p != nil {
+		res["page"] = rpcInt64(p)
+	}
+	if _, ok := r["hasMore"]; !ok && fcutil.StrOf(r["source"]) == "app" {
+		if books, ok := res["books"].([]any); ok {
+			res["hasMore"] = len(books) >= 10
+		}
+	}
+	if t, ok := res["total"]; !ok || t == nil {
+		if books, ok := res["books"].([]any); ok {
+			res["total"] = len(books)
+		}
+	}
+	return res
+}
+
 // nativeMethods 返回 camelCase 方法表，由 newGateway 合并进网关。
 func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m := map[string]methodFunc{}
 
 	// ---- 书城 ----
 
-	// search(query, page) → {books,total,hasMore}
+	// search(query, page) → {books,total,hasMore,page}
 	m["search"] = func(p map[string]any) (any, error) {
-		v, err := svc.Search(pickS(p, "query"))
+		page := searchPageParam(p)
+		v, err := svc.Search(pickS(p, "query"), page)
 		if err != nil {
 			return nil, err
 		}
-		res := map[string]any{"books": []any{}, "total": 0, "hasMore": false}
-		r, _ := v.(map[string]any)
-		if fcutil.StrOf(r["source"]) == "app" {
-			books := service.BookList(r["books"])
-			res["books"] = books
-			res["total"] = len(books)
-			// App 搜索每页 10 条，凑满一页就认为还有下一页
-			res["hasMore"] = len(books) >= 10
-			return res, nil
-		}
-		if inner, ok := r["result"].(map[string]any); ok {
-			if b, ok := inner["books"].([]any); ok {
-				res["books"] = b
-				res["total"] = inner["total"]
-				res["hasMore"] = inner["hasMore"]
-			}
-		}
-		return res, nil
+		return normalizeSearchRPCResult(v, page), nil
 	}
 
 	// bookDetail(bookId) → Book

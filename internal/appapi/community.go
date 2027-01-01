@@ -541,9 +541,156 @@ func (a *AppApi) CommunityTopicTagList(cookie string, req CommunityTopicTagListR
 	return plazaPayloadData(payload), nil
 }
 
-// CommunityHotSearch 尝试探测社区热搜榜候选接口（唯一未确认接口）。
+// communityGetVersionedFn 包级钩子便于单测模拟不同上游返回，无网络依赖。
+var communityGetVersionedFn = func(a *AppApi, template string, extra [][2]string, cookie string, ok func(payload map[string]any) bool) (map[string]any, string, error) {
+	return a.communityGetVersioned(template, extra, cookie, ok)
+}
+
+const (
+	communityHotSearchRankPath     = "/reading/bookapi/search/rank_list/v:version/"
+	communityHotSearchFallbackPath = "/reading/bookapi/search/hot-search/v:version/"
+)
+
+// hotSearchHasBoardPayload 判断 search/rank_list payload 是否包含真实社区榜单 cell。
+func hotSearchHasBoardPayload(payload map[string]any) bool {
+	if payload == nil {
+		return false
+	}
+	data, _ := payload["data"].([]any)
+	for _, raw := range data {
+		cm := asMap(raw)
+		if cm == nil {
+			continue
+		}
+		extra := asMap(cm["extra"])
+		topicData, _ := cm["topic_data"].([]any)
+		isCommunity := strings.TrimSpace(strOf(extra["type"])) == "community_hot_query_board"
+		if !isCommunity && numI64(cm["show_type"]) == 164 && len(topicData) > 0 {
+			isCommunity = true
+		}
+		if isCommunity && len(topicData) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hotSearchFirstStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s := strings.TrimSpace(strOf(m[k])); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func hotSearchBool(v any) bool {
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	if s, ok := v.(string); ok {
+		s = strings.ToLower(strings.TrimSpace(s))
+		return s == "1" || s == "true" || s == "yes"
+	}
+	return numI64(v) != 0
+}
+
+// normalizeHotSearchBoardPayload 把 search/hot-search 的扁平条目整形为
+// search/rank_list 的 community_hot_query_board cell，供 service 统一解析。
+// 该接口实测只有 tag_title/data/is_hot/tag_id 等字段，热度/讨论数缺失时保持空/0。
+func normalizeHotSearchBoardPayload(payload map[string]any) map[string]any {
+	if payload == nil {
+		return nil
+	}
+	var rawList []any
+	for _, key := range []string{"data", "search_tag_data", "searchTagData"} {
+		if arr, ok := payload[key].([]any); ok && len(arr) > 0 {
+			rawList = arr
+			break
+		}
+		if obj, ok := payload[key].(map[string]any); ok {
+			if arr := arrAt(obj, "list"); len(arr) > 0 {
+				rawList = arr
+				break
+			}
+		}
+	}
+	topicData := []any{}
+	for _, raw := range rawList {
+		m := asMap(raw)
+		if m == nil {
+			continue
+		}
+		title := hotSearchFirstStr(m, "tag_title", "title", "display_text", "display_text_v2", "text")
+		if title == "" {
+			continue
+		}
+		schema := hotSearchFirstStr(m, "url", "tag_url", "schema", "jump_url")
+		if schema == "" {
+			schema = hotSearchFirstStr(m, "data")
+		}
+		if schema == "" {
+			if dm := asMap(m["data"]); dm != nil {
+				schema = hotSearchFirstStr(dm, "url", "schema", "jump_url")
+			}
+		}
+		cover := hotSearchFirstStr(m, "cover", "picture", "pic_url", "topic_cover")
+		heat := hotSearchFirstStr(m, "heat_text", "heat_value", "heat", "hot_score", "hot_value", "score")
+		label := hotSearchFirstStr(m, "label", "tag")
+		if label == title {
+			label = ""
+		}
+		topicID := hotSearchFirstStr(m, "tag_id", "topic_id", "id")
+		commentCount := numI64(m["comment_count"])
+		if commentCount == 0 {
+			commentCount = numI64(m["discuss_count"])
+		}
+		desc := map[string]any{
+			"topic_id":            topicID,
+			"comment_count":       commentCount,
+			"is_operation_insert": false,
+			"is_hot_topic":        hotSearchBool(m["is_hot"]),
+			"topic_title":         title,
+		}
+		if cover != "" {
+			desc["topic_cover"] = cover
+		}
+		td := map[string]any{
+			"title":      title,
+			"heat_text":  heat,
+			"is_hot":     hotSearchBool(m["is_hot"]),
+			"url":        schema,
+			"label":      label,
+			"topic_desc": desc,
+		}
+		if cover != "" {
+			td["picture"] = cover
+		}
+		topicData = append(topicData, td)
+		if len(topicData) >= 50 {
+			break
+		}
+	}
+	if len(topicData) == 0 {
+		return nil
+	}
+	extra := map[string]any{"type": "community_hot_query_board"}
+	if u := hotSearchFirstStr(payload, "update_text", "update_date", "updateDate"); u != "" {
+		extra["update_text"] = u
+	}
+	return map[string]any{
+		"code": 0,
+		"data": []any{map[string]any{
+			"show_type":  164,
+			"extra":      extra,
+			"topic_data": topicData,
+		}},
+	}
+}
+
+// CommunityHotSearch 探测社区热搜榜：先试 search/rank_list show_type=164（对应 Lynx
+// 热议话题 cell_url 模板），失败或无真实榜单时回退到已实测可用的 search/hot-search。
 func (a *AppApi) CommunityHotSearch(cookie string) (map[string]any, error) {
-	// 社区热搜榜真实来源：search/rank_list show_type=164（对应 642 热议话题 cell_url 中的 Lynx 模板）。
 	extra := [][2]string{
 		{"show_type", "164"},
 		{"from_page", "ugc_plaza"},
@@ -551,9 +698,29 @@ func (a *AppApi) CommunityHotSearch(cookie string) (map[string]any, error) {
 		{"search_source", "55"},
 		{"from", "community_square"},
 	}
-	payload, _, err := a.communityGetVersioned("/reading/bookapi/search/rank_list/v:version/", extra, cookie, nil)
+	payload, _, err := communityGetVersionedFn(a, communityHotSearchRankPath, extra, cookie, nil)
+	if err == nil && hotSearchHasBoardPayload(payload) {
+		return payload, nil
+	}
+	fallbackExtra := [][2]string{
+		{"search_source", "59"},
+		{"from", "community_square"},
+		{"limit", "20"},
+	}
+	fbPayload, _, fbErr := communityGetVersionedFn(a, communityHotSearchFallbackPath, fallbackExtra, cookie, nil)
+	if fbErr == nil {
+		if normalized := normalizeHotSearchBoardPayload(fbPayload); normalized != nil {
+			return normalized, nil
+		}
+		if err == nil && payload != nil {
+			return payload, nil
+		}
+	}
 	if err != nil {
 		return nil, err
+	}
+	if fbErr != nil {
+		return nil, fbErr
 	}
 	return payload, nil
 }

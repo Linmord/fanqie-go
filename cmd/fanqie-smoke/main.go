@@ -1,5 +1,5 @@
 // fanqie-smoke 冒烟验证：对番茄真实接口打请求，验证 Go 移植层在真网络下的行为。
-// 用法: fanqie-smoke <websearch|appsearch|detail|content> [参数]
+// 用法: fanqie-smoke <websearch|appsearch|detail|content> [参数] [page]
 package main
 
 import (
@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"time"
 
@@ -19,7 +20,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("用法: fanqie-smoke <websearch|appsearch|detail|content> [参数]")
+		fmt.Println("用法: fanqie-smoke <websearch|appsearch|detail|content> [参数] [page]")
 		os.Exit(2)
 	}
 	root, err := os.UserConfigDir()
@@ -36,11 +37,12 @@ func main() {
 		printBooks(res)
 	case "appsearch":
 		q := argOr(os.Args, 2, "剑来")
+		page, _ := strconv.ParseInt(argOr(os.Args, 3, "0"), 10, 64)
 		api := appapi.New()
 		api.Warm()
-		res, err := api.SearchBooks(q)
+		res, err := api.SearchBooks(q, page)
 		must(err)
-		fmt.Println("== appapi.SearchBooks:", q, "==")
+		fmt.Printf("== appapi.SearchBooks: %s (page=%d) ==\n", q, page)
 		printBooks(res)
 	case "detail":
 		id := argOr(os.Args, 2, "")
@@ -59,7 +61,7 @@ func main() {
 		q := argOr(os.Args, 2, "剑来")
 		api := appapi.New()
 		api.Warm()
-		res, err := api.SearchBooks(q)
+		res, err := api.SearchBooks(q, 0)
 		must(err)
 		fmt.Println("[1/4] appapi.SearchBooks OK")
 		bookID := firstBookID(res)
@@ -317,6 +319,11 @@ func printBooks(res any) {
 	if !ok {
 		if m, isMap := v.(map[string]any); isMap {
 			arr, ok = m["books"].([]any)
+			if ok {
+				if p, exists := m["page"]; exists {
+					fmt.Printf("page=%v total=%v hasMore=%v\n", p, m["total"], m["hasMore"])
+				}
+			}
 		}
 	}
 	if !ok {
@@ -331,7 +338,7 @@ func printBooks(res any) {
 		}
 		m, _ := it.(map[string]any)
 		fmt.Printf("  [%d] %s / %s (book_id=%s)\n", i+1,
-			fcutil.StrOf(m["book_name"]), fcutil.StrOf(m["author"]), fcutil.StrOf(m["book_id"]))
+			firstStr(m, "title", "book_name"), fcutil.StrOf(m["author"]), firstStr(m, "id", "book_id", "bookId"))
 	}
 }
 

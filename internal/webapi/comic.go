@@ -2,7 +2,7 @@ package webapi
 
 // 书城「漫画」推荐。
 //
-// 漫画不是 cell 榜，而是书城 tab 流里的一页（/reading/bookapi/bookmall/tab/v1/）：
+// 漫画不是 cell 榜，而是书城 tab 流里的一页（/reading/bookapi/bookmall/tab/v/）：
 // 服务端在 tab_item 里给出 tab_type=9 的一页，它下面通常只有一个 show_type=187 的 cell，
 // 书目放在 book_data（不是 books），一次 20 本、没有 has_more，每请求一次都重新排。
 //

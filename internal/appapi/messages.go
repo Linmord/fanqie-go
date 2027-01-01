@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"fanqie-go/internal/fcutil"
 )
 
 const (
@@ -83,6 +85,9 @@ func apiCodeError(scope string, payload map[string]any) error {
 	}
 	if code == 103006 {
 		return errors.New("番茄登录已失效，请重新登录")
+	}
+	if code == 101015 {
+		return fmt.Errorf("%s失败（code=%d）：内容不可见或未登录，请登录后重试", scope, code)
 	}
 	if msg == "" {
 		msg = "上游返回错误"
@@ -210,7 +215,15 @@ func (a *AppApi) MsgNotifications(cookie string, groupType int, offset, count in
 	return a.msgGetJSON("/reading/msgapi/getnotification/v2/", extra, cookie)
 }
 
+// ugcConversationInfoSend 发送 UGC 会话信息请求（包级变量便于单测替换传输层）。
+var ugcConversationInfoSend = func(host, path string, device *Device, extra [][2]string, cookie string) (*fcutil.Resp, error) {
+	return v2SendAsCookieHeaders(host, path, device, extra, nil, msgTimeout, v2CommentVer, cookie, [][2]string{
+		{"Accept", "application/json"},
+	})
+}
+
 // UgcConversationInfo 调用 UGC 会话信息接口补群名/头像/人数（可能失败，由调用方决定降级）。
+// 先走 /v:version/，非 200 或业务失败时回退到抓包实测可用的 /v。
 func (a *AppApi) UgcConversationInfo(cookie, conID, conShortID string) (map[string]any, error) {
 	rd, err := a.ready()
 	if err != nil {
@@ -221,34 +234,48 @@ func (a *AppApi) UgcConversationInfo(cookie, conID, conShortID string) (map[stri
 		{"con_short_id", conShortID},
 		{"need_all_member", "false"},
 	}
-	res, err := v2SendAsCookieHeaders(MSG_HOST, "/reading/ugc/im/conversation_info/get/v:version/", &rd.Device, extra, nil, msgTimeout, v2CommentVer, cookie, [][2]string{
-		{"Accept", "application/json"},
-	})
-	if err != nil {
-		return nil, err
+	paths := []string{
+		"/reading/ugc/im/conversation_info/get/v:version/",
+		"/reading/ugc/im/conversation_info/get/v",
 	}
-	if res == nil || res.Status != http.StatusOK {
-		status := 0
-		if res != nil {
-			status = res.Status
+	var lastErr error
+	for _, path := range paths {
+		res, sendErr := ugcConversationInfoSend(MSG_HOST, path, &rd.Device, extra, cookie)
+		if sendErr != nil {
+			lastErr = sendErr
+			continue
 		}
-		return nil, httpStatusError("群聊信息接口", status)
+		if res == nil || res.Status != http.StatusOK {
+			status := 0
+			if res != nil {
+				status = res.Status
+			}
+			lastErr = httpStatusError("群聊信息接口", status)
+			continue
+		}
+		body := bytes.TrimSpace(decodeRespBody(res))
+		if len(body) == 0 || !bodyLooksJSON(body) {
+			lastErr = errors.New("群聊信息接口响应格式异常")
+			continue
+		}
+		payload, parseErr := parseJSONObjectBytes(body)
+		if parseErr != nil {
+			lastErr = parseErr
+			continue
+		}
+		if codeErr := apiCodeError("群聊信息接口", payload); codeErr != nil {
+			lastErr = codeErr
+			continue
+		}
+		if data, ok := payload["data"].(map[string]any); ok {
+			return data, nil
+		}
+		return map[string]any{}, nil
 	}
-	body := bytes.TrimSpace(decodeRespBody(res))
-	if len(body) == 0 || !bodyLooksJSON(body) {
-		return nil, errors.New("群聊信息接口响应格式异常")
+	if lastErr == nil {
+		lastErr = errors.New("群聊信息接口响应格式异常")
 	}
-	payload, err := parseJSONObjectBytes(body)
-	if err != nil {
-		return nil, err
-	}
-	if err := apiCodeError("群聊信息接口", payload); err != nil {
-		return nil, err
-	}
-	if data, ok := payload["data"].(map[string]any); ok {
-		return data, nil
-	}
-	return map[string]any{}, nil
+	return nil, lastErr
 }
 
 // queryEscape 供签名 helper 之外的直接 query 拼装使用。

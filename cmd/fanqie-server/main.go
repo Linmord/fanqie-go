@@ -85,7 +85,12 @@ func newGateway() *gateway {
 				return map[string]any{"pong": true, "time": time.Now().UTC().Format(time.RFC3339)}, nil
 			},
 			"search": func(p map[string]any) (any, error) {
-				return svc.Search(pickS(p, "query"))
+				page := searchPageParam(p)
+				v, err := svc.Search(pickS(p, "query"), page)
+				if err != nil {
+					return nil, err
+				}
+				return normalizeSearchRPCResult(v, page), nil
 			},
 			"bookDetail": func(p map[string]any) (any, error) {
 				return svc.BookDetail(pickS(p, "book_id", "bookId"))

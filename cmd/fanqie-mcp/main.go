@@ -50,7 +50,7 @@ func main() {
 		Name:        "search_books",
 		Description: "按书名或作者搜索番茄小说。返回书名、作者、分类、简介与 book_id，book_id 可直接传给其它工具。",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in searchArgs) (*mcp.CallToolResult, any, error) {
-		v, err := svc.Search(in.Query)
+		v, err := svc.Search(in.Query, 0)
 		return wrap(v, err)
 	})
 
