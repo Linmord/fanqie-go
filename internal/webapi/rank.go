@@ -44,6 +44,10 @@ type RankBoard struct {
 	sub    int64
 	algo   int64
 	gender int64
+	// 7.5.1 真包完整榜单：genre 为 genre_tab（2 小说/3 出版/4 短剧/5 漫剧/6 听书/7 短篇）。
+	genre   int
+	v75     bool
+	v75Home bool // 首页榜单卡片走 cell/change/v（无 v1），limit=16/show_type=511
 }
 
 var rankBoards = []RankBoard{
@@ -58,6 +62,41 @@ var rankBoards = []RankBoard{
 	{ID: "audio_hot", Name: "听书榜", Desc: "根据实时听书热度排行", Group: "main", cell: audioCellID, sub: 0, algo: audioHotAlgo, gender: 2},
 	{ID: "top", Name: "巅峰榜", Desc: "番茄综合得分排行", Group: "main"},
 	{ID: "random", Name: "换一批", Desc: "随机换一批热门书 | 每次不同", Group: "main"},
+
+	// ---- 7.5.1 真包完整榜单（cell_id=7098235271900037133；参数来自 2026-01 抓包）----
+	{ID: "novel_recommend", Name: "小说推荐榜", Desc: "小说完整榜单 | 推荐榜", Group: "v75", cell: audioCellID, algo: 101, genre: 2, v75: true},
+	{ID: "novel_finish", Name: "小说完本榜", Desc: "小说完整榜单 | 完本榜", Group: "v75", cell: audioCellID, algo: 100, genre: 2, v75: true},
+	{ID: "novel_new", Name: "小说新书榜", Desc: "小说完整榜单 | 新书榜", Group: "v75", cell: audioCellID, algo: 108, genre: 2, v75: true},
+	{ID: "novel_friend", Name: "书友榜", Desc: "小说完整榜单 | 书友榜", Group: "v75", cell: audioCellID, algo: 207, genre: 2, v75: true},
+	{ID: "novel_update", Name: "追更榜", Desc: "小说完整榜单 | 追更榜", Group: "v75", cell: audioCellID, algo: 109, genre: 2, v75: true},
+	{ID: "novel_dark_horse", Name: "小说黑马榜", Desc: "小说完整榜单 | 黑马榜", Group: "v75", cell: audioCellID, algo: 102, genre: 2, v75: true},
+	{ID: "novel_peak", Name: "小说巅峰榜", Desc: "小说完整榜单 | 巅峰榜", Group: "v75", cell: audioCellID, algo: 200, genre: 2, v75: true},
+	{ID: "novel_shortage", Name: "书荒榜", Desc: "小说完整榜单 | 书荒榜", Group: "v75", cell: audioCellID, algo: 208, genre: 2, v75: true},
+	{ID: "novel_gift", Name: "礼物榜", Desc: "小说完整榜单 | 礼物榜", Group: "v75", cell: audioCellID, algo: 188, genre: 2, v75: true},
+	{ID: "novel_read", Name: "阅读榜", Desc: "小说完整榜单 | 阅读榜", Group: "v75", cell: audioCellID, algo: 111, genre: 2, v75: true},
+	{ID: "novel_author", Name: "作者榜", Desc: "小说完整榜单 | 作者榜", Group: "v75", cell: audioCellID, algo: 205, genre: 2, v75: true},
+	{ID: "publish_rank", Name: "出版榜", Desc: "出版完整榜单", Group: "v75", cell: audioCellID, algo: 210, genre: 3, v75: true},
+	{ID: "drama_recommend", Name: "短剧推荐榜", Desc: "短剧完整榜单 | 推荐榜", Group: "v75", cell: audioCellID, algo: 503, genre: 4, v75: true},
+	{ID: "drama_hot", Name: "短剧热播榜", Desc: "短剧完整榜单 | 热播榜", Group: "v75", cell: audioCellID, algo: 504, genre: 4, v75: true},
+	{ID: "drama_new", Name: "短剧新剧榜", Desc: "短剧完整榜单 | 新剧榜", Group: "v75", cell: audioCellID, algo: 506, genre: 4, v75: true},
+	{ID: "drama_hot_search", Name: "短剧热搜榜", Desc: "短剧完整榜单 | 热搜榜", Group: "v75", cell: audioCellID, algo: 507, genre: 4, v75: true},
+	{ID: "drama_must", Name: "短剧必看榜", Desc: "短剧完整榜单 | 必看榜", Group: "v75", cell: audioCellID, algo: 510, genre: 4, v75: true},
+	{ID: "drama_collect", Name: "短剧收藏榜", Desc: "短剧完整榜单 | 收藏榜", Group: "v75", cell: audioCellID, algo: 511, genre: 4, v75: true},
+	{ID: "drama_adapt", Name: "短剧改编榜", Desc: "短剧完整榜单 | 改编榜", Group: "v75", cell: audioCellID, algo: 509, genre: 4, v75: true},
+	{ID: "manju_recommend", Name: "漫剧推荐榜", Desc: "漫剧完整榜单 | 推荐榜", Group: "v75", cell: audioCellID, algo: 550, genre: 5, v75: true},
+	{ID: "manju_hot", Name: "漫剧热播榜", Desc: "漫剧完整榜单 | 热播榜", Group: "v75", cell: audioCellID, algo: 552, genre: 5, v75: true},
+	{ID: "manju_new", Name: "漫剧新剧榜", Desc: "漫剧完整榜单 | 新剧榜", Group: "v75", cell: audioCellID, algo: 553, genre: 5, v75: true},
+	{ID: "manju_hot_search", Name: "漫剧热搜榜", Desc: "漫剧完整榜单 | 热搜榜", Group: "v75", cell: audioCellID, algo: 554, genre: 5, v75: true},
+	{ID: "manju_must", Name: "漫剧必看榜", Desc: "漫剧完整榜单 | 必看榜", Group: "v75", cell: audioCellID, algo: 555, genre: 5, v75: true},
+	{ID: "manju_collect", Name: "漫剧收藏榜", Desc: "漫剧完整榜单 | 收藏榜", Group: "v75", cell: audioCellID, algo: 556, genre: 5, v75: true},
+	{ID: "manju_adapt", Name: "漫剧改编榜", Desc: "漫剧完整榜单 | 改编榜", Group: "v75", cell: audioCellID, algo: 551, genre: 5, v75: true},
+	{ID: "audio_full_rank", Name: "听书完整榜", Desc: "听书完整榜单", Group: "v75", cell: audioCellID, algo: 201, genre: 6, v75: true},
+	{ID: "short_story_rank", Name: "短篇榜", Desc: "短篇完整榜单", Group: "v75", cell: audioCellID, algo: 601, genre: 7, v75: true},
+	{ID: "home_finish", Name: "首页完本榜", Desc: "书城首页榜单 | 完本榜", Group: "v75", cell: audioCellID, algo: 100, v75: true, v75Home: true},
+	{ID: "home_peak", Name: "首页巅峰榜", Desc: "书城首页榜单 | 巅峰榜", Group: "v75", cell: audioCellID, algo: 200, v75: true, v75Home: true},
+	{ID: "home_new", Name: "首页新书榜", Desc: "书城首页榜单 | 新书榜", Group: "v75", cell: audioCellID, algo: 108, v75: true, v75Home: true},
+	{ID: "home_manju", Name: "首页漫剧榜", Desc: "书城首页榜单 | 漫剧榜", Group: "v75", cell: audioCellID, algo: 550, genre: 5, v75: true, v75Home: true},
+	{ID: "home_drama", Name: "首页短剧榜", Desc: "书城首页榜单 | 短剧榜", Group: "v75", cell: audioCellID, algo: 502, genre: 4, v75: true, v75Home: true},
 }
 
 // GetRankBoards 榜单目录（不含书），前端据此渲染 tab。
@@ -114,7 +153,15 @@ func fetchRankCell(api *appapi.AppApi, b RankBoard, cookie string) (any, error) 
 	var best map[string]any
 	bestCount := -1
 	for attempt := 0; attempt < rankCellAttempts; attempt++ {
-		text, err := api.CellChange("/bookapi/bookmall/cell/change/v1/", rankCellParams(b), cookie)
+		path := "/bookapi/bookmall/cell/change/v1/"
+		params := rankCellParams(b)
+		if b.v75Home {
+			path = "/bookapi/bookmall/cell/change/v"
+			params = v75HomeRankParams(b)
+		} else if b.v75 {
+			params = v75FullRankParams(b)
+		}
+		text, err := api.CellChange(path, params, cookie)
 		if err != nil {
 			if best != nil {
 				return best, nil
@@ -144,15 +191,51 @@ func fetchRankCell(api *appapi.AppApi, b RankBoard, cookie string) (any, error) 
 				}
 			}
 		}
+		addVideo := func(it any) {
+			if n, ok := normalizeRankVideo(it, b); ok {
+				id := fcutil.StrOf(n["id"])
+				if id != "" && !seen[id] {
+					seen[id] = true
+					books = append(books, n)
+				}
+			}
+		}
+		addAuthor := func(it any) {
+			if n, ok := normalizeRankAuthor(it); ok {
+				id := fcutil.StrOf(n["id"])
+				if id != "" && !seen[id] {
+					seen[id] = true
+					books = append(books, n)
+				}
+			}
+		}
 		if cells, ok := at(view, "cell_data").([]any); ok {
 			for _, cellIt := range cells {
 				switch bd := at(cellIt, "book_data").(type) {
 				case []any:
 					for _, it := range bd {
-						addBook(it)
+						if b.v75 && b.ID == "novel_author" {
+							addAuthor(it)
+						} else {
+							addBook(it)
+						}
 					}
 				case map[string]any:
-					addBook(bd)
+					if b.v75 && b.ID == "novel_author" {
+						addAuthor(bd)
+					} else {
+						addBook(bd)
+					}
+				}
+				if vd := at(cellIt, "video_data"); vd != nil {
+					switch arr := vd.(type) {
+					case []any:
+						for _, it := range arr {
+							addVideo(it)
+						}
+					case map[string]any:
+						addVideo(arr)
+					}
 				}
 			}
 		}
@@ -167,6 +250,13 @@ func fetchRankCell(api *appapi.AppApi, b RankBoard, cookie string) (any, error) 
 		name := firstNonEmpty(fcutil.StrOf(at(first, "cell_name")), fcutil.StrOf(at(view, "cell_name")), b.Name)
 		// 个别 cell 没有 cell_alias，退回我们自己的说明
 		desc := firstNonEmpty(fcutil.StrOf(at(first, "cell_alias")), fcutil.StrOf(at(view, "cell_alias")), b.Desc)
+		if b.v75 {
+			// v75 完整榜单的 cell_name 统一是「排行榜」，用目录名更利于前端展示
+			name = b.Name
+			if alias := firstNonEmpty(fcutil.StrOf(at(first, "cell_alias")), fcutil.StrOf(at(view, "cell_alias"))); alias != "" {
+				desc = alias
+			}
+		}
 		result := map[string]any{
 			"id": b.ID, "name": name, "desc": desc,
 			"books": books, "total": len(books), "hasMore": false,
@@ -247,6 +337,173 @@ func audioHotRankParams() [][2]string {
 	}
 }
 
+// v75FullRankParams 复刻 7.5.1 真包完整榜单页请求（cell/change/v1/）。
+func v75FullRankParams(b RankBoard) [][2]string {
+	limit := "12"
+	mainAlgo, mainName := v75GenreMainAlgos(b.genre)
+	return [][2]string{
+		{"cell_id", audioCellID},
+		{"algo_type", fmt.Sprint(b.algo)},
+		{"genre_tab", fmt.Sprint(b.genre)},
+		{"genre_tab_list", "2,3,4,5,6,7"},
+		{"genre_tab_name_list", "小说,出版,短剧,漫剧,听书,短篇"},
+		{"rank_sub_info_id", fmt.Sprint(b.genre)},
+		{"rank_sub_info_type", "0"},
+		{"rank_list_style_type", "1"},
+		{"web_page_key", "common-rank-list-v1"},
+		{"web_page_version_code", "1"},
+		{"tab_type", "2"},
+		{"limit", limit},
+		{"offset", "0"},
+		{"client_req_type", "4"},
+		{"list_type", "daily"},
+		{"gender", "2"},
+		{"cell_gender", "2"},
+		{"gender_list_type", "1"},
+		{"list_gender", "1"},
+		{"support_gender_list", "true"},
+		{"book_type", "0"},
+		{"change_type", "1"},
+		{"main_algo_type", mainAlgo},
+		{"main_algo_name", mainName},
+	}
+}
+
+func v75GenreMainAlgos(genre int) (string, string) {
+	switch genre {
+	case 2:
+		return "101,100,108,207,109,102,200,208,188,111,205", "推荐榜,完本榜,新书榜,书友榜,追更榜,黑马榜,巅峰榜,书荒榜,礼物榜,阅读榜,作者榜"
+	case 3:
+		return "210", "出版榜"
+	case 4:
+		return "503,504,506,507,510,511,509", "推荐榜,热播榜,新剧榜,热搜榜,必看榜,收藏榜,改编榜"
+	case 5:
+		return "550,552,553,554,555,556,551", "推荐榜,热播榜,新剧榜,热搜榜,必看榜,收藏榜,改编榜"
+	case 6:
+		return "201", "听书榜"
+	case 7:
+		return "601", "短篇榜"
+	default:
+		return "", ""
+	}
+}
+
+// v75HomeRankParams 复刻 7.5.1 书城首页榜单卡片请求（cell/change/v，无 v1）。
+func v75HomeRankParams(b RankBoard) [][2]string {
+	return [][2]string{
+		{"cell_id", audioCellID},
+		{"cell_sub_id", "0"},
+		{"algo_type", fmt.Sprint(b.algo)},
+		{"rank_sub_info_id", "0"},
+		{"web_page_version_code", "0"},
+		{"tab_type", "2"},
+		{"limit", "16"},
+		{"offset", "0"},
+		{"client_req_type", "4"},
+		{"show_type", "511"},
+		{"gender", "2"},
+	}
+}
+
+// normalizeRankVideo 把短剧/漫剧榜的 video_data 转成前端 Book 形状。
+func normalizeRankVideo(v any, b RankBoard) (map[string]any, bool) {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return nil, false
+	}
+	if n, ok2 := normalizeDrama(v); ok2 {
+		n["type"] = "drama"
+		if pc := fcutil.Num(at(v, "play_cnt")); pc > 0 {
+			n["playCount"] = fcutil.NumJSON(pc)
+		}
+		if n["description"] == "" {
+			n["description"] = fcutil.StrOf(at(v, "video_desc"))
+		}
+		if b.genre == 5 {
+			n["manju"] = true
+			n["type"] = "manju"
+		}
+		return n, true
+	}
+	vid := firstNonEmpty(fcutil.StrOf(at(v, "vid")), fcutil.StrOf(at(v, "series_id")))
+	title := firstNonEmpty(fcutil.StrOf(at(v, "title")), fcutil.StrOf(at(v, "series_title")))
+	if vid == "" && title == "" {
+		return nil, false
+	}
+	out := map[string]any{
+		"id":            firstNonEmpty(fcutil.StrOf(at(v, "series_id")), vid),
+		"title":         title,
+		"author":        fcutil.StrOf(at(v, "copyright")),
+		"cover":         fcutil.StrOf(at(v, "cover")),
+		"description":   fcutil.StrOf(at(v, "video_desc")),
+		"category":      fcutil.StrOf(at(v, "category")),
+		"status":        "连载中",
+		"latestChapter": "",
+		"drama":         true,
+		"seriesId":      fcutil.StrOf(at(v, "series_id")),
+		"vid":           fcutil.StrOf(at(v, "vid")),
+		"episodeCount":  int(fcutil.Num(at(v, "episode_cnt"))),
+		"episodeMs":     fcutil.Num(at(v, "duration")),
+		"score":         fcutil.StrOf(at(v, "score")),
+	}
+	if pc := fcutil.Num(at(v, "play_cnt")); pc > 0 {
+		out["playCount"] = fcutil.NumJSON(pc)
+		out["readCount"] = fcutil.NumJSON(pc)
+	}
+	out["type"] = "drama"
+	if b.genre == 5 {
+		out["manju"] = true
+		out["type"] = "manju"
+	}
+	return out, true
+}
+
+// normalizeRankAuthor 把作者榜条目（book_data 无 book_id，带 original_author_infos）转成作者卡。
+func normalizeRankAuthor(v any) (map[string]any, bool) {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		return nil, false
+	}
+	var info map[string]any
+	if arr, ok := at(v, "original_author_infos").([]any); ok && len(arr) > 0 {
+		if first, ok := arr[0].(map[string]any); ok {
+			info = first
+		}
+	}
+	if info == nil {
+		return nil, false
+	}
+	aid := firstNonEmpty(fcutil.StrOf(at(info, "AuthorIdStr")), fcutil.StrOf(at(info, "AuthorId")), fcutil.StrOf(at(info, "author_id_str")), fcutil.StrOf(at(info, "author_id")))
+	name := firstNonEmpty(fcutil.StrOf(at(info, "AuthorName")), fcutil.StrOf(at(info, "author_name")))
+	if aid == "" && name == "" {
+		return nil, false
+	}
+	tags := ""
+	if arr, ok := at(v, "recommend_tags").([]any); ok {
+		parts := make([]string, 0, len(arr))
+		for _, x := range arr {
+			if s := strings.TrimSpace(fcutil.StrOf(x)); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		tags = strings.Join(parts, ",")
+	}
+	out := map[string]any{
+		"id":          aid,
+		"type":        "author",
+		"title":       firstNonEmpty(name, fcutil.StrOf(at(v, "book_name"))),
+		"name":        firstNonEmpty(name, fcutil.StrOf(at(v, "book_name"))),
+		"author":      firstNonEmpty(name, fcutil.StrOf(at(v, "book_name"))),
+		"cover":       fcutil.StrOf(at(v, "avatar_url")),
+		"avatar":      fcutil.StrOf(at(v, "avatar_url")),
+		"bookTitle":   fcutil.StrOf(at(v, "book_name")),
+		"description": fcutil.StrOf(at(v, "abstract")),
+		"tags":        tags,
+		"isAuthor":    true,
+	}
+	return out, true
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if v != "" {
@@ -276,6 +533,7 @@ func normalizeRankBook(v any) (map[string]any, bool) {
 	}
 	out := map[string]any{
 		"id":            id,
+		"type":          "book",
 		"title":         fcutil.StrOf(at(v, "book_name")),
 		"author":        fcutil.StrOf(at(v, "author")),
 		"cover":         fcutil.StrOf(at(v, "thumb_url")),
@@ -312,15 +570,21 @@ func normalizeRankBook(v any) (map[string]any, bool) {
 	}
 	if appapi.IsDramaInfo(m) {
 		out["drama"] = true
+		out["type"] = "drama"
 		out["seriesId"] = id
 	} else if appapi.IsComicInfoStrict(m) {
 		out["comic"] = true
+		out["type"] = "comic"
 		if layout := appapi.ComicLayout(m); layout != "" {
 			out["comicLayout"] = layout
 		}
 	} else if strings.TrimSpace(fcutil.StrOf(at(v, "book_type"))) != "1" &&
 		strings.TrimSpace(fcutil.StrOf(at(v, "genre"))) == "1" {
 		out["comicCandidate"] = true
+		out["type"] = "comic"
+	}
+	if strings.TrimSpace(fcutil.StrOf(at(v, "book_type"))) == "1" {
+		out["type"] = "audio"
 	}
 	return out, true
 }

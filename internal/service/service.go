@@ -1011,8 +1011,8 @@ func (s *Service) CommentList(itemID, bookID string, paraIndex int64, cursor str
 }
 
 // BookReviews 书评列表（只读）；sort 支持 all/latest/likes/long，未知值回退全部。
-// 旧抓包仅确认 sort=1（全部/热门）；latest 映射 TimeDesc=3（UgcSortEnum 确认），
-// likes/long 暂无抓包证据，先回退 sort=1。
+// 7.5.1 真包抓包确认：all=sort1+fold_type1；latest=sort3+fold_type0；
+// likes 无 sort、business_param.tag_id=888273007；long 无 sort、tag_id=-5888420563323975634。
 func (s *Service) BookReviews(bookID, sort, cursor string, count int64) (any, error) {
 	id := strings.TrimSpace(bookID)
 	if id == "" {
@@ -1024,7 +1024,7 @@ func (s *Service) BookReviews(bookID, sort, cursor string, count int64) (any, er
 	if count > 50 {
 		count = 50
 	}
-	v, err := s.api.BookReviews(id, strings.TrimSpace(cursor), bookReviewSortValue(sort), count, account.GetCookieHeader())
+	v, err := s.api.BookReviewsBySort(id, strings.TrimSpace(cursor), sort, count, account.GetCookieHeader())
 	if err != nil {
 		return nil, fmt.Errorf("取书评失败: %w", err)
 	}

@@ -209,6 +209,24 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return out, nil
 	}
 
+	// searchTab(query, tab?, offset?, count?, passback?) → 7.5.1 搜索分类真实结果
+	// tab 支持 all/community/drama/manju/comic/audio/book/buybook/fulltext/user（或数字 tab_type）。
+	m["searchTab"] = func(p map[string]any) (any, error) {
+		offset := int64(pickN(p, "offset"))
+		if _, ok := p["offset"]; !ok {
+			if _, hasPage := p["page"]; hasPage {
+				offset = int64(pickN(p, "page")) * 10
+			}
+		}
+		return svc.SearchTab(
+			pickS(p, "query", "keyword", "q"),
+			pickS(p, "tab", "tabType", "tab_type", "type"),
+			offset,
+			int64(pickN(p, "count")),
+			pickS(p, "passback", "pass_back"),
+		)
+	}
+
 	// bookDetail(bookId) → Book
 	// 在线成功就顺手留一份本地快照；失败时先读快照，再退到离线记录拼出来的详情。
 	// 没有这层兜底，整本书明明已经下到本地，断网打开详情页却显示「书籍不存在」。
@@ -611,6 +629,46 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["userReviews"] = func(p map[string]any) (any, error) {
 		return svc.UserReviews(
 			pickS(p, "userId", "user_id", "uid"), pickS(p, "cursor"), pickN(p, "count"),
+		)
+	}
+	// authorProfile(userId, offset?, count?) → {userId, profile, books, total, hasMore, nextOffset}
+	m["authorProfile"] = func(p map[string]any) (any, error) {
+		return svc.AuthorProfile(
+			pickS(p, "userId", "user_id", "uid", "authorId", "author_id"),
+			int64(pickN(p, "offset")), int64(pickN(p, "count")),
+		)
+	}
+	// userProfileTab(userId, tab, cursor?, count?) → {userId, tab, tabType, items, cursor, hasMore, total, tabs, subTabs}
+	// tab: reviews(18)|creation(17)|discussion(19)|author(2)
+	m["userProfileTab"] = func(p map[string]any) (any, error) {
+		return svc.UserProfileTab(
+			pickS(p, "userId", "user_id", "uid"),
+			pickS(p, "tab", "tabType", "tab_type", "type"),
+			pickS(p, "cursor"), int64(pickN(p, "count")),
+		)
+	}
+	// userCreation(userId, cursor?, count?) → 用户主页「创作」tab
+	m["userCreation"] = func(p map[string]any) (any, error) {
+		return svc.UserProfileTab(
+			pickS(p, "userId", "user_id", "uid"), "creation",
+			pickS(p, "cursor"), int64(pickN(p, "count")),
+		)
+	}
+	// userDiscussion(userId, cursor?, count?) → 用户主页「讨论」tab
+	m["userDiscussion"] = func(p map[string]any) (any, error) {
+		return svc.UserProfileTab(
+			pickS(p, "userId", "user_id", "uid"), "discussion",
+			pickS(p, "cursor"), int64(pickN(p, "count")),
+		)
+	}
+	// audioFeed(offset?, cellId?, planId?, sessionId?, algoType?) → 书城「听书」频道 feed
+	m["audioFeed"] = func(p map[string]any) (any, error) {
+		return svc.AudioFeed(
+			int64(pickN(p, "offset")),
+			pickS(p, "cellId", "cell_id"),
+			pickS(p, "planId", "plan_id"),
+			pickS(p, "sessionId", "session_id"),
+			int64(pickN(p, "algoType", "algo_type")),
 		)
 	}
 	m["commentAdd"] = func(p map[string]any) (any, error) {

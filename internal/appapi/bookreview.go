@@ -33,27 +33,71 @@ var bookReviewBookInfo = func(a *AppApi, id string) (any, error) {
 	return a.BookInfo(id)
 }
 
-// BookReviews 书评列表（只读）。sort: 1 全部/热门（默认），3 最新。
+// BookReviewSortModes 是书评页四种真实排序（2026-01 7.5.1 抓包确认）：
+//   - all：全部，sort=1，fold_type=1
+//   - latest：最新，sort=3，fold_type=0
+//   - likes：最多赞，不传 sort，fold_type=0 + business_param.tag_id=888273007
+//   - long：长评，不传 sort，fold_type=0 + business_param.tag_id=-5888420563323975634
+const (
+	bookReviewSortTagLikes = "888273007"
+	bookReviewSortTagLong  = "-5888420563323975634"
+)
+
+// NormalizeBookReviewSortMode 归一化书评排序参数。
+func NormalizeBookReviewSortMode(sort string) string {
+	s := strings.ToLower(strings.TrimSpace(sort))
+	switch s {
+	case "likes", "like", "most_liked", "mostliked", "digg", "hot_like", "最多赞", "最热", "热评":
+		return "likes"
+	case "long", "long_review", "longreview", "长评":
+		return "long"
+	case "latest", "new", "newest", "time", "time_desc", "3", "最新":
+		return "latest"
+	default:
+		return "all"
+	}
+}
+
+// BookReviews 书评列表（旧签名兼容）：sort: 1 全部/热门（默认），3 最新。
 // 返回 {items, cursor, hasMore, total}；cursor 原样回传 common_list_info.cursor。
 func (a *AppApi) BookReviews(bookID, cursor string, sort int64, count int64, cookie string) (any, error) {
+	mode := "all"
+	if sort == 3 {
+		mode = "latest"
+	}
+	return a.BookReviewsBySort(bookID, cursor, mode, count, cookie)
+}
+
+// BookReviewsBySort 按真实排序模式取书评（all/latest/likes/long）。
+func (a *AppApi) BookReviewsBySort(bookID, cursor, sort string, count int64, cookie string) (any, error) {
 	id := strings.TrimSpace(bookID)
 	if id == "" {
 		return nil, errors.New("book_id 不能为空")
 	}
-	if sort != 3 {
-		sort = 1
-	}
+	mode := NormalizeBookReviewSortMode(sort)
 	if count <= 0 {
 		count = bookReviewDefaultCount
 	}
 	if count > bookReviewMaxCount {
 		count = bookReviewMaxCount
 	}
-	data, err := a.bookReviewsData(id, strings.TrimSpace(cursor), sort, count, cookie)
+	data, err := a.bookReviewsDataMode(id, strings.TrimSpace(cursor), mode, count, cookie)
 	if err != nil {
 		return nil, err
 	}
-	return parseBookReviewsData(data), nil
+	out := parseBookReviewsData(data)
+	out["sort"] = mode
+	return out, nil
+}
+
+// BookReviewSorts 书评排序目录，供前端渲染筛选 chips。
+func BookReviewSorts() []any {
+	return []any{
+		map[string]any{"key": "all", "name": "全部"},
+		map[string]any{"key": "latest", "name": "最新"},
+		map[string]any{"key": "likes", "name": "最多赞"},
+		map[string]any{"key": "long", "name": "长评"},
+	}
 }
 
 // BookReviewSummary 书评摘要：score 取详情真实字段，点评数取书评列表 total；
@@ -86,39 +130,77 @@ func (a *AppApi) BookReviewSummary(bookID, cookie string) (any, error) {
 		"scoreCount":    fcutil.NumJSON(total),
 		"dist":          []any{},
 		"distAvailable": false,
+		"distNote":      "APP 7.5.1 只提供总分与点评数，未发现评分分布接口",
+		"sorts":         BookReviewSorts(),
 	}, nil
 }
 
 func (a *AppApi) bookReviewsData(bookID, cursor string, sort, count int64, cookie string) (any, error) {
-	body := marshalBody(map[string]any{
-		"business_param": map[string]any{
-			"book_id":                           bookID,
-			"comment_sort_debug":                false,
-			"end_offset_time":                   0,
-			"hit_interaction_data_migration_ab": false,
-			"is_last_episode":                   false,
-			"item_count":                        0,
-			"max_item_count":                    0,
-			"need_count":                        false,
-			"need_danmaku_occlusion_face_data":  false,
-			"outflow_comment_count":             0,
-			"para_index":                        0,
-			"playlet_consume_duration_ms":       0,
-			"playlet_item_consume_duration_ms":  0,
-			"read_item_count":                   0,
-			"req_type":                          0,
-			"start_offset_time":                 0,
-			"playlet_item_duration":             0,
-		},
-		"comment_source": bookReviewCommentSource,
-		"comment_type":   bookReviewCommentType,
-		"count":          count,
-		"group_id":       bookID,
-		"group_type":     bookReviewGroupType,
-		"server_channel": bookReviewChannel,
-		"sort":           sort,
-		"cursor":         cursor,
-	})
+	mode := "all"
+	if sort == 3 {
+		mode = "latest"
+	}
+	return a.bookReviewsDataMode(bookID, cursor, mode, count, cookie)
+}
+
+func (a *AppApi) bookReviewsDataMode(bookID, cursor, mode string, count int64, cookie string) (any, error) {
+	foldType := 0
+	tagID := ""
+	switch mode {
+	case "latest":
+		foldType = 0
+	case "likes":
+		foldType = 0
+		tagID = bookReviewSortTagLikes
+	case "long":
+		foldType = 0
+		tagID = bookReviewSortTagLong
+	default:
+		foldType = 1
+	}
+	bp := map[string]any{
+		"book_id":                           bookID,
+		"comment_sort_debug":                false,
+		"end_offset_time":                   0,
+		"fold_type":                         foldType,
+		"hit_interaction_data_migration_ab": false,
+		"is_last_episode":                   false,
+		"item_count":                        0,
+		"max_item_count":                    0,
+		"need_count":                        true,
+		"need_danmaku_occlusion_face_data":  false,
+		"outflow_comment_count":             0,
+		"para_index":                        0,
+		"playlet_consume_duration_ms":       0,
+		"playlet_item_consume_duration_ms":  0,
+		"read_item_count":                   0,
+		"req_type":                          0,
+		"start_offset_time":                 0,
+		"tag_type":                          0,
+		"playlet_item_duration":             0,
+	}
+	if tagID != "" {
+		bp["tag_id"] = tagID
+	}
+	bodyMap := map[string]any{
+		"aid":               AID,
+		"business_param":    bp,
+		"comment_source":    bookReviewCommentSource,
+		"comment_type":      bookReviewCommentType,
+		"compliance_status": 0,
+		"count":             count,
+		"group_id":          bookID,
+		"group_type":        bookReviewGroupType,
+		"server_channel":    bookReviewChannel,
+		"cursor":            cursor,
+	}
+	// 最多赞/长评走 tag_id 标签，不带 sort 字段（带 sort 会被当作普通排序）。
+	if mode == "all" {
+		bodyMap["sort"] = 1
+	} else if mode == "latest" {
+		bodyMap["sort"] = 3
+	}
+	body := marshalBody(bodyMap)
 	paths := []string{
 		fmt.Sprintf("/comment/list/%s/v1/", bookID),
 		fmt.Sprintf("/comment/list/%s/v1", bookID),

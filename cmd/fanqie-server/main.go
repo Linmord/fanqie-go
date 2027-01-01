@@ -167,6 +167,18 @@ func newGateway() *gateway {
 			"recommend": func(map[string]any) (any, error) {
 				return svc.Recommend()
 			},
+			"search_tab": func(p map[string]any) (any, error) {
+				return svc.SearchTab(pickS(p, "query"), pickS(p, "tab"), int64(pickN(p, "offset")), int64(pickN(p, "count")), pickS(p, "passback"))
+			},
+			"author_profile": func(p map[string]any) (any, error) {
+				return svc.AuthorProfile(pickS(p, "user_id", "userId"), int64(pickN(p, "offset")), int64(pickN(p, "count")))
+			},
+			"user_profile_tab": func(p map[string]any) (any, error) {
+				return svc.UserProfileTab(pickS(p, "user_id", "userId"), pickS(p, "tab"), pickS(p, "cursor"), int64(pickN(p, "count")))
+			},
+			"audio_feed": func(p map[string]any) (any, error) {
+				return svc.AudioFeed(int64(pickN(p, "offset")), pickS(p, "cell_id", "cellId"), pickS(p, "plan_id", "planId"), pickS(p, "session_id", "sessionId"), int64(pickN(p, "algo_type", "algoType")))
+			},
 		},
 	}
 	for name, fn := range nativeMethods(svc) {
@@ -710,7 +722,8 @@ func (g *gateway) dispatch(ctx context.Context, raw []byte, send func(any) error
 }
 
 var coalesceReadMethods = map[string]struct{}{
-	"search": {}, "bookDetail": {}, "chapters": {}, "chapterContent": {},
+	"search": {}, "searchTab": {}, "authorProfile": {}, "userProfileTab": {}, "userCreation": {}, "userDiscussion": {}, "audioFeed": {},
+	"bookDetail": {}, "chapters": {}, "chapterContent": {},
 	"categories": {}, "ranking": {}, "recommend": {}, "rankBoards": {}, "rankBoard": {},
 	"commentStats": {}, "commentList": {}, "commentReplies": {}, "commentEmojis": {}, "emojis": {},
 	"bookReviews": {}, "bookReviewSummary": {}, "bookReviewReplies": {},
