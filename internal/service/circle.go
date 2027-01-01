@@ -258,18 +258,28 @@ func (s *Service) CircleList(category, cursor string, limit int, refresh bool) (
 		return nil, fmt.Errorf("加载圈子列表失败: %w", err)
 	}
 	categories, cells := parseCircleSquareCells(square)
+	// 追加「我订阅的」分类（category=mine），支持复用 circleList 查看已同步圈子。
+	categories = append(categories, CircleCategory{ID: "mine", Title: "我订阅的"})
 	result := &CircleListResult{
 		Categories:       categories,
 		SelectedCategory: strings.TrimSpace(category),
 		Circles:          []CircleInfo{},
 	}
-	if len(categories) == 0 {
-		return result, nil
-	}
 	selected := result.SelectedCategory
-	if selected == "" {
+	if selected == "" && len(categories) > 0 {
 		selected = categories[0].ID
 		result.SelectedCategory = selected
+	}
+	if selected == "mine" || selected == "subscribed" || selected == "my" {
+		circles, next, hasMore, _ := circleSubscribedPage(square, cursor, int64(limit))
+		result.SelectedCategory = "mine"
+		result.Circles = circles
+		result.HasMore = hasMore
+		result.Cursor = next
+		return result, nil
+	}
+	if len(categories) == 0 {
+		return result, nil
 	}
 	idx := -1
 	for i, c := range categories {

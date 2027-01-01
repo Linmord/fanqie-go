@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -58,6 +59,8 @@ type CommunityCard struct {
 	Text         string              `json:"text"`
 	AuthorName   string              `json:"authorName"`
 	AuthorAvatar string              `json:"authorAvatar"`
+	AuthorID     string              `json:"authorId,omitempty"`
+	UserID       string              `json:"userId,omitempty"`
 	Cover        string              `json:"cover"`
 	Images       []string            `json:"images"`
 	ReplyCount   int64               `json:"replyCount"`
@@ -144,6 +147,8 @@ type CommunityPostDetail struct {
 	PostType     int64               `json:"postType"`
 	AuthorName   string              `json:"authorName"`
 	AuthorAvatar string              `json:"authorAvatar"`
+	AuthorID     string              `json:"authorId,omitempty"`
+	UserID       string              `json:"userId,omitempty"`
 	Time         int64               `json:"time"`
 	ReplyCount   int64               `json:"replyCount"`
 	DiggCount    int64               `json:"diggCount"`
@@ -245,6 +250,10 @@ type CommunityHotSearchItem struct {
 	TagID        string `json:"tagId,omitempty"`
 	TagType      int    `json:"tagType,omitempty"`
 	Data         string `json:"data,omitempty"`
+	Query        string `json:"query,omitempty"`
+	TabType      int    `json:"tabType,omitempty"`
+	SearchSource string `json:"searchSource,omitempty"`
+	Source       int    `json:"source,omitempty"`
 }
 
 // CommunityHotSearchResult 是 communityHotSearch 的返回结构。
@@ -265,12 +274,15 @@ type CommunitySearchCueResult struct {
 // CommunitySearchResult 是 communitySearch 的返回结构。
 // 上游暂无 total，字段省略；失败时返回 items=[] 与明确的 message 降级。
 type CommunitySearchResult struct {
-	Query      string          `json:"query"`
-	Items      []CommunityCard `json:"items"`
-	HasMore    bool            `json:"hasMore"`
-	NextOffset int64           `json:"nextOffset"`
-	Total      int64           `json:"total,omitempty"`
-	Message    string          `json:"message,omitempty"`
+	Query        string          `json:"query"`
+	Items        []CommunityCard `json:"items"`
+	HasMore      bool            `json:"hasMore"`
+	NextOffset   int64           `json:"nextOffset"`
+	Total        int64           `json:"total,omitempty"`
+	Message      string          `json:"message,omitempty"`
+	Source       string          `json:"source,omitempty"`
+	SearchSource string          `json:"searchSource,omitempty"`
+	TabType      int             `json:"tabType,omitempty"`
 }
 
 // ---- 脱敏与通用小工具 ----
@@ -560,6 +572,8 @@ func communityCardFromPost(p map[string]any) CommunityCard {
 		Text:         text,
 		AuthorName:   authorName,
 		AuthorAvatar: authorAvatar,
+		AuthorID:     communityAuthorID(p),
+		UserID:       communityAuthorID(p),
 		Cover:        cover,
 		Images:       images,
 		ReplyCount:   mInt(mFirstAny(p["reply_cnt"], p["reply_count"])),
@@ -2260,6 +2274,7 @@ func normalizeCommunityHotSearch(payload map[string]any) CommunityHotSearchResul
 		}
 		schema := mFirst(mStr(td["url"]), mStr(desc["topic_schema"]), mStr(desc["schema"]))
 		cover := mFirst(mStr(td["picture"]), mStr(desc["topic_cover"]))
+		hq, htab, hsrc, hsource := parseHotWordSchema(schema)
 		items = append(items, CommunityHotSearchItem{
 			Rank:         i + 1,
 			Title:        title,
@@ -2273,6 +2288,10 @@ func normalizeCommunityHotSearch(payload map[string]any) CommunityHotSearchResul
 			URL:          schema,
 			TopicID:      mStr(desc["topic_id"]),
 			Cover:        cover,
+			Query:        hq,
+			TabType:      htab,
+			SearchSource: hsrc,
+			Source:       hsource,
 		})
 		if len(items) >= 50 {
 			break
@@ -2566,3 +2585,66 @@ func (s *Service) CommunitySearch(query string, offset int64, limit int) Communi
 
 // 保证 encoding/json 在仅解析 map 的场景也被引用（UseNumber 兼容）
 var _ = json.Number("")
+
+// communityAuthorID 从帖子/评论的作者结构里取真实 userId（base_info/user_id 或 user_id）。
+func communityAuthorID(p map[string]any) string {
+	if p == nil {
+		return ""
+	}
+	for _, key := range []string{"user_info", "author_info", "author", "user"} {
+		u := mMap(p[key])
+		if u == nil {
+			continue
+		}
+		if id := mFirst(mStr(u["user_id"]), mStr(u["userId"]), mStr(u["uid"])); id != "" {
+			return id
+		}
+		if base := mMap(u["base_info"]); base != nil {
+			if id := mFirst(mStr(base["user_id"]), mStr(base["userId"]), mStr(base["uid"])); id != "" {
+				return id
+			}
+		}
+	}
+	return mFirst(mStr(p["user_id"]), mStr(p["author_id"]), mStr(p["userId"]))
+}
+
+// parseHotWordSchema 从热搜跳转 schema 解析 APP 的搜索词与搜索上下文。
+func parseHotWordSchema(schema string) (query string, tabType int, searchSource string, source int) {
+	schema = strings.TrimSpace(schema)
+	if schema == "" {
+		return
+	}
+	i := strings.Index(schema, "?")
+	if i < 0 {
+		return
+	}
+	q, err := url.ParseQuery(schema[i+1:])
+	if err != nil {
+		return
+	}
+	query = strings.TrimSpace(q.Get("directQueryWord"))
+	if query == "" {
+		query = strings.TrimSpace(q.Get("query"))
+	}
+	if v := strings.TrimSpace(q.Get("directTabType")); v != "" {
+		if n, nerr := strconv.Atoi(v); nerr == nil {
+			tabType = n
+		}
+	}
+	searchSource = strings.TrimSpace(q.Get("search_source"))
+	if v := strings.TrimSpace(q.Get("source")); v != "" {
+		if n, nerr := strconv.Atoi(v); nerr == nil {
+			source = n
+		}
+	}
+	return
+}
+
+// CommunitySearchWithOptions 在社区搜索基础上补充 APP 热搜上下文（source/searchSource/tabType）。
+func (s *Service) CommunitySearchWithOptions(query string, offset int64, limit int, source, searchSource string, tabType int) CommunitySearchResult {
+	res := s.CommunitySearch(query, offset, limit)
+	res.Source = "community"
+	res.SearchSource = strings.TrimSpace(searchSource)
+	res.TabType = tabType
+	return res
+}

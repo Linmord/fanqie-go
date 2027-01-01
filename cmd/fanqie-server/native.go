@@ -180,6 +180,11 @@ func normalizeSearchRPCResult(v any, page int64) map[string]any {
 			res["total"] = len(books)
 		}
 	}
+	for _, k := range []string{"type", "source", "note"} {
+		if v, ok := r[k]; ok && v != nil {
+			res[k] = v
+		}
+	}
 	return res
 }
 
@@ -192,11 +197,16 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	// search(query, page) → {books,total,hasMore,page}
 	m["search"] = func(p map[string]any) (any, error) {
 		page := searchPageParam(p)
-		v, err := svc.Search(pickS(p, "query"), page)
+		searchType := service.NormalizeSearchType(pickS(p, "type", "searchType", "search_type", "tab"))
+		v, err := svc.SearchTyped(pickS(p, "query"), page, searchType)
 		if err != nil {
 			return nil, err
 		}
-		return normalizeSearchRPCResult(v, page), nil
+		out := normalizeSearchRPCResult(v, page)
+		if _, ok := out["type"]; !ok {
+			out["type"] = searchType
+		}
+		return out, nil
 	}
 
 	// bookDetail(bookId) → Book
@@ -558,6 +568,50 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 	m["bookReviewSummary"] = func(p map[string]any) (any, error) {
 		return svc.BookReviewSummary(pickS(p, "bookId", "book_id"))
+	}
+	// bookReviewLike(bookId, reviewId, liked|action) → {liked, likedCount, status, bookId, reviewId}
+	m["bookReviewLike"] = func(p map[string]any) (any, error) {
+		liked := false
+		if action := strings.ToLower(strings.TrimSpace(pickS(p, "action"))); action != "" {
+			switch action {
+			case "like", "digg", "agree":
+				liked = true
+			case "unlike", "undigg", "cancel", "cancel_like":
+				liked = false
+			default:
+				return nil, errors.New("action 只能是 like 或 unlike")
+			}
+		} else if _, ok := p["liked"]; ok {
+			liked = pickB(p, "liked", "like")
+		} else {
+			return nil, errors.New("liked 或 action 参数不能为空")
+		}
+		return svc.BookReviewLike(
+			pickS(p, "bookId", "book_id"), pickS(p, "reviewId", "review_id", "commentId", "comment_id"), liked,
+		)
+	}
+	// bookReviewReplies(reviewId, bookId?, cursor?, count?) → {items,cursor,hasMore,total}
+	m["bookReviewReplies"] = func(p map[string]any) (any, error) {
+		return svc.BookReviewReplies(
+			pickS(p, "reviewId", "review_id", "commentId", "comment_id"), pickS(p, "cursor"), pickN(p, "count"),
+		)
+	}
+	// userProfile(userId?) → 公开资料；userId 为空/self 表示当前登录用户
+	m["userProfile"] = func(p map[string]any) (any, error) {
+		return svc.UserProfile(pickS(p, "userId", "user_id", "uid"))
+	}
+	// userBookshelf(userId?, cursor?, count?, tabName?) → {items,filters,total,cursor,hasMore}
+	m["userBookshelf"] = func(p map[string]any) (any, error) {
+		return svc.UserBookshelf(
+			pickS(p, "userId", "user_id", "uid"), pickS(p, "cursor"), pickN(p, "count"),
+			pickS(p, "tabName", "tab_name", "tab"),
+		)
+	}
+	// userReviews(userId?, cursor?, count?) → {items,cursor,hasMore,total}
+	m["userReviews"] = func(p map[string]any) (any, error) {
+		return svc.UserReviews(
+			pickS(p, "userId", "user_id", "uid"), pickS(p, "cursor"), pickN(p, "count"),
+		)
 	}
 	m["commentAdd"] = func(p map[string]any) (any, error) {
 		return svc.CommentAdd(
@@ -1025,6 +1079,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["circleList"] = func(p map[string]any) (any, error) {
 		return svc.CircleList(pickS(p, "category"), pickS(p, "cursor"), pickN(p, "limit"), pickB(p, "refresh"))
 	}
+	// circleSync(cursor?, count?) → 当前账号已订阅/同步圈子 {items,cursor,hasMore,total}
+	m["circleSync"] = func(p map[string]any) (any, error) {
+		return svc.CircleSync(pickS(p, "cursor"), pickN(p, "count", "limit"))
+	}
 	m["circleFeed"] = func(p map[string]any) (any, error) {
 		return svc.CircleFeed(
 			pickS(p, "forumId", "forum_id"),
@@ -1107,11 +1165,14 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return svc.CommunitySearchCue(pickB(p, "login")), nil
 	}
 	m["communitySearch"] = func(p map[string]any) (any, error) {
-		query := strings.TrimSpace(pickS(p, "query", "keyword", "word"))
+		query := strings.TrimSpace(pickS(p, "query", "keyword", "word", "hotword"))
 		if query == "" {
 			return nil, errors.New("query 不能为空")
 		}
-		return svc.CommunitySearch(query, int64(pickN(p, "offset")), pickN(p, "limit")), nil
+		return svc.CommunitySearchWithOptions(
+			query, int64(pickN(p, "offset")), pickN(p, "limit"),
+			pickS(p, "source"), pickS(p, "searchSource", "search_source"), pickN(p, "tabType", "tab_type"),
+		), nil
 	}
 
 	return m

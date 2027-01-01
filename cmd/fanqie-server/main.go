@@ -86,11 +86,16 @@ func newGateway() *gateway {
 			},
 			"search": func(p map[string]any) (any, error) {
 				page := searchPageParam(p)
-				v, err := svc.Search(pickS(p, "query"), page)
+				searchType := service.NormalizeSearchType(pickS(p, "type", "searchType", "search_type", "tab"))
+				v, err := svc.SearchTyped(pickS(p, "query"), page, searchType)
 				if err != nil {
 					return nil, err
 				}
-				return normalizeSearchRPCResult(v, page), nil
+				out := normalizeSearchRPCResult(v, page)
+				if _, ok := out["type"]; !ok {
+					out["type"] = searchType
+				}
+				return out, nil
 			},
 			"bookDetail": func(p map[string]any) (any, error) {
 				return svc.BookDetail(pickS(p, "book_id", "bookId"))
@@ -708,7 +713,9 @@ var coalesceReadMethods = map[string]struct{}{
 	"search": {}, "bookDetail": {}, "chapters": {}, "chapterContent": {},
 	"categories": {}, "ranking": {}, "recommend": {}, "rankBoards": {}, "rankBoard": {},
 	"commentStats": {}, "commentList": {}, "commentReplies": {}, "commentEmojis": {}, "emojis": {},
-	"bookReviews": {}, "bookReviewSummary": {},
+	"bookReviews": {}, "bookReviewSummary": {}, "bookReviewReplies": {},
+	"userProfile": {}, "userBookshelf": {}, "userReviews": {},
+	"circleSync": {}, "communitySearch": {}, "communityHotSearch": {},
 	"audioTones": {}, "audioOrigin": {}, "audioTimepoints": {}, "narrationCatalog": {},
 	"narrationScript": {}, "narrationCues": {}, "narrationEpisodeLocation": {},
 	"dramaTimePoint": {}, "dramaProbe": {}, "dramaProbeBatch": {}, "dramaPlay": {}, "dramaCommentFeed": {}, "dramaReplyFeed": {},
