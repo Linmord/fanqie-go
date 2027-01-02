@@ -541,38 +541,75 @@ func normalizeSearchUser(u map[string]any, item map[string]any) map[string]any {
 	return out
 }
 
+// searchHLFromTopic 优先从话题项自身（topic_data 子项，真实位置）读取高亮，
+// 再回退到底层 cell（兼容不同 tab 布局）。
+func searchHLFromTopic(t, item map[string]any, field string, rich bool) string {
+	pick := func(m map[string]any) string {
+		if rich {
+			return searchHLRich(m, field)
+		}
+		return searchHL(m, field)
+	}
+	if v := pick(t); v != "" {
+		return v
+	}
+	if v := pick(item); v != "" {
+		return v
+	}
+	if rich {
+		if v := searchHL(t, field); v != "" {
+			return v
+		}
+		return searchHL(item, field)
+	}
+	return ""
+}
+
 func normalizeSearchTopic(t map[string]any, item map[string]any) map[string]any {
 	desc := mMap(t["topic_desc"])
-	title := firstNonEmptyStr(mStr(t["title"]), mStr(desc["topic_title"]), searchHL(item, "title"))
-	id := firstNonEmptyStr(mStr(desc["topic_id"]), mStr(t["recommend_group_id"]))
+	if desc == nil {
+		desc = map[string]any{}
+	}
+	title := firstNonEmptyStr(mStr(desc["topic_title"]), mStr(t["title"]), searchHLFromTopic(t, item, "title", false))
+	id := firstNonEmptyStr(mStr(desc["topic_id"]), mStr(t["recommend_group_id"]), mStr(t["title"]))
 	if id == "" && title == "" {
 		return nil
+	}
+	abstract := firstNonEmptyStr(mStr(desc["topic_content"]), mStr(desc["pure_content"]))
+	cover := firstNonEmptyStr(mStr(desc["topic_cover"]), mStr(desc["expand_topic_cover"]))
+	hlTitle := firstNonEmptyStr(searchHLFromTopic(t, item, "title", true), searchHLFromTopic(t, item, "title", false))
+	hlContent := firstNonEmptyStr(searchHLFromTopic(t, item, "content", true), searchHLFromTopic(t, item, "content", false))
+	if hlContent == "" {
+		hlContent = firstNonEmptyStr(searchHLFromTopic(t, item, "abstract", true), searchHLFromTopic(t, item, "abstract", false))
 	}
 	out := map[string]any{
 		"type":              "community",
 		"id":                id,
-		"topicId":           mStr(desc["topic_id"]),
+		"topicId":           firstNonEmptyStr(mStr(desc["topic_id"]), id),
 		"recommendGroupId":  mStr(t["recommend_group_id"]),
 		"title":             title,
-		"abstract":          firstNonEmptyStr(mStr(desc["topic_content"]), mStr(desc["pure_content"])),
-		"cover":             mStr(desc["topic_cover"]),
-		"highlightTitle":    searchHL(item, "title"),
-		"highlightAbstract": searchHL(item, "abstract"),
-	}
-	if n := mNum(desc["comment_count"]); n > 0 {
-		out["commentCount"] = fcutil.NumJSON(n)
-	}
-	if n := mNum(desc["visit_count"]); n > 0 {
-		out["visitCount"] = fcutil.NumJSON(n)
+		"topicTitle":        title,
+		"abstract":          abstract,
+		"content":           abstract,
+		"cover":             cover,
+		"highlightTitle":    hlTitle,
+		"highlightAbstract": hlContent,
+		"highlightContent":  hlContent,
+		"commentCount":      fcutil.NumJSON(mNum(desc["comment_count"])),
+		"visitCount":        fcutil.NumJSON(mNum(desc["visit_count"])),
+		"likedCount":        fcutil.NumJSON(mNum(desc["digg_count"])),
 	}
 	if n := mNum(desc["with_book_count"]); n > 0 {
 		out["withBookCount"] = fcutil.NumJSON(n)
 	}
-	if n := mNum(desc["digg_count"]); n > 0 {
-		out["likedCount"] = fcutil.NumJSON(n)
-	}
 	if s := mStr(desc["user_id"]); s != "" {
 		out["userId"] = s
+	}
+	if s := firstNonEmptyStr(mStr(desc["user_name"]), mStr(desc["author_name"]), mStr(desc["nickname"])); s != "" {
+		out["userName"] = s
+	}
+	if s := mStr(desc["topic_schema"]); s != "" {
+		out["schema"] = s
 	}
 	return out
 }

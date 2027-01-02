@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -1231,6 +1232,71 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 			query, int64(pickN(p, "offset")), pickN(p, "limit"),
 			pickS(p, "source"), pickS(p, "searchSource", "search_source"), pickN(p, "tabType", "tab_type"),
 		), nil
+	}
+
+	// ---- r4：社区话题搜索（与 APP 搜索页「社区」tab 同源，tab_type=4） ----
+	m["communityTopicSearch"] = func(p map[string]any) (any, error) {
+		query := strings.TrimSpace(pickS(p, "query", "keyword", "word"))
+		if query == "" {
+			return nil, errors.New("query 不能为空")
+		}
+		offset := pickN(p, "offset")
+		passback := pickS(p, "passback", "cursor")
+		if passback != "" && offset == 0 {
+			if n, err := strconv.ParseInt(strings.TrimSpace(passback), 10, 64); err == nil && n > 0 {
+				offset = int(n)
+			}
+		}
+		return svc.CommunityTopicSearch(query, int64(offset), passback)
+	}
+
+	// ---- r4：社区/圈子帖子详情评论链路与互动写接口 ----
+	m["postCommentList"] = func(p map[string]any) (any, error) {
+		postID := pickS(p, "postId", "post_id", "groupId", "group_id")
+		if postID == "" {
+			return nil, errors.New("postId 不能为空")
+		}
+		return svc.PostCommentsWithBook(postID, pickS(p, "bookId", "book_id", "forumBookId", "forum_book_id"), pickS(p, "cursor"), pickN(p, "count"))
+	}
+	m["postCommentReplies"] = func(p map[string]any) (any, error) {
+		postID := pickS(p, "postId", "post_id", "groupId", "group_id")
+		if postID == "" {
+			return nil, errors.New("postId 不能为空")
+		}
+		return svc.PostCommentReplies(postID, pickS(p, "commentId", "comment_id"), pickS(p, "bookId", "book_id", "forumBookId", "forum_book_id"), pickS(p, "cursor"), pickN(p, "count"))
+	}
+	m["postCommentAdd"] = func(p map[string]any) (any, error) {
+		return svc.PostCommentAdd(
+			pickS(p, "postId", "post_id", "groupId", "group_id"),
+			pickS(p, "bookId", "book_id", "forumBookId", "forum_book_id"),
+			pickS(p, "text", "content"),
+		)
+	}
+	m["postCommentReply"] = func(p map[string]any) (any, error) {
+		return svc.PostCommentReply(
+			pickS(p, "postId", "post_id", "groupId", "group_id"),
+			pickS(p, "commentId", "comment_id", "replyToCommentId", "reply_to_comment_id"),
+			pickS(p, "userId", "user_id", "toUserId", "to_user_id", "replyToUserId", "reply_to_userid"),
+			pickS(p, "replyId", "reply_id", "toReplyId", "to_reply_id"),
+			pickS(p, "bookId", "book_id", "forumBookId", "forum_book_id"),
+			pickS(p, "text", "content"),
+		)
+	}
+	m["postCommentDelete"] = func(p map[string]any) (any, error) {
+		isReply := pickB(p, "isReply", "is_reply")
+		if dt := pickN(p, "dataType", "data_type"); dt == 9 {
+			isReply = true
+		}
+		return svc.PostCommentDelete(pickS(p, "commentId", "comment_id", "replyId", "reply_id"), isReply, pickS(p, "serviceId", "service_id"))
+	}
+	m["postLike"] = func(p map[string]any) (any, error) {
+		return svc.PostLike(pickS(p, "postId", "post_id"), pickB(p, "like", "liked"))
+	}
+	m["postCommentLike"] = func(p map[string]any) (any, error) {
+		return svc.PostCommentLike(pickS(p, "commentId", "comment_id"), pickB(p, "like", "liked"))
+	}
+	m["userFollow"] = func(p map[string]any) (any, error) {
+		return svc.UserFollow(pickS(p, "userId", "user_id", "authorId", "author_id", "uid", "relativeId", "relative_id"), pickB(p, "follow", "followed"))
 	}
 
 	return m

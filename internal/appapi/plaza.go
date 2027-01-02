@@ -192,15 +192,46 @@ func (a *AppApi) PlazaPostDetail(cookie, postID string) (map[string]any, error) 
 		return nil, errors.New("缺少帖子 ID")
 	}
 	body, _ := json.Marshal(map[string]any{
+		"aid":        1967,
 		"group_ids":  []string{postID},
 		"group_type": 3,
-		"source":     0,
+		"source":     8,
 	})
 	return a.plazaPostJSON("/novel/articleapi/post_data/multi_get/v1/", body, cookie)
 }
 
 // PlazaPostComments 调用评论列表接口，返回 data 对象。
 func (a *AppApi) PlazaPostComments(cookie, postID, cursor string, count int) (map[string]any, error) {
+	return a.PlazaPostCommentsWithBook(cookie, postID, "", cursor, count)
+}
+
+// communityBusinessParam 构造社区/圈子帖子评论相关的 business_param（与 APP 抓包字段一致）。
+func communityBusinessParam(bookID string, paraIndex int64) map[string]any {
+	return map[string]any{
+		"author_user_id":                    "",
+		"book_id":                           bookID,
+		"comment_sort_debug":                false,
+		"end_offset_time":                   0,
+		"hit_interaction_data_migration_ab": false,
+		"is_last_episode":                   false,
+		"item_count":                        0,
+		"max_item_count":                    0,
+		"need_count":                        true,
+		"need_danmaku_occlusion_face_data":  false,
+		"outflow_comment_count":             0,
+		"para_index":                        paraIndex,
+		"playlet_consume_duration_ms":       0,
+		"playlet_item_consume_duration_ms":  0,
+		"read_item_count":                   0,
+		"req_type":                          0,
+		"start_offset_time":                 0,
+		"playlet_item_duration":             0,
+		"related_album_id":                  0,
+	}
+}
+
+// PlazaPostCommentsWithBook 调用评论列表接口（可带 book_id），返回 data 对象。
+func (a *AppApi) PlazaPostCommentsWithBook(cookie, postID, bookID, cursor string, count int) (map[string]any, error) {
 	postID = strings.TrimSpace(postID)
 	if postID == "" {
 		return nil, errors.New("缺少帖子 ID")
@@ -211,37 +242,53 @@ func (a *AppApi) PlazaPostComments(cookie, postID, cursor string, count int) (ma
 	if count > 50 {
 		count = 50
 	}
-	business := map[string]any{
-		"author_user_id":                    "",
-		"book_id":                           "",
-		"comment_sort_debug":                false,
-		"end_offset_time":                   0,
-		"hit_interaction_data_migration_ab": false,
-		"insert_comment_ids":                []string{},
-		"is_last_episode":                   false,
-		"item_count":                        0,
-		"max_item_count":                    0,
-		"need_count":                        true,
-		"need_danmaku_occlusion_face_data":  false,
-		"outflow_comment_count":             0,
-		"para_index":                        0,
-		"playlet_consume_duration_ms":       0,
-		"playlet_item_consume_duration_ms":  0,
-		"read_item_count":                   0,
-		"req_type":                          0,
-		"start_offset_time":                 0,
-		"playlet_item_duration":             0,
-	}
+	business := communityBusinessParam(strings.TrimSpace(bookID), 0)
+	delete(business, "related_album_id")
+	business["insert_comment_ids"] = []string{}
 	body, _ := json.Marshal(map[string]any{
-		"business_param": business,
-		"comment_source": 5,
-		"comment_type":   11,
-		"count":          count,
-		"cursor":         cursor,
-		"group_id":       postID,
-		"group_type":     3,
-		"server_channel": 35,
+		"aid":               1967,
+		"business_param":    business,
+		"comment_source":    5,
+		"comment_type":      11,
+		"compliance_status": 0,
+		"count":             count,
+		"cursor":            cursor,
+		"group_id":          postID,
+		"group_type":        3,
+		"server_channel":    35,
 	})
-	path := "/novel/commentapi/comment/list/" + url.PathEscape(postID) + "/v1"
+	path := "/novel/commentapi/comment/list/" + url.PathEscape(postID) + "/v1/"
+	return a.plazaPostJSON(path, body, cookie)
+}
+
+// PlazaCommentReplies 调用回复列表接口（/novel/commentapi/reply/list/{commentID}/v1/），返回 data 对象。
+func (a *AppApi) PlazaCommentReplies(cookie, postID, commentID, bookID, cursor string, count int) (map[string]any, error) {
+	commentID = strings.TrimSpace(commentID)
+	if commentID == "" {
+		return nil, errors.New("缺少评论 ID")
+	}
+	if count <= 0 {
+		count = 20
+	}
+	if count > 50 {
+		count = 50
+	}
+	business := communityBusinessParam(strings.TrimSpace(bookID), 0)
+	delete(business, "related_album_id")
+	business["insert_comment_ids"] = []string{}
+	body, _ := json.Marshal(map[string]any{
+		"aid":               1967,
+		"business_param":    business,
+		"comment_id":        commentID,
+		"comment_source":    5,
+		"comment_type":      11,
+		"compliance_status": 0,
+		"count":             count,
+		"cursor":            cursor,
+		"group_id":          strings.TrimSpace(postID),
+		"group_type":        3,
+		"server_channel":    35,
+	})
+	path := "/novel/commentapi/reply/list/" + url.PathEscape(commentID) + "/v1/"
 	return a.plazaPostJSON(path, body, cookie)
 }

@@ -728,7 +728,7 @@ var coalesceReadMethods = map[string]struct{}{
 	"commentStats": {}, "commentList": {}, "commentReplies": {}, "commentEmojis": {}, "emojis": {},
 	"bookReviews": {}, "bookReviewSummary": {}, "bookReviewReplies": {},
 	"userProfile": {}, "userBookshelf": {}, "userReviews": {},
-	"circleSync": {}, "communitySearch": {}, "communityHotSearch": {},
+	"circleSync": {}, "communitySearch": {}, "communityHotSearch": {}, "communityTopicSearch": {}, "postCommentList": {}, "postCommentReplies": {},
 	"audioTones": {}, "audioOrigin": {}, "audioTimepoints": {}, "narrationCatalog": {},
 	"narrationScript": {}, "narrationCues": {}, "narrationEpisodeLocation": {},
 	"dramaTimePoint": {}, "dramaProbe": {}, "dramaProbeBatch": {}, "dramaPlay": {}, "dramaCommentFeed": {}, "dramaReplyFeed": {},

@@ -59,7 +59,7 @@ func (a *AppApi) CircleForumDetail(cookie, forumID string) (map[string]any, erro
 	}
 	return a.plazaGetJSON("/reading/ugc/forum/detail/v:version/", [][2]string{
 		{"forum_id", forumID},
-		{"source_type", strconv.Itoa(21)}, // SourcePageType.CategoryForumPage
+		{"source_type", strconv.Itoa(29)}, // APP 7.5.1 圈子详情页实测值（原 21 仍兼容）
 		{"last_enter_time", "0"},
 		{"query_gender", "0"},
 	}, cookie)

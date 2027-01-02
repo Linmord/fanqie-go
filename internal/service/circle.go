@@ -22,6 +22,7 @@ type CircleCategory struct {
 // CircleInfo 是圈子/话题圈的基础信息与统计。
 type CircleInfo struct {
 	ID              string `json:"id"`
+	ForumID         string `json:"forumId,omitempty"`
 	Name            string `json:"name"`
 	Avatar          string `json:"avatar"`
 	Description     string `json:"description"`
@@ -133,6 +134,7 @@ func normalizeCircleForum(f map[string]any) CircleInfo {
 	schema := mFirst(mStr(f["schema"]), mStr(fc["schema"]))
 	return CircleInfo{
 		ID:              id,
+		ForumID:         id,
 		Name:            name,
 		Avatar:          avatar,
 		Description:     description,
@@ -398,7 +400,7 @@ func normalizeCirclePostData(p map[string]any, forumID string) (FeedItem, bool) 
 			}
 		}
 	}
-	for _, subKey := range []string{"common", "expand", "stat"} {
+	for _, subKey := range []string{"common", "expand", "stat", "user_action"} {
 		sub := mMap(inner[subKey])
 		if sub == nil {
 			sub = mMap(p[subKey])
@@ -447,6 +449,15 @@ func normalizeCircleTopic(tp map[string]any, forumID string) (FeedItem, bool) {
 		text = parsed
 	}
 	authorName, authorAvatar := mUserInfo(tp, "user_info", "author", "author_info")
+	author := mAuthorInfo(tp, "user_info", "author", "author_info")
+	if author != nil {
+		if authorName == "" {
+			authorName = author.Nickname
+		}
+		if authorAvatar == "" {
+			authorAvatar = author.Avatar
+		}
+	}
 	cover := mHTTPURL(
 		mCoverURL(tp["topic_cover"]), mCoverURL(tp["expand_topic_cover"]),
 		mCoverURL(tp["cover"]), mCoverURL(tp["cover_url"]),
@@ -470,23 +481,41 @@ func normalizeCircleTopic(tp map[string]any, forumID string) (FeedItem, bool) {
 	if id == "" && title == "" && text == "" {
 		return FeedItem{}, false
 	}
+	replyCount := mInt(mFirstAny(
+		tp["comment_count"], tp["reply_count"], tp["reply_cnt"], tp["discussion_count"],
+	))
+	diggCount := mInt(mFirstAny(tp["digg_count"], tp["like_count"], tp["digg_cnt"]))
+	liked := mBool(mFirstAny(tp["has_digg"], tp["user_digg"], tp["is_liked"], tp["liked"]))
+	authorID := ""
+	if author != nil {
+		authorID = author.UserID
+	}
 	return FeedItem{
 		Type:         "post",
+		Kind:         "topic",
 		ID:           id,
+		TopicID:      id,
 		Title:        title,
 		Text:         text,
 		AuthorName:   authorName,
 		AuthorAvatar: authorAvatar,
+		AuthorID:     authorID,
+		UserID:       authorID,
+		Author:       author,
+		User:         author,
 		Cover:        cover,
-		ReplyCount: mInt(mFirstAny(
-			tp["comment_count"], tp["reply_count"], tp["reply_cnt"], tp["discussion_count"],
-		)),
-		DiggCount:  mInt(mFirstAny(tp["digg_count"], tp["like_count"], tp["digg_cnt"])),
-		CreateTime: mSeconds(mFirstAny(tp["create_time"], tp["create_timestamp"], tp["timestamp"])),
-		Images:     images,
-		Books:      books,
-		Schema:     mFirst(mStr(tp["topic_schema"]), mStr(tp["schema"])),
-		ForumID:    mFirst(mStr(tp["forum_id"]), forumID),
+		ReplyCount:   replyCount,
+		DiggCount:    diggCount,
+		LikedCount:   diggCount,
+		CommentCount: replyCount,
+		IsLiked:      liked,
+		Liked:        liked,
+		CreateTime:   mSeconds(mFirstAny(tp["create_time"], tp["create_timestamp"], tp["timestamp"])),
+		Images:       images,
+		Books:        books,
+		Schema:       mFirst(mStr(tp["topic_schema"]), mStr(tp["schema"])),
+		ForumID:      mFirst(mStr(tp["forum_id"]), forumID),
+		GroupID:      id,
 	}, true
 }
 
@@ -539,7 +568,7 @@ func (s *Service) CircleFeed(forumID, sort, cursor string, limit int, refresh bo
 	forumID = strings.TrimSpace(forumID)
 	sort = normalizeCircleSort(sort)
 	result := &CircleFeedResult{
-		Forum: CircleInfo{ID: forumID},
+		Forum: CircleInfo{ID: forumID, ForumID: forumID},
 		Items: []FeedItem{},
 		Sort:  sort,
 	}
@@ -578,9 +607,9 @@ func (s *Service) CircleFeed(forumID, sort, cursor string, limit int, refresh bo
 	}
 	if merr != nil {
 		if derr != nil {
-			return result, nil
+			return nil, fmt.Errorf("加载圈子内容失败: %s", safeErrText(merr))
 		}
-		return &CircleFeedResult{Forum: result.Forum, Items: []FeedItem{}, Sort: sort, Cursor: "", HasMore: false}, nil
+		return nil, fmt.Errorf("加载圈子内容失败: %s", safeErrText(merr))
 	}
 	if result.Forum.ID == "" {
 		result.Forum.ID = forumID
