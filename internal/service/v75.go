@@ -120,6 +120,20 @@ func (s *Service) SearchTab(query, tab string, offset int64, count int64, passba
 		items := make([]any, 0, len(data))
 		seen := map[string]bool{}
 		normalizeSearchTabData(data, st, 0, &items, seen, 30)
+		// 上游会在结果里混入「相关搜索」等聚合提示 cell（无有效 book_id/series_id），
+		// 不能当作书籍条目塞进 items；这里再兜底过滤一次，避免前端渲染出伪书。
+		filtered := make([]any, 0, len(items))
+		for _, raw := range items {
+			it := mMap(raw)
+			if it == nil {
+				continue
+			}
+			if strings.TrimSpace(mStr(it["title"])) == "相关搜索" {
+				continue
+			}
+			filtered = append(filtered, raw)
+		}
+		items = filtered
 		if len(items) > 30 {
 			items = items[:30]
 		}
@@ -317,22 +331,29 @@ func normalizeSearchTabData(data []any, tabType, depth int, out *[]any, seen map
 			continue
 		}
 		// 兜底：保留 cell 基本信息，避免结构化字段不认识时丢失条目。
+		// 但「相关搜索」提示 cell、以及既无 book_id 也无 series_id 的聚合提示 cell 必须剔除，
+		// 它们不是可点击的书籍/短剧条目。
 		title := firstNonEmptyStr(mStr(mMap(mMap(it["search_high_light"])["title"])["text"]), mStr(it["cell_name"]))
-		if title != "" {
-			key := "c:" + title
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			*out = append(*out, map[string]any{
-				"type":     searchTabBookType(tabType),
-				"id":       mStr(it["book_id"]),
-				"title":    title,
-				"abstract": mStr(it["cell_abstract"]),
-				"cover":    "",
-				"cellName": mStr(it["cell_name"]),
-			})
+		if title == "" || strings.TrimSpace(title) == "相关搜索" {
+			continue
 		}
+		cellID := firstNonEmptyStr(mStr(it["book_id"]), mStr(it["series_id"]))
+		if cellID == "" {
+			continue
+		}
+		key := "c:" + title
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		*out = append(*out, map[string]any{
+			"type":     searchTabBookType(tabType),
+			"id":       cellID,
+			"title":    title,
+			"abstract": mStr(it["cell_abstract"]),
+			"cover":    "",
+			"cellName": mStr(it["cell_name"]),
+		})
 	}
 }
 

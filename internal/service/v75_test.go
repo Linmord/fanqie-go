@@ -99,3 +99,38 @@ func TestNormalizeAuthorBookAndAudioFeedBook(t *testing.T) {
 		t.Fatalf("normalizeAudioBook unexpected: %#v", a)
 	}
 }
+
+func TestNormalizeSearchTabDropsRelatedSearchHints(t *testing.T) {
+	data := []any{
+		map[string]any{
+			"cell_name": "相关搜索",
+			"search_high_light": map[string]any{
+				"title": map[string]any{"text": "相关搜索"},
+			},
+		},
+		map[string]any{"cell_name": "相关搜索"},
+		// 聚合提示 cell：没有 book_id/series_id，也无结构化数据
+		map[string]any{"cell_name": "大家都在搜", "cell_abstract": "序列 吃神者"},
+		map[string]any{
+			"book_id": "b1",
+			"book_data": []any{map[string]any{
+				"book_id": "b1", "book_name": "序列：吃神者", "author": "不要大脑要小脑",
+			}},
+		},
+	}
+	out := []any{}
+	seen := map[string]bool{}
+	normalizeSearchTabData(data, 11, 0, &out, seen, 30)
+	if len(out) != 1 {
+		t.Fatalf("want 1 real item after filtering hints, got %d: %#v", len(out), out)
+	}
+	it := out[0].(map[string]any)
+	if it["id"] != "b1" || it["title"] != "序列：吃神者" {
+		t.Fatalf("unexpected real item: %#v", it)
+	}
+	for _, raw := range out {
+		if m := raw.(map[string]any); mStr(m["title"]) == "相关搜索" {
+			t.Fatalf("相关搜索 hint leaked into items: %#v", m)
+		}
+	}
+}
