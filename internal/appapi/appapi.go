@@ -653,12 +653,38 @@ func marshalBody(v any) []byte {
 	return b
 }
 
-// SearchBooks 搜索书（只取第一页）（对应 appapi.rs search_books）
+// searchBooksPath 搜索书接口路径。历史抓包与实测均为无尾斜杠的 /v；
+// 带尾斜杠的 /v/ 会返回 404。
+const searchBooksPath = "/bookapi/search/page/v"
+
+func searchBooksExtra(query string, page int64) [][2]string {
+	if page < 0 {
+		page = 0
+	}
+	offset := strconv.FormatInt(page*10, 10)
+	extra := [][2]string{
+		{"query", query},
+		{"offset", offset},
+		{"count", "10"},
+	}
+	// 服务端分页依赖 passback 游标：第 2 页起需携带上一页响应里的 passback
+	// （实测与下一页 offset 相同），否则即使 offset 递增也返回第一页结果。
+	if page > 0 {
+		extra = append(extra, [2]string{"passback", offset})
+	}
+	return extra
+}
+
+// SearchBooks 分页搜索书（对应 appapi.rs search_books）。page 从 0 开始，
+// 每页 10 条；page < 0 归零。
 //
 // 设备被作废时接口照常回 HTTP 200 但 body 为空，这里换一次设备再试，
 // 否则用户会以为「搜什么都是空的」。
-func (a *AppApi) SearchBooks(query string) (any, error) {
-	v, err := a.searchBooksOnce(query)
+func (a *AppApi) SearchBooks(query string, page int64) (any, error) {
+	if page < 0 {
+		page = 0
+	}
+	v, err := a.searchBooksOnce(query, page)
 	if err == nil {
 		a.markSuccess()
 		return v, nil
@@ -667,7 +693,7 @@ func (a *AppApi) SearchBooks(query string) (any, error) {
 		if rerr := a.recoverDevice(); rerr != nil {
 			return nil, fmt.Errorf("注册新设备失败：%w", rerr)
 		}
-		v, err = a.searchBooksOnce(query)
+		v, err = a.searchBooksOnce(query, page)
 		if err == nil {
 			a.markSuccess()
 		}
@@ -676,17 +702,23 @@ func (a *AppApi) SearchBooks(query string) (any, error) {
 	return nil, err
 }
 
-func (a *AppApi) searchBooksOnce(query string) (any, error) {
-	text, err := a.cellChangeOnce("/bookapi/search/page/v/", [][2]string{
-		{"query", query},
-		{"offset", "0"},
-		{"count", "10"},
-	}, "")
+func (a *AppApi) searchBooksOnce(query string, page int64) (any, error) {
+	if page < 0 {
+		page = 0
+	}
+	text, err := a.cellChangeOnce(searchBooksPath, searchBooksExtra(query, page), "")
 	if err != nil {
 		if errors.Is(err, errEmptyBody) {
 			return nil, fmt.Errorf("搜索接口%w", errEmptyBody)
 		}
 		return nil, err
+	}
+	return parseSearchBooksPayload(text, page)
+}
+
+func parseSearchBooksPayload(text string, page int64) (any, error) {
+	if page < 0 {
+		page = 0
 	}
 	payload, err := parseJSON([]byte(text))
 	if err != nil {
@@ -702,10 +734,17 @@ func (a *AppApi) searchBooksOnce(query string) (any, error) {
 			books = append(books, entry)
 		}
 	}
+	// 上游未给 has_more 字段时，用本页是否凑满 10 条判断能否继续加载；
+	// 若上游明确给了 has_more（包括 false），以上游为准。
+	hasMore := len(books) >= 10
+	if raw := at(payload, "has_more"); raw != nil {
+		hasMore = fcutil.Truthy(raw)
+	}
 	return map[string]any{
 		"books":   books,
 		"total":   len(books),
-		"hasMore": fcutil.Truthy(at(payload, "has_more")),
+		"hasMore": hasMore,
+		"page":    page,
 	}, nil
 }
 
@@ -988,6 +1027,19 @@ type commentAPIError struct {
 
 func (e *commentAPIError) Error() string { return e.Message }
 
+func commentCodeError(code float64, msg, rawCode string) error {
+	if code == 103006 {
+		return errors.New("番茄登录已失效，请重新登录")
+	}
+	if code == 101015 {
+		return &commentAPIError{Code: code, Message: "内容不可见或未登录（101015）"}
+	}
+	if msg != "" {
+		return &commentAPIError{Code: code, Message: msg}
+	}
+	return &commentAPIError{Code: code, Message: fmt.Sprintf("评论接口错误 %s", rawCode)}
+}
+
 func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie string) (any, error) {
 	rd, err := a.ready()
 	if err != nil {
@@ -1017,14 +1069,8 @@ func (a *AppApi) commentCall(path string, body []byte, write bool, host, cookie 
 	if msg == "" {
 		msg = fcutil.StrOf(at(payload, "Message"))
 	}
-	if code == 103006 {
-		return nil, errors.New("番茄登录已失效，请重新登录")
-	}
 	if code != 0 {
-		if msg != "" {
-			return nil, &commentAPIError{Code: code, Message: msg}
-		}
-		return nil, &commentAPIError{Code: code, Message: fmt.Sprintf("评论接口错误 %s", fcutil.StrOf(at(payload, "code")))}
+		return nil, commentCodeError(code, msg, fcutil.StrOf(at(payload, "code")))
 	}
 	data := at(payload, "data")
 	if !fcutil.Truthy(data) {

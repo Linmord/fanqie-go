@@ -48,13 +48,13 @@ import (
 	"fanqie-go/internal/webapi"
 )
 
-// serverVersion 版本号由构建时注入，源码里不留版本：
+// serverVersion 默认与 APP Ver 7.5.1 对齐，本机构建/直接 go build 即报告 7.5.1；
+// 构建时仍可用 ldflags 覆盖：
 //
-//	go build -ldflags "-X main.serverVersion=1.4.1" ./cmd/fanqie-server
+//	go build -ldflags "-X main.serverVersion=7.5.1" ./cmd/fanqie-server
 //
-// CI 用 tag 名注入（v1.4.1 → 1.4.1），本机构建不给就是 dev。
-// 这样发版只需要打 tag，不用再改动代码重新提交。
-var serverVersion = "dev"
+// CI 用 tag 名注入（v7.5.1 → 7.5.1），发版只需要打 tag。
+var serverVersion = "7.5.1"
 
 // methodFunc 是一个 WS 方法：入参为解好的 params，返回可直接 JSON 化的结果。
 type methodFunc func(map[string]any) (any, error)
@@ -69,6 +69,12 @@ type gateway struct {
 	remuxSource func(videoID, quality string, hevcNative bool) (webapi.DramaSource, error)
 }
 
+// handleHealthz 返回网关健康状态与当前版本号。
+func (g *gateway) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, "{\"ok\":true,\"version\":%q,\"methods\":%d}\n", serverVersion, len(g.methods))
+}
+
 func newGateway() *gateway {
 	svc := service.New()
 	svc.SetDramaWarmHook(warmDramaStreamFirstBlock)
@@ -79,7 +85,17 @@ func newGateway() *gateway {
 				return map[string]any{"pong": true, "time": time.Now().UTC().Format(time.RFC3339)}, nil
 			},
 			"search": func(p map[string]any) (any, error) {
-				return svc.Search(pickS(p, "query"))
+				page := searchPageParam(p)
+				searchType := service.NormalizeSearchType(pickS(p, "type", "searchType", "search_type", "tab"))
+				v, err := svc.SearchTyped(pickS(p, "query"), page, searchType)
+				if err != nil {
+					return nil, err
+				}
+				out := normalizeSearchRPCResult(v, page)
+				if _, ok := out["type"]; !ok {
+					out["type"] = searchType
+				}
+				return out, nil
 			},
 			"bookDetail": func(p map[string]any) (any, error) {
 				return svc.BookDetail(pickS(p, "book_id", "bookId"))
@@ -121,6 +137,14 @@ func newGateway() *gateway {
 			"commentReplies": func(p map[string]any) (any, error) {
 				return svc.CommentReplies(pickS(p, "comment_id", "commentId"), pickS(p, "cursor"))
 			},
+			"bookReviews": func(p map[string]any) (any, error) {
+				return svc.BookReviews(
+					pickS(p, "bookId", "book_id"), pickS(p, "sort"), pickS(p, "cursor"), int64(pickN(p, "count")),
+				)
+			},
+			"bookReviewSummary": func(p map[string]any) (any, error) {
+				return svc.BookReviewSummary(pickS(p, "bookId", "book_id"))
+			},
 			"commentAdd": func(p map[string]any) (any, error) {
 				return svc.CommentAdd(pickS(p, "item_id", "itemId"), pickS(p, "book_id", "bookId"), int64(pickN(p, "para_index", "paraIndex")), pickS(p, "para_text", "paraText"), pickS(p, "text"))
 			},
@@ -142,6 +166,18 @@ func newGateway() *gateway {
 			},
 			"recommend": func(map[string]any) (any, error) {
 				return svc.Recommend()
+			},
+			"search_tab": func(p map[string]any) (any, error) {
+				return svc.SearchTab(pickS(p, "query"), pickS(p, "tab"), int64(pickN(p, "offset")), int64(pickN(p, "count")), pickS(p, "passback"))
+			},
+			"author_profile": func(p map[string]any) (any, error) {
+				return svc.AuthorProfile(pickS(p, "user_id", "userId"), int64(pickN(p, "offset")), int64(pickN(p, "count")))
+			},
+			"user_profile_tab": func(p map[string]any) (any, error) {
+				return svc.UserProfileTab(pickS(p, "user_id", "userId"), pickS(p, "tab"), pickS(p, "cursor"), int64(pickN(p, "count")))
+			},
+			"audio_feed": func(p map[string]any) (any, error) {
+				return svc.AudioFeed(int64(pickN(p, "offset")), pickS(p, "cell_id", "cellId"), pickS(p, "plan_id", "planId"), pickS(p, "session_id", "sessionId"), int64(pickN(p, "algo_type", "algoType")))
 			},
 		},
 	}
@@ -265,10 +301,7 @@ func main() {
 	g := newGateway()
 	g.token = tk
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, "{\"ok\":true,\"version\":%q,\"methods\":%d}\n", serverVersion, len(g.methods))
-	})
+	mux.HandleFunc("/healthz", g.handleHealthz)
 	mux.HandleFunc("/ws", g.handleWS(tk))
 	// 离线漫画的图片：下载时按 md5 落在 <root>/offline/images/<md5>.img，
 	// 这里按 md5 吐回去。文件名本身就是内容哈希，所以可以放心长缓存。
@@ -689,9 +722,13 @@ func (g *gateway) dispatch(ctx context.Context, raw []byte, send func(any) error
 }
 
 var coalesceReadMethods = map[string]struct{}{
-	"search": {}, "bookDetail": {}, "chapters": {}, "chapterContent": {},
+	"search": {}, "searchTab": {}, "authorProfile": {}, "userProfileTab": {}, "userCreation": {}, "userDiscussion": {}, "audioFeed": {},
+	"bookDetail": {}, "chapters": {}, "chapterContent": {},
 	"categories": {}, "ranking": {}, "recommend": {}, "rankBoards": {}, "rankBoard": {},
 	"commentStats": {}, "commentList": {}, "commentReplies": {}, "commentEmojis": {}, "emojis": {},
+	"bookReviews": {}, "bookReviewSummary": {}, "bookReviewReplies": {},
+	"userProfile": {}, "userBookshelf": {}, "userReviews": {},
+	"circleSync": {}, "communitySearch": {}, "communityHotSearch": {}, "communityTopicSearch": {}, "postCommentList": {}, "postCommentReplies": {},
 	"audioTones": {}, "audioOrigin": {}, "audioTimepoints": {}, "narrationCatalog": {},
 	"narrationScript": {}, "narrationCues": {}, "narrationEpisodeLocation": {},
 	"dramaTimePoint": {}, "dramaProbe": {}, "dramaProbeBatch": {}, "dramaPlay": {}, "dramaCommentFeed": {}, "dramaReplyFeed": {},

@@ -11,7 +11,7 @@ const BookstoreTabTypeComic = 9
 
 // BookmallTabPath 书城 tab 流接口。App 侧 RpcOperation 为
 // "$GET /reading/bookapi/bookmall/tab/v:version/"，版本段由服务端忽略，固定 v1/。
-const BookmallTabPath = "/bookapi/bookmall/tab/v1/"
+const BookmallTabPath = "/bookapi/bookmall/tab/v"
 
 // TabBrief 书城 tab 的摘要：够判断「有没有漫画」以及里面有几个 cell。
 type TabBrief struct {

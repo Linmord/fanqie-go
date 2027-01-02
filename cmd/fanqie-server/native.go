@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -116,36 +117,115 @@ func pickF(p map[string]any, keys ...string) float64 {
 	return 0
 }
 
+// searchPageParam 读取 search 的 page 参数（数字/字符串都容错），负数归零。
+func searchPageParam(p map[string]any) int64 {
+	page := int64(pickN(p, "page"))
+	if page < 0 {
+		page = 0
+	}
+	return page
+}
+
+func rpcInt64(v any) int64 {
+	switch t := v.(type) {
+	case int64:
+		return t
+	case int:
+		return int64(t)
+	default:
+		return int64(fcutil.Num(v))
+	}
+}
+
+// normalizeSearchRPCResult 统一 search RPC 返回 {books,total,hasMore,page}，
+// 兼容 App 结果、网页兜底（result 嵌套）与旧调用方字段。
+func normalizeSearchRPCResult(v any, page int64) map[string]any {
+	if page < 0 {
+		page = 0
+	}
+	res := map[string]any{"books": []any{}, "total": 0, "hasMore": false, "page": page}
+	r, _ := v.(map[string]any)
+	if r == nil {
+		return res
+	}
+	if inner, ok := r["result"].(map[string]any); ok {
+		if b, ok := inner["books"].([]any); ok {
+			res["books"] = b
+		}
+		if t, ok := inner["total"]; ok && t != nil {
+			res["total"] = t
+		}
+		if hm, ok := inner["hasMore"].(bool); ok {
+			res["hasMore"] = hm
+		}
+	}
+	if b, ok := r["books"].([]any); ok {
+		res["books"] = b
+	}
+	if t, ok := r["total"]; ok && t != nil {
+		res["total"] = t
+	}
+	if hm, ok := r["hasMore"].(bool); ok {
+		res["hasMore"] = hm
+	}
+	if p, ok := r["page"]; ok && p != nil {
+		res["page"] = rpcInt64(p)
+	}
+	if _, ok := r["hasMore"]; !ok && fcutil.StrOf(r["source"]) == "app" {
+		if books, ok := res["books"].([]any); ok {
+			res["hasMore"] = len(books) >= 10
+		}
+	}
+	if t, ok := res["total"]; !ok || t == nil {
+		if books, ok := res["books"].([]any); ok {
+			res["total"] = len(books)
+		}
+	}
+	for _, k := range []string{"type", "source", "note"} {
+		if v, ok := r[k]; ok && v != nil {
+			res[k] = v
+		}
+	}
+	return res
+}
+
 // nativeMethods 返回 camelCase 方法表，由 newGateway 合并进网关。
 func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m := map[string]methodFunc{}
 
 	// ---- 书城 ----
 
-	// search(query, page) → {books,total,hasMore}
+	// search(query, page) → {books,total,hasMore,page}
 	m["search"] = func(p map[string]any) (any, error) {
-		v, err := svc.Search(pickS(p, "query"))
+		page := searchPageParam(p)
+		searchType := service.NormalizeSearchType(pickS(p, "type", "searchType", "search_type", "tab"))
+		v, err := svc.SearchTyped(pickS(p, "query"), page, searchType)
 		if err != nil {
 			return nil, err
 		}
-		res := map[string]any{"books": []any{}, "total": 0, "hasMore": false}
-		r, _ := v.(map[string]any)
-		if fcutil.StrOf(r["source"]) == "app" {
-			books := service.BookList(r["books"])
-			res["books"] = books
-			res["total"] = len(books)
-			// App 搜索每页 10 条，凑满一页就认为还有下一页
-			res["hasMore"] = len(books) >= 10
-			return res, nil
+		out := normalizeSearchRPCResult(v, page)
+		if _, ok := out["type"]; !ok {
+			out["type"] = searchType
 		}
-		if inner, ok := r["result"].(map[string]any); ok {
-			if b, ok := inner["books"].([]any); ok {
-				res["books"] = b
-				res["total"] = inner["total"]
-				res["hasMore"] = inner["hasMore"]
+		return out, nil
+	}
+
+	// searchTab(query, tab?, offset?, count?, passback?) → 7.5.1 搜索分类真实结果
+	// tab 支持 all/community/drama/manju/comic/audio/book/buybook/fulltext/user（或数字 tab_type）。
+	m["searchTab"] = func(p map[string]any) (any, error) {
+		offset := int64(pickN(p, "offset"))
+		if _, ok := p["offset"]; !ok {
+			if _, hasPage := p["page"]; hasPage {
+				offset = int64(pickN(p, "page")) * 10
 			}
 		}
-		return res, nil
+		return svc.SearchTab(
+			pickS(p, "query", "keyword", "q"),
+			pickS(p, "tab", "tabType", "tab_type", "type"),
+			offset,
+			int64(pickN(p, "count")),
+			pickS(p, "passback", "pass_back"),
+		)
 	}
 
 	// bookDetail(bookId) → Book
@@ -497,6 +577,100 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	}
 	m["commentReplies"] = func(p map[string]any) (any, error) {
 		return svc.CommentReplies(pickS(p, "commentId", "comment_id"), pickS(p, "cursor"))
+	}
+	// bookReviews(bookId, sort?, cursor?, count?) → {items,cursor,hasMore,total}
+	// bookReviewSummary(bookId) → {score,total,scoreCount,dist,distAvailable}
+	m["bookReviews"] = func(p map[string]any) (any, error) {
+		return svc.BookReviews(
+			pickS(p, "bookId", "book_id"), pickS(p, "sort"), pickS(p, "cursor"), int64(pickN(p, "count")),
+		)
+	}
+	m["bookReviewSummary"] = func(p map[string]any) (any, error) {
+		return svc.BookReviewSummary(pickS(p, "bookId", "book_id"))
+	}
+	// bookReviewLike(bookId, reviewId, liked|action) → {liked, likedCount, status, bookId, reviewId}
+	m["bookReviewLike"] = func(p map[string]any) (any, error) {
+		liked := false
+		if action := strings.ToLower(strings.TrimSpace(pickS(p, "action"))); action != "" {
+			switch action {
+			case "like", "digg", "agree":
+				liked = true
+			case "unlike", "undigg", "cancel", "cancel_like":
+				liked = false
+			default:
+				return nil, errors.New("action 只能是 like 或 unlike")
+			}
+		} else if _, ok := p["liked"]; ok {
+			liked = pickB(p, "liked", "like")
+		} else {
+			return nil, errors.New("liked 或 action 参数不能为空")
+		}
+		return svc.BookReviewLike(
+			pickS(p, "bookId", "book_id"), pickS(p, "reviewId", "review_id", "commentId", "comment_id"), liked,
+		)
+	}
+	// bookReviewReplies(reviewId, bookId?, cursor?, count?) → {items,cursor,hasMore,total}
+	m["bookReviewReplies"] = func(p map[string]any) (any, error) {
+		return svc.BookReviewReplies(
+			pickS(p, "reviewId", "review_id", "commentId", "comment_id"), pickS(p, "cursor"), pickN(p, "count"),
+		)
+	}
+	// userProfile(userId?) → 公开资料；userId 为空/self 表示当前登录用户
+	m["userProfile"] = func(p map[string]any) (any, error) {
+		return svc.UserProfile(pickS(p, "userId", "user_id", "uid"))
+	}
+	// userBookshelf(userId?, cursor?, count?, tabName?) → {items,filters,total,cursor,hasMore}
+	m["userBookshelf"] = func(p map[string]any) (any, error) {
+		return svc.UserBookshelf(
+			pickS(p, "userId", "user_id", "uid"), pickS(p, "cursor"), pickN(p, "count"),
+			pickS(p, "tabName", "tab_name", "tab"),
+		)
+	}
+	// userReviews(userId?, cursor?, count?) → {items,cursor,hasMore,total}
+	m["userReviews"] = func(p map[string]any) (any, error) {
+		return svc.UserReviews(
+			pickS(p, "userId", "user_id", "uid"), pickS(p, "cursor"), pickN(p, "count"),
+		)
+	}
+	// authorProfile(userId, offset?, count?) → {userId, profile, books, total, hasMore, nextOffset}
+	m["authorProfile"] = func(p map[string]any) (any, error) {
+		return svc.AuthorProfile(
+			pickS(p, "userId", "user_id", "uid", "authorId", "author_id"),
+			int64(pickN(p, "offset")), int64(pickN(p, "count")),
+		)
+	}
+	// userProfileTab(userId, tab, cursor?, count?) → {userId, tab, tabType, items, cursor, hasMore, total, tabs, subTabs}
+	// tab: reviews(18)|creation(17)|discussion(19)|author(2)
+	m["userProfileTab"] = func(p map[string]any) (any, error) {
+		return svc.UserProfileTab(
+			pickS(p, "userId", "user_id", "uid"),
+			pickS(p, "tab", "tabType", "tab_type", "type"),
+			pickS(p, "cursor"), int64(pickN(p, "count")),
+		)
+	}
+	// userCreation(userId, cursor?, count?) → 用户主页「创作」tab
+	m["userCreation"] = func(p map[string]any) (any, error) {
+		return svc.UserProfileTab(
+			pickS(p, "userId", "user_id", "uid"), "creation",
+			pickS(p, "cursor"), int64(pickN(p, "count")),
+		)
+	}
+	// userDiscussion(userId, cursor?, count?) → 用户主页「讨论」tab
+	m["userDiscussion"] = func(p map[string]any) (any, error) {
+		return svc.UserProfileTab(
+			pickS(p, "userId", "user_id", "uid"), "discussion",
+			pickS(p, "cursor"), int64(pickN(p, "count")),
+		)
+	}
+	// audioFeed(offset?, cellId?, planId?, sessionId?, algoType?) → 书城「听书」频道 feed
+	m["audioFeed"] = func(p map[string]any) (any, error) {
+		return svc.AudioFeed(
+			int64(pickN(p, "offset")),
+			pickS(p, "cellId", "cell_id"),
+			pickS(p, "planId", "plan_id"),
+			pickS(p, "sessionId", "session_id"),
+			int64(pickN(p, "algoType", "algo_type")),
+		)
 	}
 	m["commentAdd"] = func(p map[string]any) (any, error) {
 		return svc.CommentAdd(
@@ -964,6 +1138,10 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 	m["circleList"] = func(p map[string]any) (any, error) {
 		return svc.CircleList(pickS(p, "category"), pickS(p, "cursor"), pickN(p, "limit"), pickB(p, "refresh"))
 	}
+	// circleSync(cursor?, count?) → 当前账号已订阅/同步圈子 {items,cursor,hasMore,total}
+	m["circleSync"] = func(p map[string]any) (any, error) {
+		return svc.CircleSync(pickS(p, "cursor"), pickN(p, "count", "limit"))
+	}
 	m["circleFeed"] = func(p map[string]any) (any, error) {
 		return svc.CircleFeed(
 			pickS(p, "forumId", "forum_id"),
@@ -1046,11 +1224,79 @@ func nativeMethods(svc *service.Service) map[string]methodFunc {
 		return svc.CommunitySearchCue(pickB(p, "login")), nil
 	}
 	m["communitySearch"] = func(p map[string]any) (any, error) {
+		query := strings.TrimSpace(pickS(p, "query", "keyword", "word", "hotword"))
+		if query == "" {
+			return nil, errors.New("query 不能为空")
+		}
+		return svc.CommunitySearchWithOptions(
+			query, int64(pickN(p, "offset")), pickN(p, "limit"),
+			pickS(p, "source"), pickS(p, "searchSource", "search_source"), pickN(p, "tabType", "tab_type"),
+		), nil
+	}
+
+	// ---- r4：社区话题搜索（与 APP 搜索页「社区」tab 同源，tab_type=4） ----
+	m["communityTopicSearch"] = func(p map[string]any) (any, error) {
 		query := strings.TrimSpace(pickS(p, "query", "keyword", "word"))
 		if query == "" {
 			return nil, errors.New("query 不能为空")
 		}
-		return svc.CommunitySearch(query, int64(pickN(p, "offset")), pickN(p, "limit")), nil
+		offset := pickN(p, "offset")
+		passback := pickS(p, "passback", "cursor")
+		if passback != "" && offset == 0 {
+			if n, err := strconv.ParseInt(strings.TrimSpace(passback), 10, 64); err == nil && n > 0 {
+				offset = int(n)
+			}
+		}
+		return svc.CommunityTopicSearch(query, int64(offset), passback)
+	}
+
+	// ---- r4：社区/圈子帖子详情评论链路与互动写接口 ----
+	m["postCommentList"] = func(p map[string]any) (any, error) {
+		postID := pickS(p, "postId", "post_id", "groupId", "group_id")
+		if postID == "" {
+			return nil, errors.New("postId 不能为空")
+		}
+		return svc.PostCommentsWithBook(postID, pickS(p, "bookId", "book_id", "forumBookId", "forum_book_id"), pickS(p, "cursor"), pickN(p, "count"))
+	}
+	m["postCommentReplies"] = func(p map[string]any) (any, error) {
+		postID := pickS(p, "postId", "post_id", "groupId", "group_id")
+		if postID == "" {
+			return nil, errors.New("postId 不能为空")
+		}
+		return svc.PostCommentReplies(postID, pickS(p, "commentId", "comment_id"), pickS(p, "bookId", "book_id", "forumBookId", "forum_book_id"), pickS(p, "cursor"), pickN(p, "count"))
+	}
+	m["postCommentAdd"] = func(p map[string]any) (any, error) {
+		return svc.PostCommentAdd(
+			pickS(p, "postId", "post_id", "groupId", "group_id"),
+			pickS(p, "bookId", "book_id", "forumBookId", "forum_book_id"),
+			pickS(p, "text", "content"),
+		)
+	}
+	m["postCommentReply"] = func(p map[string]any) (any, error) {
+		return svc.PostCommentReply(
+			pickS(p, "postId", "post_id", "groupId", "group_id"),
+			pickS(p, "commentId", "comment_id", "replyToCommentId", "reply_to_comment_id"),
+			pickS(p, "userId", "user_id", "toUserId", "to_user_id", "replyToUserId", "reply_to_userid"),
+			pickS(p, "replyId", "reply_id", "toReplyId", "to_reply_id"),
+			pickS(p, "bookId", "book_id", "forumBookId", "forum_book_id"),
+			pickS(p, "text", "content"),
+		)
+	}
+	m["postCommentDelete"] = func(p map[string]any) (any, error) {
+		isReply := pickB(p, "isReply", "is_reply")
+		if dt := pickN(p, "dataType", "data_type"); dt == 9 {
+			isReply = true
+		}
+		return svc.PostCommentDelete(pickS(p, "commentId", "comment_id", "replyId", "reply_id"), isReply, pickS(p, "serviceId", "service_id"))
+	}
+	m["postLike"] = func(p map[string]any) (any, error) {
+		return svc.PostLike(pickS(p, "postId", "post_id"), pickB(p, "like", "liked"))
+	}
+	m["postCommentLike"] = func(p map[string]any) (any, error) {
+		return svc.PostCommentLike(pickS(p, "commentId", "comment_id"), pickB(p, "like", "liked"))
+	}
+	m["userFollow"] = func(p map[string]any) (any, error) {
+		return svc.UserFollow(pickS(p, "userId", "user_id", "authorId", "author_id", "uid", "relativeId", "relative_id"), pickB(p, "follow", "followed"))
 	}
 
 	return m

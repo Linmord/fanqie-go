@@ -181,6 +181,15 @@ func NormalizeBook(m map[string]any) map[string]any {
 	if rc := fcutil.Num(at(m, "read_count")); rc > 0 {
 		out["readCount"] = fcutil.NumJSON(rc)
 	}
+	if sc := strings.TrimSpace(fcutil.StrOf(at(m, "score"))); sc != "" {
+		out["score"] = sc
+	}
+	if rt := strings.TrimSpace(fcutil.StrOf(at(m, "read_cnt_text"))); rt != "" {
+		out["readCntText"] = rt
+	}
+	if n := fcutil.Num(fcutil.Or(at(m, "score_count"), at(m, "comment_count"), nil)); n > 0 {
+		out["scoreCount"] = fcutil.NumJSON(n)
+	}
 	if sc := fcutil.Num(at(m, "all_bookshelf_count")); sc > 0 {
 		out["shelfCount"] = fcutil.NumJSON(sc)
 	}

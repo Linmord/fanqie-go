@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -58,6 +59,8 @@ type CommunityCard struct {
 	Text         string              `json:"text"`
 	AuthorName   string              `json:"authorName"`
 	AuthorAvatar string              `json:"authorAvatar"`
+	AuthorID     string              `json:"authorId,omitempty"`
+	UserID       string              `json:"userId,omitempty"`
 	Cover        string              `json:"cover"`
 	Images       []string            `json:"images"`
 	ReplyCount   int64               `json:"replyCount"`
@@ -144,9 +147,17 @@ type CommunityPostDetail struct {
 	PostType     int64               `json:"postType"`
 	AuthorName   string              `json:"authorName"`
 	AuthorAvatar string              `json:"authorAvatar"`
+	AuthorID     string              `json:"authorId,omitempty"`
+	UserID       string              `json:"userId,omitempty"`
+	Author       *AuthorInfo         `json:"author,omitempty"`
+	User         *AuthorInfo         `json:"user,omitempty"`
 	Time         int64               `json:"time"`
 	ReplyCount   int64               `json:"replyCount"`
 	DiggCount    int64               `json:"diggCount"`
+	LikeCount    int64               `json:"likeCount"`
+	LikedCount   int64               `json:"likedCount"`
+	Liked        bool                `json:"liked"`
+	IsLiked      bool                `json:"isLiked"`
 	CollectCount int64               `json:"collectCount"`
 	ForwardCount int64               `json:"forwardCount"`
 	Images       []string            `json:"images"`
@@ -154,6 +165,11 @@ type CommunityPostDetail struct {
 	Forum        *CommunityForum     `json:"forum"`
 	Topic        *CommunityTopicInfo `json:"topic"`
 	Tags         []string            `json:"tags"`
+	ForumBookID  string              `json:"forumBookId,omitempty"`
+	GroupID      string              `json:"groupId,omitempty"`
+	ServiceID    string              `json:"serviceId,omitempty"`
+	SourceType   string              `json:"sourceType,omitempty"`
+	Schema       string              `json:"schema,omitempty"`
 }
 
 // CommunityPostDetailResult 是 communityPostDetail 的返回结构。
@@ -245,6 +261,10 @@ type CommunityHotSearchItem struct {
 	TagID        string `json:"tagId,omitempty"`
 	TagType      int    `json:"tagType,omitempty"`
 	Data         string `json:"data,omitempty"`
+	Query        string `json:"query,omitempty"`
+	TabType      int    `json:"tabType,omitempty"`
+	SearchSource string `json:"searchSource,omitempty"`
+	Source       int    `json:"source,omitempty"`
 }
 
 // CommunityHotSearchResult 是 communityHotSearch 的返回结构。
@@ -265,12 +285,15 @@ type CommunitySearchCueResult struct {
 // CommunitySearchResult 是 communitySearch 的返回结构。
 // 上游暂无 total，字段省略；失败时返回 items=[] 与明确的 message 降级。
 type CommunitySearchResult struct {
-	Query      string          `json:"query"`
-	Items      []CommunityCard `json:"items"`
-	HasMore    bool            `json:"hasMore"`
-	NextOffset int64           `json:"nextOffset"`
-	Total      int64           `json:"total,omitempty"`
-	Message    string          `json:"message,omitempty"`
+	Query        string          `json:"query"`
+	Items        []CommunityCard `json:"items"`
+	HasMore      bool            `json:"hasMore"`
+	NextOffset   int64           `json:"nextOffset"`
+	Total        int64           `json:"total,omitempty"`
+	Message      string          `json:"message,omitempty"`
+	Source       string          `json:"source,omitempty"`
+	SearchSource string          `json:"searchSource,omitempty"`
+	TabType      int             `json:"tabType,omitempty"`
 }
 
 // ---- 脱敏与通用小工具 ----
@@ -560,6 +583,8 @@ func communityCardFromPost(p map[string]any) CommunityCard {
 		Text:         text,
 		AuthorName:   authorName,
 		AuthorAvatar: authorAvatar,
+		AuthorID:     communityAuthorID(p),
+		UserID:       communityAuthorID(p),
 		Cover:        cover,
 		Images:       images,
 		ReplyCount:   mInt(mFirstAny(p["reply_cnt"], p["reply_count"])),
@@ -1218,6 +1243,30 @@ func normalizeCommunityPostDetail(data map[string]any, postID string) (*Communit
 		cover = images[0]
 	}
 	authorName, authorAvatar := mUserInfo(data, "user_info", "author_info", "author")
+	author := mAuthorInfo(data, "user_info", "author_info", "author")
+	if author != nil {
+		if authorName == "" {
+			authorName = author.Nickname
+		}
+		if authorAvatar == "" {
+			authorAvatar = author.Avatar
+		}
+	}
+	liked := mBool(mFirstAny(data["has_digg"], data["user_digg"], data["is_liked"], data["liked"]))
+	if ua := mMap(data["user_action"]); ua != nil {
+		liked = mBool(mFirstAny(ua["user_digg"], ua["has_digg"], ua["liked"]))
+	}
+	diggCount := mInt(mFirstAny(data["digg_cnt"], data["digg_count"], data["like_count"]))
+	forumBookID := firstNonEmptyStr(mStr(data["book_id"]), mStr(data["forum_book_id"]))
+	if forumBookID == "" {
+		if fm := mMap(data["forum"]); fm != nil {
+			forumBookID = firstNonEmptyStr(mStr(fm["relative_id"]), mStr(fm["book_id"]))
+		}
+	}
+	authorID := ""
+	if author != nil {
+		authorID = author.UserID
+	}
 	books := parseCommunityBooks(data["book_card"])
 	if len(books) == 0 {
 		books = parseCommunityBooks(data["relate_info_list"], data["book_info"])
@@ -1257,9 +1306,17 @@ func normalizeCommunityPostDetail(data map[string]any, postID string) (*Communit
 		PostType:     mInt(data["post_type"]),
 		AuthorName:   authorName,
 		AuthorAvatar: authorAvatar,
+		AuthorID:     authorID,
+		UserID:       authorID,
+		Author:       author,
+		User:         author,
 		Time:         mSeconds(mFirstAny(data["create_time"], data["create_timestamp"])),
 		ReplyCount:   mInt(mFirstAny(data["reply_cnt"], data["reply_count"])),
-		DiggCount:    mInt(mFirstAny(data["digg_cnt"], data["digg_count"])),
+		DiggCount:    diggCount,
+		LikeCount:    diggCount,
+		LikedCount:   diggCount,
+		Liked:        liked,
+		IsLiked:      liked,
 		CollectCount: mInt(mFirstAny(data["favorite_cnt"], data["favorite_count"], data["collect_count"])),
 		ForwardCount: mInt(mFirstAny(data["forwarded_count"], data["forward_count"])),
 		Images:       images,
@@ -1267,6 +1324,11 @@ func normalizeCommunityPostDetail(data map[string]any, postID string) (*Communit
 		Forum:        forum,
 		Topic:        topic,
 		Tags:         tags,
+		ForumBookID:  forumBookID,
+		GroupID:      mFirst(mStr(data["group_id"]), id),
+		ServiceID:    mStr(data["service_id"]),
+		SourceType:   mStr(data["source_type"]),
+		Schema:       mStr(data["schema"]),
 	}
 	return post, true
 }
@@ -1295,6 +1357,26 @@ func (s *Service) CommunityPostDetail(postID, forumBookID, relativeID, relativeT
 	if postID == "" {
 		return nil, fmt.Errorf("postId 不能为空")
 	}
+	// 圈子/社区帖子在 APP 里实际走 /novel/articleapi/post_data/multi_get/v1/（postDetail 同一链路，
+	// 返回数值 authorId 与 has_digg/真实评论），优先用它；解析不到再回退旧 ugc/postdata/detail。
+	if pres, perr := s.PostDetail(postID); perr == nil {
+		var detail *PostDetailResult
+		switch d := pres.(type) {
+		case *PostDetailResult:
+			detail = d
+		case PostDetailResult:
+			detail = &d
+		}
+		if detail != nil {
+			if post := communityPostFromPlaza(&detail.Post); post != nil {
+				page := detail.Comments
+				if page.Items == nil {
+					page.Items = []PostComment{}
+				}
+				return &CommunityPostDetailResult{Post: *post, Comments: page}, nil
+			}
+		}
+	}
 	cookie := account.GetCookieHeader()
 	data, err := s.api.CommunityPostDetail(cookie, appapi.CommunityPostDetailReq{
 		PostID:       postID,
@@ -1307,11 +1389,11 @@ func (s *Service) CommunityPostDetail(postID, forumBookID, relativeID, relativeT
 		return nil, fmt.Errorf("加载帖子详情失败：%s", safeErrText(err))
 	}
 	post, ok := normalizeCommunityPostDetail(data, postID)
-	if !ok {
+	if !ok || post == nil {
 		return nil, fmt.Errorf("帖子不存在或已被删除")
 	}
 	page := CommentPage{Items: []PostComment{}, Cursor: "", HasMore: false, Total: 0}
-	if res, cerr := s.PostComments(postID, "", 20); cerr == nil {
+	if res, cerr := s.PostCommentsWithBook(postID, post.ForumBookID, "", 20); cerr == nil {
 		switch cp := res.(type) {
 		case *CommentPage:
 			if cp != nil {
@@ -1320,12 +1402,57 @@ func (s *Service) CommunityPostDetail(postID, forumBookID, relativeID, relativeT
 		case CommentPage:
 			page = cp
 		}
+	} else {
+		page.Error = safeErrText(cerr)
 	}
-	page.Error = ""
 	if page.Items == nil {
 		page.Items = []PostComment{}
 	}
 	return &CommunityPostDetailResult{Post: *post, Comments: page}, nil
+}
+
+// communityPostFromPlaza 把 postDetail（multi_get）的帖子映射成 communityPostDetail 结构，
+// 供圈子帖子在旧 ugc/postdata/detail 解析不到时兜底。
+func communityPostFromPlaza(p *PostDetailPost) *CommunityPostDetail {
+	if p == nil {
+		return nil
+	}
+	var forum *CommunityForum
+	if p.ForumID != "" {
+		forum = &CommunityForum{ID: p.ForumID}
+	}
+	out := &CommunityPostDetail{
+		ID:           p.ID,
+		Title:        p.Title,
+		Text:         p.Text,
+		PureContent:  p.Text,
+		AuthorName:   p.AuthorName,
+		AuthorAvatar: p.AuthorAvatar,
+		AuthorID:     p.AuthorID,
+		UserID:       p.UserID,
+		Author:       p.Author,
+		User:         p.User,
+		Time:         p.CreateTime,
+		ReplyCount:   p.ReplyCount,
+		DiggCount:    p.DiggCount,
+		LikeCount:    p.LikedCount,
+		LikedCount:   p.LikedCount,
+		Liked:        p.Liked,
+		IsLiked:      p.IsLiked,
+		Images:       p.Images,
+		Books:        []CommunityBookCard{},
+		Forum:        forum,
+		Tags:         []string{},
+		ForumBookID:  p.ForumBookID,
+		GroupID:      p.GroupID,
+		ServiceID:    p.ServiceID,
+		SourceType:   p.SourceType,
+		Schema:       p.Schema,
+	}
+	if out.Images == nil {
+		out.Images = []string{}
+	}
+	return out
 }
 
 // normalizeCommunityReplyPage 把 /reading/ugc/reply/topic 的 reply_list 映射为评论分页。
@@ -2260,6 +2387,7 @@ func normalizeCommunityHotSearch(payload map[string]any) CommunityHotSearchResul
 		}
 		schema := mFirst(mStr(td["url"]), mStr(desc["topic_schema"]), mStr(desc["schema"]))
 		cover := mFirst(mStr(td["picture"]), mStr(desc["topic_cover"]))
+		hq, htab, hsrc, hsource := parseHotWordSchema(schema)
 		items = append(items, CommunityHotSearchItem{
 			Rank:         i + 1,
 			Title:        title,
@@ -2273,6 +2401,10 @@ func normalizeCommunityHotSearch(payload map[string]any) CommunityHotSearchResul
 			URL:          schema,
 			TopicID:      mStr(desc["topic_id"]),
 			Cover:        cover,
+			Query:        hq,
+			TabType:      htab,
+			SearchSource: hsrc,
+			Source:       hsource,
 		})
 		if len(items) >= 50 {
 			break
@@ -2566,3 +2698,66 @@ func (s *Service) CommunitySearch(query string, offset int64, limit int) Communi
 
 // 保证 encoding/json 在仅解析 map 的场景也被引用（UseNumber 兼容）
 var _ = json.Number("")
+
+// communityAuthorID 从帖子/评论的作者结构里取真实 userId（base_info/user_id 或 user_id）。
+func communityAuthorID(p map[string]any) string {
+	if p == nil {
+		return ""
+	}
+	for _, key := range []string{"user_info", "author_info", "author", "user"} {
+		u := mMap(p[key])
+		if u == nil {
+			continue
+		}
+		if id := mFirst(mStr(u["user_id"]), mStr(u["userId"]), mStr(u["uid"])); id != "" {
+			return id
+		}
+		if base := mMap(u["base_info"]); base != nil {
+			if id := mFirst(mStr(base["user_id"]), mStr(base["userId"]), mStr(base["uid"])); id != "" {
+				return id
+			}
+		}
+	}
+	return mFirst(mStr(p["user_id"]), mStr(p["author_id"]), mStr(p["userId"]))
+}
+
+// parseHotWordSchema 从热搜跳转 schema 解析 APP 的搜索词与搜索上下文。
+func parseHotWordSchema(schema string) (query string, tabType int, searchSource string, source int) {
+	schema = strings.TrimSpace(schema)
+	if schema == "" {
+		return
+	}
+	i := strings.Index(schema, "?")
+	if i < 0 {
+		return
+	}
+	q, err := url.ParseQuery(schema[i+1:])
+	if err != nil {
+		return
+	}
+	query = strings.TrimSpace(q.Get("directQueryWord"))
+	if query == "" {
+		query = strings.TrimSpace(q.Get("query"))
+	}
+	if v := strings.TrimSpace(q.Get("directTabType")); v != "" {
+		if n, nerr := strconv.Atoi(v); nerr == nil {
+			tabType = n
+		}
+	}
+	searchSource = strings.TrimSpace(q.Get("search_source"))
+	if v := strings.TrimSpace(q.Get("source")); v != "" {
+		if n, nerr := strconv.Atoi(v); nerr == nil {
+			source = n
+		}
+	}
+	return
+}
+
+// CommunitySearchWithOptions 在社区搜索基础上补充 APP 热搜上下文（source/searchSource/tabType）。
+func (s *Service) CommunitySearchWithOptions(query string, offset int64, limit int, source, searchSource string, tabType int) CommunitySearchResult {
+	res := s.CommunitySearch(query, offset, limit)
+	res.Source = "community"
+	res.SearchSource = strings.TrimSpace(searchSource)
+	res.TabType = tabType
+	return res
+}

@@ -168,25 +168,74 @@ func BookList(v any) []any {
 	return nil
 }
 
-// Search 搜索书籍，优先走 App 接口；网页端已不再服务端渲染搜索结果，仅作兜底。
-func (s *Service) Search(query string) (any, error) {
+// Search 搜索书籍（page 从 0 开始），优先走 App 接口；网页端已不再服务端渲染
+// 搜索结果，仅在第 0 页兜底。第 2 页起 App 无结果时返回空页，避免把网页第 1 页
+// 的内容当作第 N 页重复追加。
+func (s *Service) Search(query string, page int64) (any, error) {
 	q := strings.TrimSpace(query)
+	if page < 0 {
+		page = 0
+	}
 	if q == "" {
 		return nil, errors.New("query 不能为空")
 	}
-	v, err := s.api.SearchBooks(q)
+	v, err := s.api.SearchBooks(q, page)
 	if err == nil {
 		if books := BookList(v); len(books) > 0 {
 			books = mergeAudioEditions(books)
 			s.enrichComicCandidates(books)
-			return map[string]any{"source": "app", "count": len(books), "books": books}, nil
+			out := map[string]any{
+				"source":  "app",
+				"count":   len(books),
+				"books":   books,
+				"total":   len(books),
+				"hasMore": len(books) >= 10,
+				"page":    page,
+			}
+			if m, ok := v.(map[string]any); ok {
+				if total, ok := m["total"]; ok && total != nil {
+					out["total"] = total
+				}
+				if hasMore, ok := m["hasMore"].(bool); ok {
+					out["hasMore"] = hasMore
+				}
+			}
+			return out, nil
+		}
+		if page > 0 {
+			return map[string]any{
+				"source": "app", "count": 0, "books": []any{},
+				"total": 0, "hasMore": false, "page": page,
+			}, nil
 		}
 	}
-	web, _ := webapi.Search(q, 0)
+	if page > 0 {
+		return map[string]any{
+			"source": "app", "count": 0, "books": []any{},
+			"total": 0, "hasMore": false, "page": page,
+			"note": "APP 搜索暂不可用",
+		}, nil
+	}
+	web, _ := webapi.Search(q, page)
+	webMap, _ := web.(map[string]any)
+	books := []any{}
+	total := any(0)
+	if webMap != nil {
+		if b, ok := webMap["books"].([]any); ok {
+			books = b
+		}
+		if t, ok := webMap["total"]; ok && t != nil {
+			total = t
+		}
+	}
 	return map[string]any{
-		"source": "web",
-		"result": web,
-		"note":   "APP 搜索未命中，以下是网页端兜底结果",
+		"source":  "web",
+		"books":   books,
+		"total":   total,
+		"hasMore": false,
+		"page":    page,
+		"result":  web,
+		"note":    "APP 搜索未命中，以下是网页端兜底结果",
 	}, nil
 }
 
@@ -459,7 +508,7 @@ func (s *Service) detailAudioEdition(book map[string]any) string {
 	if title == "" {
 		return ""
 	}
-	res, err := s.api.SearchBooks(title)
+	res, err := s.api.SearchBooks(title, 0)
 	if err != nil {
 		log.Printf("查找有声版失败 book=%s title=%q: %v", bookID, title, err)
 		return ""
@@ -957,6 +1006,49 @@ func (s *Service) CommentList(itemID, bookID string, paraIndex int64, cursor str
 	v, err := s.api.CommentList(id, strings.TrimSpace(bookID), paraIndex, cursor, sort, account.GetCookieHeader())
 	if err != nil {
 		return nil, fmt.Errorf("取评论失败: %w", err)
+	}
+	return v, nil
+}
+
+// BookReviews 书评列表（只读）；sort 支持 all/latest/likes/long，未知值回退全部。
+// 7.5.1 真包抓包确认：all=sort1+fold_type1；latest=sort3+fold_type0；
+// likes 无 sort、business_param.tag_id=888273007；long 无 sort、tag_id=-5888420563323975634。
+func (s *Service) BookReviews(bookID, sort, cursor string, count int64) (any, error) {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return nil, errors.New("book_id 不能为空")
+	}
+	if count <= 0 {
+		count = 20
+	}
+	if count > 50 {
+		count = 50
+	}
+	v, err := s.api.BookReviewsBySort(id, strings.TrimSpace(cursor), sort, count, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取书评失败: %w", err)
+	}
+	return v, nil
+}
+
+func bookReviewSortValue(sort string) int64 {
+	switch strings.ToLower(strings.TrimSpace(sort)) {
+	case "latest", "new", "time", "time_desc", "3":
+		return 3
+	default:
+		return 1
+	}
+}
+
+// BookReviewSummary 书评摘要：{score,total,scoreCount,dist:[],distAvailable:false}。
+func (s *Service) BookReviewSummary(bookID string) (any, error) {
+	id := strings.TrimSpace(bookID)
+	if id == "" {
+		return nil, errors.New("book_id 不能为空")
+	}
+	v, err := s.api.BookReviewSummary(id, account.GetCookieHeader())
+	if err != nil {
+		return nil, fmt.Errorf("取书评摘要失败: %w", err)
 	}
 	return v, nil
 }

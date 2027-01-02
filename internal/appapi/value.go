@@ -88,7 +88,11 @@ func parseJSON(body []byte) (any, error) {
 // （对应 appapi.rs comment_images）
 func commentImages(content any) any {
 	items := []any{}
-	for _, im := range arrAt(content, "image_data_list", "image_data") {
+	rawImgs := arrAt(content, "image_data_list")
+	if len(rawImgs) == 0 {
+		rawImgs = arrAt(content, "image_data")
+	}
+	for _, im := range rawImgs {
 		url := httpsOf(fcutil.StrOf(fcutil.Or(at(im, "dynamic_url"), at(im, "web_url"), at(im, "web_uri"))))
 		thumbSrc := httpsOf(fcutil.StrOf(fcutil.Or(at(im, "dynamic_url"), at(im, "web_uri"))))
 		if url == "" {

@@ -435,7 +435,7 @@ func (a *reader) search() {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		_ = ctx
-		v, err := a.svc.Search(q)
+		v, err := a.svc.Search(q, 0)
 		if err != nil {
 			a.send(event{kind: "error", msg: "搜索失败: " + err.Error()})
 			return

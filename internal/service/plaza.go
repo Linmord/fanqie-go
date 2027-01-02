@@ -17,22 +17,51 @@ type BookItem struct {
 	Cover  string `json:"cover"`
 }
 
+// AuthorInfo 是帖子/评论作者的统一结构（兼容旧字段名）。
+type AuthorInfo struct {
+	UserID       string `json:"userId"`
+	ID           string `json:"id,omitempty"`
+	Nickname     string `json:"nickname"`
+	Name         string `json:"name"`
+	Avatar       string `json:"avatar"`
+	EncodeUserID string `json:"encodeUserId,omitempty"`
+}
+
 // FeedItem 是广场 feed 的归一化条目。
+// 旧字段（type/id/title/text/authorName/authorAvatar/diggCount/replyCount）保持兼容，
+// 新字段（kind/postId/authorId/author/user/likedCount/commentCount/isLiked/forumBookId 等）供前端渲染与跳转使用。
 type FeedItem struct {
-	Type         string     `json:"type"`
-	ID           string     `json:"id"`
-	Title        string     `json:"title"`
-	Text         string     `json:"text"`
-	AuthorName   string     `json:"authorName"`
-	AuthorAvatar string     `json:"authorAvatar"`
-	Cover        string     `json:"cover"`
-	ReplyCount   int64      `json:"replyCount"`
-	DiggCount    int64      `json:"diggCount"`
-	CreateTime   int64      `json:"createTime"`
-	Images       []string   `json:"images"`
-	Books        []BookItem `json:"books"`
-	Schema       string     `json:"schema"`
-	ForumID      string     `json:"forumId"`
+	Type         string      `json:"type"`
+	Kind         string      `json:"kind,omitempty"`
+	ID           string      `json:"id"`
+	PostID       string      `json:"postId,omitempty"`
+	TopicID      string      `json:"topicId,omitempty"`
+	Title        string      `json:"title"`
+	Text         string      `json:"text"`
+	AuthorName   string      `json:"authorName"`
+	AuthorAvatar string      `json:"authorAvatar"`
+	AuthorID     string      `json:"authorId,omitempty"`
+	UserID       string      `json:"userId,omitempty"`
+	Author       *AuthorInfo `json:"author,omitempty"`
+	User         *AuthorInfo `json:"user,omitempty"`
+	Cover        string      `json:"cover"`
+	ReplyCount   int64       `json:"replyCount"`
+	DiggCount    int64       `json:"diggCount"`
+	LikedCount   int64       `json:"likedCount"`
+	CommentCount int64       `json:"commentCount"`
+	IsLiked      bool        `json:"isLiked"`
+	Liked        bool        `json:"liked"`
+	CreateTime   int64       `json:"createTime"`
+	Images       []string    `json:"images"`
+	Books        []BookItem  `json:"books"`
+	Schema       string      `json:"schema"`
+	ForumID      string      `json:"forumId"`
+	ForumBookID  string      `json:"forumBookId,omitempty"`
+	GroupID      string      `json:"groupId,omitempty"`
+	RelativeID   string      `json:"relativeId,omitempty"`
+	RelativeType string      `json:"relativeType,omitempty"`
+	ServiceID    string      `json:"serviceId,omitempty"`
+	SourceType   string      `json:"sourceType,omitempty"`
 }
 
 // PlazaCell 是广场 feed 分组。
@@ -68,16 +97,40 @@ type PostDetailPost struct {
 	ForumUpdatedAt       int64 `json:"forumUpdatedAt"`
 }
 
-// PostComment 是评论列表项。
+// CommentReplyTo 是被回复对象（楼中楼/回复评论时的目标用户）。
+type CommentReplyTo struct {
+	CommentID string `json:"commentId,omitempty"`
+	ReplyID   string `json:"replyId,omitempty"`
+	UserID    string `json:"userId,omitempty"`
+	Nickname  string `json:"nickname,omitempty"`
+	Avatar    string `json:"avatar,omitempty"`
+}
+
+// PostComment 是评论列表项（同时保留旧字段 text/authorName/time/likeCount 等兼容老前端）。
 type PostComment struct {
-	ID           string   `json:"id"`
-	Text         string   `json:"text"`
-	AuthorName   string   `json:"authorName"`
-	AuthorAvatar string   `json:"authorAvatar"`
-	Time         int64    `json:"time"`
-	LikeCount    int64    `json:"likeCount"`
-	ReplyCount   int64    `json:"replyCount"`
-	Images       []string `json:"images"`
+	ID           string          `json:"id"`
+	CommentID    string          `json:"commentId"`
+	UserID       string          `json:"userId"`
+	Nickname     string          `json:"nickname"`
+	Avatar       string          `json:"avatar"`
+	User         *AuthorInfo     `json:"user,omitempty"`
+	Text         string          `json:"text"`
+	Content      string          `json:"content"`
+	AuthorName   string          `json:"authorName"`
+	AuthorAvatar string          `json:"authorAvatar"`
+	Time         int64           `json:"time"`
+	CreateTime   int64           `json:"createTime"`
+	Timestamp    int64           `json:"timestamp"`
+	LikeCount    int64           `json:"likeCount"`
+	LikedCount   int64           `json:"likedCount"`
+	IsLiked      bool            `json:"isLiked"`
+	Liked        bool            `json:"liked"`
+	ReplyCount   int64           `json:"replyCount"`
+	ReplyTo      *CommentReplyTo `json:"replyTo,omitempty"`
+	Replies      []PostComment   `json:"replies,omitempty"`
+	ServiceID    string          `json:"serviceId,omitempty"`
+	BookID       string          `json:"bookId,omitempty"`
+	Images       []string        `json:"images"`
 }
 
 // CommentPage 是评论分页结果。
@@ -152,6 +205,76 @@ func mExtractBooks(vals ...any) []BookItem {
 	return out
 }
 
+// mAuthorInfo 从 user_info/author 等对象中提取统一作者信息（兼容 base_info 嵌套与平铺字段）。
+// pickReadableUserID 从候选里优先挑可读的数值用户 id（上游 feed/旧详情有时只给 `#c1967_...` 编码串，
+// 关注等写接口需要数值 user_id）。全是编码串时仍返回第一个编码串作展示/兼容。
+func pickReadableUserID(vals ...any) string {
+	encoded := ""
+	for _, v := range vals {
+		s := strings.TrimSpace(mStr(v))
+		if s == "" {
+			continue
+		}
+		if !strings.HasPrefix(s, "#") {
+			return s
+		}
+		if encoded == "" {
+			encoded = s
+		}
+	}
+	return encoded
+}
+
+func mAuthorInfo(m map[string]any, keys ...string) *AuthorInfo {
+	if m == nil {
+		return nil
+	}
+	out := &AuthorInfo{}
+	for _, k := range keys {
+		u := mMap(m[k])
+		if u == nil {
+			continue
+		}
+		base := mMap(u["base_info"])
+		if base == nil {
+			base = u
+		}
+		if cand := pickReadableUserID(
+			base["user_id"], base["userId"], base["uid"],
+			u["user_id"], u["userId"], u["uid"],
+		); cand != "" && (out.UserID == "" || strings.HasPrefix(out.UserID, "#")) {
+			out.UserID = cand
+		}
+		if out.Nickname == "" {
+			out.Nickname = firstNonEmptyStr(mStr(base["user_name"]), mStr(base["nickname"]), mStr(base["name"]), mStr(u["user_name"]), mStr(u["nickname"]), mStr(u["name"]))
+		}
+		if out.Avatar == "" {
+			out.Avatar = mHTTPURL(
+				mStr(base["user_avatar"]), mStr(base["avatar"]), mStr(base["avatar_url"]),
+				mStr(u["user_avatar"]), mStr(u["avatar"]), mStr(u["avatar_url"]),
+			)
+		}
+		if out.EncodeUserID == "" {
+			out.EncodeUserID = firstNonEmptyStr(mStr(base["encode_user_id"]), mStr(u["encode_user_id"]))
+		}
+	}
+	if cand := pickReadableUserID(m["user_id"], m["userId"], m["author_id"], m["authorId"], m["uid"]); cand != "" && (out.UserID == "" || strings.HasPrefix(out.UserID, "#")) {
+		out.UserID = cand
+	}
+	if out.Nickname == "" {
+		out.Nickname = firstNonEmptyStr(mStr(m["author_name"]), mStr(m["authorName"]), mStr(m["user_name"]), mStr(m["nickname"]))
+	}
+	if out.Avatar == "" {
+		out.Avatar = mHTTPURL(mStr(m["author_avatar"]), mStr(m["authorAvatar"]), mStr(m["user_avatar"]), mStr(m["avatar"]))
+	}
+	if out.UserID == "" && out.Nickname == "" && out.Avatar == "" {
+		return nil
+	}
+	out.ID = out.UserID
+	out.Name = out.Nickname
+	return out
+}
+
 func normalizePostMap(p map[string]any) FeedItem {
 	if p == nil {
 		return FeedItem{Images: []string{}, Books: []BookItem{}}
@@ -162,6 +285,15 @@ func normalizePostMap(p map[string]any) FeedItem {
 	title := mFirst(mStr(p["title"]), parsedTitle)
 	text := mFirst(mStr(p["pure_content"]), parsedText)
 	authorName, authorAvatar := mUserInfo(p, "user_info", "author", "author_info")
+	author := mAuthorInfo(p, "user_info", "author", "author_info")
+	if author != nil {
+		if authorName == "" {
+			authorName = author.Nickname
+		}
+		if authorAvatar == "" {
+			authorAvatar = author.Avatar
+		}
+	}
 	cover := mHTTPURL(
 		mCoverURL(p["cover_url"]), mCoverURL(p["cover"]), mCoverURL(p["cover_info"]),
 		mStr(p["cover_vertical"]), parsedCover,
@@ -177,28 +309,71 @@ func normalizePostMap(p map[string]any) FeedItem {
 			forumID = mFirst(mStr(rt["forum_id"]), mStr(rt["forumId"]))
 		}
 	}
+	replyCount := mInt(mFirstAny(p["reply_cnt"], p["reply_count"], p["comment_count"]))
+	diggCount := mInt(mFirstAny(p["digg_cnt"], p["digg_count"], p["like_count"]))
+	liked := mBool(mFirstAny(p["has_digg"], p["user_digg"], p["is_liked"], p["liked"]))
+	if ua := mMap(p["user_action"]); ua != nil {
+		liked = mBool(mFirstAny(ua["user_digg"], ua["has_digg"], ua["liked"]))
+	}
+	forumBookID := firstNonEmptyStr(mStr(p["book_id"]), mStr(p["forum_book_id"]))
+	if forumBookID == "" {
+		if fm := mMap(p["forum"]); fm != nil {
+			forumBookID = firstNonEmptyStr(mStr(fm["relative_id"]), mStr(fm["book_id"]))
+			if fc := mMap(fm["common"]); fc != nil && mStr(fm["relative_id"]) == "" {
+				if ptype := mStr(fc["parent_type"]); ptype == "1" {
+					forumBookID = mStr(fc["parent_id"])
+				}
+			}
+		}
+	}
 	if images == nil {
 		images = []string{}
 	}
 	if books == nil {
 		books = []BookItem{}
 	}
-	return FeedItem{
+	id := mFirst(mStr(p["post_id"]), mStr(p["id"]), mStr(p["group_id"]))
+	authorID := ""
+	if author != nil {
+		authorID = author.UserID
+	}
+	kind := "post"
+	if mStr(p["kind"]) == "topic" {
+		kind = "topic"
+	}
+	item := FeedItem{
 		Type:         "post",
-		ID:           mFirst(mStr(p["post_id"]), mStr(p["id"]), mStr(p["relative_id"])),
+		Kind:         kind,
+		ID:           id,
+		PostID:       id,
 		Title:        title,
 		Text:         text,
 		AuthorName:   authorName,
 		AuthorAvatar: authorAvatar,
+		AuthorID:     authorID,
+		UserID:       authorID,
+		Author:       author,
+		User:         author,
 		Cover:        cover,
-		ReplyCount:   mInt(mFirstAny(p["reply_cnt"], p["reply_count"])),
-		DiggCount:    mInt(mFirstAny(p["digg_cnt"], p["digg_count"])),
+		ReplyCount:   replyCount,
+		DiggCount:    diggCount,
+		LikedCount:   diggCount,
+		CommentCount: replyCount,
+		IsLiked:      liked,
+		Liked:        liked,
 		CreateTime:   mSeconds(mFirstAny(p["create_time"], p["create_timestamp"])),
 		Images:       images,
 		Books:        books,
 		Schema:       schema,
 		ForumID:      forumID,
+		ForumBookID:  forumBookID,
+		GroupID:      firstNonEmptyStr(mStr(p["group_id"]), id),
+		RelativeID:   mStr(p["relative_id"]),
+		RelativeType: firstNonEmptyStr(mStr(p["relative_type"]), mStr(p["parent_type"])),
+		ServiceID:    mStr(p["service_id"]),
+		SourceType:   mStr(p["source_type"]),
 	}
+	return item
 }
 
 func normalizeBookGroup(g map[string]any) FeedItem {
@@ -590,8 +765,20 @@ func normalizePostDetail(data map[string]any, postID string) (*PostDetailPost, b
 	}
 	images = append(images, mStringList(common["images"])...)
 	authorName, authorAvatar := mUserInfo(common, "user_info", "author", "author_info")
+	author := mAuthorInfo(common, "user_info", "author", "author_info")
 	if authorName == "" {
 		authorName, authorAvatar = mUserInfo(chosen, "user_info", "author", "author_info")
+	}
+	if author == nil {
+		author = mAuthorInfo(chosen, "user_info", "author", "author_info")
+	}
+	if author != nil {
+		if authorName == "" {
+			authorName = author.Nickname
+		}
+		if authorAvatar == "" {
+			authorAvatar = author.Avatar
+		}
 	}
 	cover := mHTTPURL(
 		mCoverURL(common["cover_url"]), mCoverURL(chosen["cover_url"]), parsedCover,
@@ -606,25 +793,62 @@ func normalizePostDetail(data map[string]any, postID string) (*PostDetailPost, b
 	diggCount := mInt(mFirstAny(stat["digg_count"], stat["digg_cnt"], common["digg_count"], chosen["digg_count"]))
 	collectCount := mInt(mFirstAny(stat["collect_count"], stat["favorite_count"], common["collect_count"], chosen["favorite_cnt"], chosen["collect_count"]))
 	id := mFirst(mStr(chosen["post_id"]), mStr(common["post_id"]), mStr(common["group_id"]), postID)
+	liked := mBool(mFirstAny(common["has_digg"], common["user_digg"], chosen["has_digg"], chosen["user_digg"]))
+	if ua := mMap(chosen["user_action"]); ua != nil {
+		liked = mBool(mFirstAny(ua["user_digg"], ua["has_digg"], ua["liked"]))
+	}
+	if ua := mMap(common["user_action"]); ua != nil {
+		liked = mBool(mFirstAny(ua["user_digg"], ua["has_digg"], ua["liked"]))
+	}
+	authorID := ""
+	if author != nil {
+		authorID = author.UserID
+	}
+	forumBookID := firstNonEmptyStr(mStr(expand["book_id"]), mStr(chosen["book_id"]), mStr(common["book_id"]))
 
 	post := &PostDetailPost{
 		FeedItem: FeedItem{
 			Type:         "post",
+			Kind:         "post",
 			ID:           id,
+			PostID:       id,
 			Title:        mFirst(mStr(common["title"]), mStr(chosen["title"])),
 			Text:         parsedText,
 			AuthorName:   authorName,
 			AuthorAvatar: authorAvatar,
+			AuthorID:     authorID,
+			UserID:       authorID,
+			Author:       author,
+			User:         author,
 			Cover:        cover,
 			ReplyCount:   replyCount,
 			DiggCount:    diggCount,
+			LikedCount:   diggCount,
+			CommentCount: replyCount,
+			IsLiked:      liked,
+			Liked:        liked,
 			CreateTime:   mSeconds(mFirstAny(common["create_timestamp"], common["create_time"], chosen["create_time"])),
 			Images:       images,
 			Books:        books,
 			Schema:       schema,
 			ForumID:      mStr(chosen["forum_id"]),
+			ForumBookID:  forumBookID,
+			GroupID:      id,
+			RelativeID:   mFirst(mStr(chosen["relative_id"]), mStr(common["relative_id"])),
+			RelativeType: mFirst(mStr(chosen["relative_type"]), mStr(common["relative_type"])),
+			ServiceID:    mFirst(mStr(chosen["service_id"]), mStr(common["service_id"])),
+			SourceType:   mStr(chosen["source_type"]),
 		},
 		CollectCount: collectCount,
+	}
+	if forumBookID == "" {
+		if parent != nil {
+			if forum := mMap(parent["forum"]); forum != nil {
+				if fc := mMap(forum["common"]); fc != nil && mStr(fc["parent_type"]) == "1" {
+					post.ForumBookID = mStr(fc["parent_id"])
+				}
+			}
+		}
 	}
 	if post.Images == nil {
 		post.Images = []string{}
@@ -701,7 +925,7 @@ func (s *Service) PostDetail(postID string) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("帖子不存在或已被删除")
 	}
-	commentRes, cerr := s.PostComments(postID, "", 20)
+	commentRes, cerr := s.PostCommentsWithBook(postID, post.ForumBookID, "", 20)
 	var page CommentPage
 	if cerr != nil {
 		page = CommentPage{Items: []PostComment{}, Cursor: "", HasMore: false, Total: 0, Error: cerr.Error()}
@@ -724,9 +948,15 @@ func parseCommentItem(entry map[string]any) PostComment {
 	}
 	c := mMap(entry["comment"])
 	if c == nil {
+		c = mMap(entry["reply"])
+	}
+	if c == nil {
 		c = entry
 	}
 	common := mMap(c["common"])
+	if common == nil {
+		common = mMap(c["Common"])
+	}
 	if common == nil {
 		common = c
 	}
@@ -753,25 +983,111 @@ func parseCommentItem(entry map[string]any) PostComment {
 		text = mFirst(communityTextExtsText(c["text_exts"]), communityTextExtsText(common["text_exts"]))
 	}
 	authorName, authorAvatar := mUserInfo(common, "user_info", "author")
+	author := mAuthorInfo(common, "user_info", "author")
 	if authorName == "" {
 		authorName, authorAvatar = mUserInfo(c, "user_info", "author")
 	}
+	if author == nil {
+		author = mAuthorInfo(c, "user_info", "author")
+	}
+	if author != nil {
+		if authorName == "" {
+			authorName = author.Nickname
+		}
+		if authorAvatar == "" {
+			authorAvatar = author.Avatar
+		}
+	}
 	stat := mMap(c["stat"])
-	likeCount := mInt(mFirstAny(stat["digg_count"], stat["like_count"], c["digg_count"], c["like_count"]))
-	replyCount := mInt(mFirstAny(stat["reply_count"], stat["reply_cnt"], c["reply_count"], c["reply_cnt"]))
+	if stat == nil {
+		stat = mMap(common["stat"])
+	}
+	likeCount := mInt(mFirstAny(stat["digg_count"], stat["like_count"], c["digg_count"], c["like_count"], common["digg_count"]))
+	replyCount := mInt(mFirstAny(stat["reply_count"], stat["reply_cnt"], c["reply_count"], c["reply_cnt"], common["reply_count"]))
+	isLiked := mBool(mFirstAny(common["user_digg"], common["has_digg"], c["user_digg"], c["has_digg"], stat["user_digg"]))
+	if ua := mMap(c["user_action"]); ua != nil {
+		isLiked = mBool(mFirstAny(ua["user_digg"], ua["has_digg"], ua["liked"]))
+	}
+	id := mFirst(mStr(c["comment_id"]), mStr(common["comment_id"]), mStr(c["reply_id"]), mStr(c["id"]))
+	userID, nickname, avatar := "", authorName, authorAvatar
+	if author != nil {
+		userID = author.UserID
+		if nickname == "" {
+			nickname = author.Nickname
+		}
+		if avatar == "" {
+			avatar = author.Avatar
+		}
+	}
+	if userID == "" {
+		userID = firstNonEmptyStr(mStr(c["creator_id"]), mStr(common["creator_id"]), mStr(c["user_id"]), mStr(common["user_id"]))
+	}
 	if images == nil {
 		images = []string{}
 	}
-	return PostComment{
-		ID:           mFirst(mStr(c["comment_id"]), mStr(common["comment_id"]), mStr(c["reply_id"]), mStr(c["id"])),
+	createTime := mSeconds(mFirstAny(common["create_timestamp"], common["create_time"], c["create_timestamp"], c["create_time"], c["timestamp"]))
+	out := PostComment{
+		ID:           id,
+		CommentID:    id,
+		UserID:       userID,
+		Nickname:     nickname,
+		Avatar:       avatar,
+		User:         author,
 		Text:         text,
+		Content:      text,
 		AuthorName:   authorName,
 		AuthorAvatar: authorAvatar,
-		Time:         mSeconds(mFirstAny(common["create_timestamp"], common["create_time"], c["create_time"], c["timestamp"])),
+		Time:         createTime,
+		CreateTime:   createTime,
+		Timestamp:    createTime,
 		LikeCount:    likeCount,
+		LikedCount:   likeCount,
+		IsLiked:      isLiked,
+		Liked:        isLiked,
 		ReplyCount:   replyCount,
+		ServiceID:    mFirst(mStr(common["service_id"]), mStr(c["service_id"])),
+		BookID:       mFirst(mStr(c["book_id"]), mStr(common["book_id"])),
 		Images:       images,
 	}
+	if out.User == nil && (userID != "" || nickname != "" || avatar != "") {
+		out.User = &AuthorInfo{UserID: userID, ID: userID, Nickname: nickname, Name: nickname, Avatar: avatar}
+	}
+	// 楼中楼回复目标
+	if rt := mMap(c["reply_to_user_info"]); rt != nil {
+		base := mMap(rt["base_info"])
+		if base == nil {
+			base = rt
+		}
+		out.ReplyTo = &CommentReplyTo{
+			CommentID: mStr(c["reply_to_comment_id"]),
+			ReplyID:   mStr(c["reply_to_reply_id"]),
+			UserID:    firstNonEmptyStr(mStr(base["user_id"]), mStr(base["userId"])),
+			Nickname:  firstNonEmptyStr(mStr(base["user_name"]), mStr(base["nickname"]), mStr(base["name"])),
+			Avatar:    mHTTPURL(mStr(base["user_avatar"]), mStr(base["avatar"])),
+		}
+	} else if c["reply_to_comment_id"] != nil || c["reply_to_userid"] != nil {
+		out.ReplyTo = &CommentReplyTo{
+			CommentID: mStr(c["reply_to_comment_id"]),
+			ReplyID:   mStr(c["reply_to_reply_id"]),
+			UserID:    mStr(c["reply_to_userid"]),
+		}
+	}
+	// 展开的回复列表（如有）
+	replyArr := mSlice(c["reply_list"])
+	if replyArr == nil {
+		replyArr = mSlice(common["reply_list"])
+	}
+	if replyArr == nil {
+		replyArr = mSlice(c["sub_reply"])
+	}
+	if len(replyArr) > 0 {
+		for _, rr := range replyArr {
+			if rm := mMap(rr); rm != nil {
+				out.Replies = append(out.Replies, parseCommentItem(rm))
+			}
+		}
+	}
+	return out
 }
 
 func normalizeCommentPage(data map[string]any, inCursor string) *CommentPage {
@@ -828,6 +1144,11 @@ func normalizeCommentPage(data map[string]any, inCursor string) *CommentPage {
 
 // PostComments 读取帖子评论列表（只读）。
 func (s *Service) PostComments(postID, cursor string, count int) (any, error) {
+	return s.PostCommentsWithBook(postID, "", cursor, count)
+}
+
+// PostCommentsWithBook 读取帖子评论列表，可带上 book_id 以匹配 APP 的评论请求参数。
+func (s *Service) PostCommentsWithBook(postID, bookID, cursor string, count int) (any, error) {
 	postID = strings.TrimSpace(postID)
 	if postID == "" {
 		return nil, fmt.Errorf("postId 不能为空")
@@ -839,9 +1160,84 @@ func (s *Service) PostComments(postID, cursor string, count int) (any, error) {
 		count = 50
 	}
 	cursor = strings.TrimSpace(cursor)
-	data, err := s.api.PlazaPostComments(account.GetCookieHeader(), postID, cursor, count)
+	data, err := s.api.PlazaPostCommentsWithBook(account.GetCookieHeader(), postID, strings.TrimSpace(bookID), cursor, count)
 	if err != nil {
 		return nil, fmt.Errorf("加载评论失败: %w", err)
 	}
 	return normalizeCommentPage(data, cursor), nil
+}
+
+// PostCommentReplies 读取某条评论下的回复列表（/novel/commentapi/reply/list/{commentID}/v1）。
+func (s *Service) PostCommentReplies(postID, commentID, bookID, cursor string, count int) (any, error) {
+	postID = strings.TrimSpace(postID)
+	commentID = strings.TrimSpace(commentID)
+	if postID == "" {
+		return nil, fmt.Errorf("postId 不能为空")
+	}
+	if commentID == "" {
+		return nil, fmt.Errorf("commentId 不能为空")
+	}
+	if count <= 0 {
+		count = 20
+	}
+	if count > 50 {
+		count = 50
+	}
+	cursor = strings.TrimSpace(cursor)
+	data, err := s.api.PlazaCommentReplies(account.GetCookieHeader(), postID, commentID, strings.TrimSpace(bookID), cursor, count)
+	if err != nil {
+		return nil, fmt.Errorf("加载评论回复失败: %w", err)
+	}
+	return normalizeReplyPage(data, cursor), nil
+}
+
+func normalizeReplyPage(data map[string]any, inCursor string) *CommentPage {
+	out := &CommentPage{Items: []PostComment{}, Cursor: "", HasMore: false, Total: 0}
+	if data == nil {
+		return out
+	}
+	info := mMap(data["common_list_info"])
+	if info == nil {
+		info = data
+	}
+	cursor := ""
+	switch cv := info["cursor"].(type) {
+	case string:
+		cursor = cv
+	case map[string]any, []any:
+		if b, err := json.Marshal(cv); err == nil {
+			cursor = string(b)
+		}
+	default:
+		cursor = mStr(cv)
+	}
+	hasMore := mBool(info["has_more"])
+	total := mInt(info["total"])
+	arr := mSlice(data["reply_list"])
+	if arr == nil {
+		arr = mSlice(data["data_list"])
+	}
+	if arr == nil {
+		arr = mSlice(data["items"])
+	}
+	for _, it := range arr {
+		if m := mMap(it); m != nil {
+			out.Items = append(out.Items, parseCommentItem(m))
+		}
+	}
+	if len(out.Items) == 0 {
+		return out
+	}
+	if hasMore {
+		if cursor == "" || cursor == inCursor {
+			hasMore = false
+			cursor = ""
+		}
+	} else {
+		cursor = ""
+	}
+	out.Cursor = cursor
+	out.HasMore = hasMore
+	out.Total = total
+	return out
 }
